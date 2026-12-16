@@ -1,0 +1,401 @@
+//! # M_TileScatter
+//!
+//! A transition that breaks the layer into a grid of square tiles which leave one after another:
+//! they shrink away, fade, fall off the bottom of the frame, flip edge-on like cards, or scatter
+//! outwards from a point.
+//!
+//! ## How it works
+//!
+//! 1. **Grid.** *Columns* tiles across; the number of rows is chosen so the tiles are as close
+//!    to square as the frame allows. Tile edges sit on whole pixels (`x_i = ⌊i·W/columns⌋`), so
+//!    a tile that hasn't moved is an exact copy of its pixels.
+//! 2. **Start times.** Each tile gets a key `k` in 0–1 from *Order*: its position along
+//!    *Direction* across the frame, a random number, or its distance from *Center* (over the
+//!    farthest corner's) for From Center (or one minus that, for To Center), **Spiral In**
+//!    (ring by ring from the border inwards, round each ring clockwise) or **Snake** (row by
+//!    row, alternately left to right and back, 1.20.0). *Randomness* blends
+//!    in a per-tile random number: `k' = (1 − r)·k + r·random`. With `D` the *Tile Duration*
+//!    (each tile's share of the transition), the tile's own progress at transition progress `p`
+//!    is `t = clamp((p − k'·(1 − D)) / D, 0, 1)`. Every tile has `t = 0` at `p = 0` and `t = 1`
+//!    at `p = 1` (because `k'·(1 − D) ≤ 1 − D`), so the ends are exact.
+//! 3. **Motion.** With `e = 3t² − 2t³` (smoothstep), a tile is drawn with the affine map
+//!    `screen = centre + offset + M·(source − centre)`, `M = s·R(θ)·Q`:
+//!    * **Shrink**: scale `s = 1 − e`, turning by `θ = Rotation·e`.
+//!    * **Fade**: opacity `1 − e`.
+//!    * **Fall**: `offset = (drift·t, t²·(H + 2·diagonal))`: constant acceleration, as under
+//!      gravity, far enough that every tile has left the frame at `t = 1`; turning by
+//!      `Rotation·t`.
+//!    * **Flip**: a card turning on an axis across *Direction*: `Q = I + (cos(π t/2) − 1)·a·aᵀ`
+//!      squashes the tile along the direction vector `a`, and its colour darkens by
+//!      `0.35 + 0.65·cos(π t/2)` as it turns away from the light.
+//!    * **Scatter**: the tile flies away from *Center* along the line through its centre,
+//!      `offset = (1 − (1 − t)²)·(frame diagonal + 2·tile diagonal)·spread`, turning by
+//!      `Rotation·t`.
+//!
+//!    Each tile turns one way or the other, and by 0.5–1.5 × Rotation, picked at random.
+//! 4. **Drawing.** Tiles still at rest are copied. The moving ones are drawn over them in order
+//!    of progress (the farthest along on top) by inverse mapping: each pixel of the tile's
+//!    bounding box on screen is taken back through `M⁻¹` into the tile, sampled bilinearly
+//!    (clamped to the tile, so neighbouring tiles don't bleed in) and laid "over" what's
+//!    there. Antialiasing: along each tile axis, the coverage is the overlap of the pixel
+//!    (one pixel wide) with the tile's extent on screen; the distance from an edge in screen
+//!    pixels is the distance in tile pixels over the length of the matching row of `M⁻¹`
+//!    (the gradient of that tile coordinate on screen), which is exact for an affine map.
+
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo,
+    clippy::unreachable
+)]
+// Tests may unwrap and panic: a failing test is supposed to stop.
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+use majestic_core::fast;
+use majestic_core::noise::{hash2, hash32, unit};
+use majestic_core::params::{
+    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider,
+};
+use majestic_core::sample::bilinear;
+use majestic_core::transition::{PROGRESS, progress};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+
+pub const STYLES: &[&str] = &["Shrink", "Fade", "Fall", "Flip", "Scatter"];
+pub const ORDERS: &[&str] = &["Direction", "Random", "From Center", "To Center", "Spiral In", "Snake"];
+
+pub const PARAMS: &[ParamDef] = &[
+    PROGRESS,
+    popup("style", "Tile Motion", STYLES, 0),
+    slider("columns", "Columns", 12.0, 1.0, 200.0, 1.0, 64.0, 0),
+    popup("order", "Order", ORDERS, 0),
+    angle("direction", "Direction", 90.0),
+    point("center", "Center", [0.5, 0.5]),
+    // Percent.
+    slider("randomness", "Randomness", 30.0, 0.0, 100.0, 0.0, 100.0, 1),
+    // Percent of the whole transition each tile takes.
+    slider("duration", "Tile Duration", 40.0, 1.0, 100.0, 1.0, 100.0, 1),
+    angle("rotation", "Rotation", 90.0),
+    slider("seed", "Seed", 1.0, 0.0, 100_000.0, 0.0, 1000.0, 0),
+];
+
+pub const DEF: EffectDef = EffectDef {
+    id: "com.majestic.tilescatter",
+    name: "M_TileScatter",
+    category: CATEGORY,
+    version: VERSION,
+    author: AUTHOR,
+    description: "Tile transition: the layer breaks into a grid of tiles that shrink, fade, fall, flip or scatter away one after another.",
+    params: PARAMS,
+};
+
+majestic_core::export_effect!(crate::DEF, crate::render);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    Shrink,
+    Fade,
+    Fall,
+    Flip,
+    Scatter,
+}
+
+/// A tile: its pixel rectangle, its own progress and three random numbers.
+#[derive(Clone, Copy, Debug)]
+struct Tile {
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+    t: f32,
+    rand: [f32; 3],
+}
+
+/// The overlap of a pixel centred `d` screen pixels from the tile's centre line with a tile
+/// `2·half` pixels wide, 0–1 (both measured along one tile axis).
+#[inline(always)]
+fn overlap(d: f32, half: f32) -> f32 {
+    let hi = fast::min(d + 0.5, half);
+    let lo = fast::max(d - 0.5, -half);
+    fast::clamp(hi - lo, 0.0, 1.0)
+}
+
+pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
+    let (w, h) = (frame.width, frame.height);
+    if w.saturating_mul(h) > MAX_PIXELS {
+        return Err(Error::TooLarge);
+    }
+    let prog = progress(p.f("progress"));
+    if w == 0 || h == 0 || prog <= 0.0 {
+        return Ok(());
+    }
+    if prog >= 1.0 {
+        frame.pixels.fill([0.0; 4]);
+        return Ok(());
+    }
+    let style = match p.e("style") {
+        1 => Style::Fade,
+        2 => Style::Fall,
+        3 => Style::Flip,
+        4 => Style::Scatter,
+        _ => Style::Shrink,
+    };
+
+    // Grid with whole-pixel edges.
+    let cols = (p.f("columns").round() as usize).clamp(1, w);
+    let rows = ((h as f64 * cols as f64 / w as f64).round() as usize).clamp(1, h.min(4000));
+    let xb: Vec<usize> = (0..=cols).map(|i| i * w / cols).collect();
+    let yb: Vec<usize> = (0..=rows).map(|j| j * h / rows).collect();
+
+    // Order keys.
+    let (wf, hf) = (w as f32, h as f32);
+    let c = p.point("center", [w as f64, h as f64]);
+    let c = if c[0].is_finite() && c[1].is_finite() {
+        [c[0].clamp(-1e7, 1e7) as f32, c[1].clamp(-1e7, 1e7) as f32]
+    } else {
+        [wf / 2.0, hf / 2.0]
+    };
+    let a = p.f("direction").to_radians();
+    let a = if a.is_finite() { a } else { 0.0 };
+    let along = [a.sin() as f32, -a.cos() as f32];
+    let corners = [[0.0, 0.0], [wf, 0.0], [0.0, hf], [wf, hf]];
+    let us = corners.map(|q| q[0] * along[0] + q[1] * along[1]);
+    let u_min = us.iter().cloned().fold(f32::MAX, f32::min);
+    let u_max = us.iter().cloned().fold(f32::MIN, f32::max);
+    let inv_extent = 1.0 / fast::max(u_max - u_min, 1e-3);
+    let r_max = corners
+        .iter()
+        .map(|q| ((q[0] - c[0]).powi(2) + (q[1] - c[1]).powi(2)).sqrt())
+        .fold(1e-3, f32::max);
+    let order = p.e("order");
+    let rnd = (p.f("randomness") / 100.0) as f32;
+    let dur = fast::clamp((p.f("duration") / 100.0) as f32, 0.01, 1.0);
+    let seed = p.f("seed") as u32;
+
+    let mut tiles = Vec::with_capacity(cols * rows);
+    for j in 0..rows {
+        for i in 0..cols {
+            let (x0, x1, y0, y1) = (xb[i], xb[i + 1], yb[j], yb[j + 1]);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let hsh = hash2(i as u32, j as u32, seed);
+            let rand = [
+                unit(hsh),
+                unit(hash32(hsh ^ 0x68e3_1da4)),
+                unit(hash32(hsh ^ 0xb529_7a4d)),
+            ];
+            let (cx, cy) = ((x0 + x1) as f32 * 0.5, (y0 + y1) as f32 * 0.5);
+            let dist = || ((cx - c[0]).powi(2) + (cy - c[1]).powi(2)).sqrt() / r_max;
+            let k = match order {
+                4 => {
+                    let ring = i.min(j).min(cols - 1 - i).min(rows - 1 - j) as f32;
+                    let rings = ((cols.min(rows) + 1) / 2).max(1) as f32;
+                    let a = ((cy - hf / 2.0).atan2(cx - wf / 2.0) / std::f32::consts::TAU).rem_euclid(1.0);
+                    (ring + a) / rings
+                }
+                5 => {
+                    let ii = if j % 2 == 1 { cols - 1 - i } else { i };
+                    (j * cols + ii) as f32 / (cols * rows).max(1) as f32
+                }
+                1 => rand[0],
+                2 => dist(),
+                3 => 1.0 - dist(),
+                _ => (cx * along[0] + cy * along[1] - u_min) * inv_extent,
+            };
+            let k = fast::clamp(k + (rand[0] - k) * rnd, 0.0, 1.0);
+            let t = fast::clamp((prog - k * (1.0 - dur)) / dur, 0.0, 1.0);
+            tiles.push(Tile {
+                x0,
+                x1,
+                y0,
+                y1,
+                t,
+                rand,
+            });
+        }
+    }
+
+    let src = Image::from_pixels(w, h, frame.pixels);
+    frame.pixels.fill([0.0; 4]);
+    // Tiles at rest: exact copies.
+    for tile in tiles.iter().filter(|t| t.t <= 0.0) {
+        for y in tile.y0..tile.y1 {
+            let r = y * w + tile.x0..y * w + tile.x1;
+            if let (Some(dst), Some(s)) = (frame.pixels.get_mut(r.clone()), src.data.get(r)) {
+                dst.copy_from_slice(s);
+            }
+        }
+    }
+    // Moving tiles, the farthest along on top.
+    let mut moving: Vec<Tile> = tiles
+        .into_iter()
+        .filter(|t| t.t > 0.0 && t.t < 1.0)
+        .collect();
+    moving.sort_by(|a, b| a.t.total_cmp(&b.t));
+    let rot = p.f("rotation").to_radians();
+    let rot = if rot.is_finite() {
+        rot.clamp(-1e4, 1e4) as f32
+    } else {
+        0.0
+    };
+    let frame_diag = (wf * wf + hf * hf).sqrt();
+    for tile in &moving {
+        draw_tile(frame, &src, tile, style, rot, along, c, hf, frame_diag);
+    }
+    Ok(())
+}
+
+/// Draw one moving tile (see the crate documentation, steps 3 and 4).
+#[allow(clippy::too_many_arguments)] // The tile's whole setup; a struct would only rename it.
+fn draw_tile(
+    frame: &mut Frame,
+    src: &Image,
+    tile: &Tile,
+    style: Style,
+    rot: f32,
+    along: [f32; 2],
+    center: [f32; 2],
+    hf: f32,
+    frame_diag: f32,
+) {
+    let (w, h) = (frame.width, frame.height);
+    let t = tile.t;
+    let e = t * t * (3.0 - 2.0 * t);
+    let (tw, th) = ((tile.x1 - tile.x0) as f32, (tile.y1 - tile.y0) as f32);
+    let (cx, cy) = (tile.x0 as f32 + tw * 0.5, tile.y0 as f32 + th * 0.5);
+    let tile_diag = (tw * tw + th * th).sqrt();
+    let turn = rot * if tile.rand[1] < 0.5 { -1.0 } else { 1.0 } * (0.5 + tile.rand[2]);
+    let (mut s, mut squash, mut theta, mut off, mut alpha, mut shade) =
+        (1.0f32, 1.0f32, 0.0f32, [0.0f32; 2], 1.0f32, 1.0f32);
+    match style {
+        Style::Shrink => {
+            s = 1.0 - e;
+            theta = turn * e;
+        }
+        Style::Fade => alpha = 1.0 - e,
+        Style::Fall => {
+            off = [
+                (tile.rand[2] - 0.5) * tw * t,
+                t * t * (hf + 2.0 * tile_diag),
+            ];
+            theta = turn * t;
+        }
+        Style::Flip => {
+            squash = fast::sin_turns(0.25 * (1.0 - t)); // cos(π t / 2)
+            shade = 0.35 + 0.65 * squash;
+        }
+        Style::Scatter => {
+            let (vx, vy) = (cx - center[0], cy - center[1]);
+            let len = (vx * vx + vy * vy).sqrt();
+            let dir = if len > 1e-3 {
+                [vx / len, vy / len]
+            } else {
+                // Right at the centre: any way out.
+                let a = tile.rand[1];
+                [fast::sin_turns(a + 0.25), fast::sin_turns(a)]
+            };
+            let dist = (1.0 - (1.0 - t) * (1.0 - t))
+                * (frame_diag + 2.0 * tile_diag)
+                * (1.0 + 0.5 * tile.rand[2]);
+            off = [dir[0] * dist, dir[1] * dist];
+            theta = turn * t;
+        }
+    }
+    if alpha <= 0.0 || s <= 1e-4 || squash <= 1e-4 {
+        return;
+    }
+    // M = s·R(θ)·Q with Q = I + (squash − 1)·a·aᵀ.
+    let (sin, cos) = theta.sin_cos();
+    let k = squash - 1.0;
+    let q = [
+        [1.0 + k * along[0] * along[0], k * along[0] * along[1]],
+        [k * along[0] * along[1], 1.0 + k * along[1] * along[1]],
+    ];
+    let r = [[cos, -sin], [sin, cos]];
+    let m = [
+        [
+            s * (r[0][0] * q[0][0] + r[0][1] * q[1][0]),
+            s * (r[0][0] * q[0][1] + r[0][1] * q[1][1]),
+        ],
+        [
+            s * (r[1][0] * q[0][0] + r[1][1] * q[1][0]),
+            s * (r[1][0] * q[0][1] + r[1][1] * q[1][1]),
+        ],
+    ];
+    let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    if !det.is_finite() || det.abs() < 1e-8 {
+        return;
+    }
+    let inv = [
+        [m[1][1] / det, -m[0][1] / det],
+        [-m[1][0] / det, m[0][0] / det],
+    ];
+    // Screen pixels per tile pixel across each tile axis (1 / |∇ tile coordinate|).
+    let gx = (inv[0][0] * inv[0][0] + inv[0][1] * inv[0][1]).sqrt();
+    let gy = (inv[1][0] * inv[1][0] + inv[1][1] * inv[1][1]).sqrt();
+    let (sx_px, sy_px) = (1.0 / fast::max(gx, 1e-12), 1.0 / fast::max(gy, 1e-12));
+    // Half sizes on screen along each tile axis.
+    let (half_x, half_y) = (0.5 * tw * sx_px, 0.5 * th * sy_px);
+    let centre = [cx + off[0], cy + off[1]];
+
+    // Bounding box on screen.
+    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for (u, v) in [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)] {
+        let (u, v) = (u * tw, v * th);
+        let p = [
+            centre[0] + m[0][0] * u + m[0][1] * v,
+            centre[1] + m[1][0] * u + m[1][1] * v,
+        ];
+        for i in 0..2 {
+            lo[i] = fast::min(lo[i], p[i]);
+            hi[i] = fast::max(hi[i], p[i]);
+        }
+    }
+    if !(lo[0] < w as f32 && lo[1] < h as f32 && hi[0] > 0.0 && hi[1] > 0.0) {
+        return;
+    }
+    let bx0 = fast::max(lo[0] - 1.0, 0.0) as usize;
+    let by0 = fast::max(lo[1] - 1.0, 0.0) as usize;
+    let bx1 = (fast::min(hi[0] + 1.0, w as f32) as usize).min(w);
+    let by1 = (fast::min(hi[1] + 1.0, h as f32) as usize).min(h);
+    let (sx_lo, sx_hi) = (tile.x0 as f64 + 0.5, tile.x1 as f64 - 0.5);
+    let (sy_lo, sy_hi) = (tile.y0 as f64 + 0.5, tile.y1 as f64 - 0.5);
+    for y in by0..by1 {
+        let yc = y as f32 + 0.5 - centre[1];
+        let xc0 = bx0 as f32 + 0.5 - centre[0];
+        // Tile coordinates (relative to its centre) of the row's first pixel, then stepped.
+        let mut u = inv[0][0] * xc0 + inv[0][1] * yc;
+        let mut v = inv[1][0] * xc0 + inv[1][1] * yc;
+        let Some(row) = frame.pixels.get_mut(y * w + bx0..y * w + bx1) else {
+            continue;
+        };
+        for o in row.iter_mut() {
+            let cov_x = overlap(u.abs() * sx_px, half_x);
+            let cov_y = overlap(v.abs() * sy_px, half_y);
+            let cov = cov_x * cov_y * alpha;
+            if cov > 0.0 {
+                let sp = bilinear(
+                    src,
+                    ((cx + u) as f64).clamp(sx_lo, sx_hi),
+                    ((cy + v) as f64).clamp(sy_lo, sy_hi),
+                );
+                let a = sp[3] * cov;
+                let inv_a = 1.0 - a;
+                let g = cov * shade;
+                *o = [
+                    sp[0] * g + o[0] * inv_a,
+                    sp[1] * g + o[1] * inv_a,
+                    sp[2] * g + o[2] * inv_a,
+                    a + o[3] * inv_a,
+                ];
+            }
+            u += inv[0][0];
+            v += inv[1][0];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

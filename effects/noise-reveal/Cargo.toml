@@ -1,0 +1,16 @@
+[package]
+name = "majestic-noise-reveal"
+description = "M_NoiseReveal: organic noise dissolves with burn and glow edges, driven by Transition Completion, for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

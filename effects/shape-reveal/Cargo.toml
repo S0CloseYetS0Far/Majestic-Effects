@@ -1,0 +1,16 @@
+[package]
+name = "majestic-shape-reveal"
+description = "M_ShapeReveal: geometric transitions (linear, clock, iris shapes, blinds, checkerboard) driven by Transition Completion, for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

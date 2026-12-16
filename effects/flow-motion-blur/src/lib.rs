@@ -1,0 +1,290 @@
+//! # M_FlowMotionBlur
+//!
+//! Motion blur for footage that was shot (or rendered) without enough of it: the effect works out
+//! how every pixel moves between this frame and the frames around it, then smears each pixel
+//! along its own path as a camera shutter would have. Still parts stay sharp; fast parts blur
+//! more.
+//!
+//! It runs in the **native helper** (EffectCraft starts it; the installer sets that up). It asks
+//! EffectCraft for the layer's previous and next frames (`input_at`), the same frames a
+//! WebAssembly ABI 2 plug-in would get.
+//!
+//! **Adjustment layers.** EffectCraft gives an adjustment layer no frames at other times: its
+//! input is the composition below, rendered for the current time only, so no effect on it can
+//! see motion by itself. *Motion Source* fixes that: pick the clip (a footage layer or precomp
+//! below), and the vectors are tracked on that layer's own frames (`layer_input`), then used to
+//! blur the adjustment layer's picture. EffectCraft hands the chosen layer over centred on this
+//! one and without its Transform, so it lines up with the picture below when the clip fills the
+//! composition (the usual case for footage); a scaled or moved clip is better blurred with the
+//! effect on the clip itself. With no Motion Source on an adjustment layer the effect leaves the
+//! picture unchanged and shows why (⚠ after its name in Effect Controls). On an ordinary layer
+//! Motion Source can also take the vectors from another layer, for example a clean plate.
+//!
+//! Frames beyond 4K UHD are tracked one pyramid level coarser
+//! ([`majestic_core::flow::MAX_FLOW_PIXELS`]), so very large working frames stay fast.
+//!
+//! ## How it works
+//!
+//! 1. **Motion vectors.** Dense optical flow from this frame to the next one (`F⁺`) and to the
+//!    previous one (`F⁻`), by coarse-to-fine Lucas–Kanade (see [`majestic_core::flow`], which
+//!    explains the method). *Vector Detail* picks the resolution the vectors are refined to
+//!    (Half is four times cheaper than Full and usually indistinguishable), *Vector Smoothness*
+//!    the size of the window each vector is fitted over (larger = steadier, softer), and
+//!    *Motion Limit* the longest vector kept (it tames the odd wild vector on flashes or cuts).
+//! 2. **One frame of motion.** EffectCraft gives the frames one frame either side of a frame
+//!    boundary, or the two that bracket a time between frames. Each vector is rescaled to one
+//!    frame's motion: `F · step / gap`, where `gap` is how far that neighbour is and `step` one
+//!    frame ([`Neighbours::frame_step`]). At the first or last frame of the layer, where one
+//!    neighbour is missing, the other one's motion is mirrored (`F⁻ ≈ −F⁺`).
+//! 3. **Shutter.** A shutter open for `s = Shutter Angle / 360°` of a frame, centred on this
+//!    frame, records at pixel `x` everything that passes over it: the point seen there a time
+//!    `τ` after the centre was at `x − τ·F⁺` (`x − |τ|·F⁻` before it). The result averages the
+//!    picture at those points for `τ` spread evenly over `[−s/2, s/2]`
+//!    ([`majestic_core::flow::path_blur`]): about one sample per pixel of path (up to *Max
+//!    Samples*), bilinear, so a 30 px streak takes 30 samples and a still pixel none. 180° is
+//!    the classic film look; 360° blurs over the whole frame interval; above 360° exaggerates.
+//! 4. **View.** *Motion Vectors* shows the vectors to the next frame instead, as colours:
+//!    the hue is the direction (red = right, green-yellow = down, cyan = left, violet = up),
+//!    the saturation the speed (full at 5 % of the frame's diagonal per frame), white still.
+//!
+//! The vectors come from the pictures alone, so they are estimates: on moderate motion the blur
+//! is convincing; on very fast motion, flashes, or thin objects crossing busy backgrounds, the
+//! edges of moving things can look cut or smeared into their surroundings, as with any
+//! vector-based blur. Lower Shutter Angle or larger Vector Smoothness then helps.
+//!
+//! ## Parameters
+//!
+//! | id | name | default | |
+//! |---|---|---|---|
+//! | `shutter` | Shutter Angle | 180 | degrees of a frame the shutter is open, 0–1440 |
+//! | `samples` | Max Samples | 32 | samples per pixel at most, 2–128 |
+//! | `detail` | Vector Detail | Half | Full, Half or Quarter resolution vectors |
+//! | `smoothness` | Vector Smoothness | 3 | window radius, 1–16 |
+//! | `limit` | Motion Limit | 500 | longest vector in layer pixels per frame |
+//! | `edges` | Edges | Repeat Edge Pixels | what blur samples read past the frame |
+//! | `view` | View | Motion Blur | or Motion Vectors |
+//! | `source` | Motion Source | None | the layer the vectors are tracked on (None = this layer) |
+//! | `paths` | Motion Paths | Curved | Curved reads both neighbouring frames; Straight only the next one |
+//!
+//! **Motion Paths.** Most of a frame's cost is EffectCraft rendering the neighbouring frames
+//! for the effect (at 4K about as long as the frame itself, each). *Curved* reads both and
+//! tracks the motion to each, so a curved or accelerating path bends (step 1). *Straight*
+//! reads only the next frame and takes the motion behind as the mirror of the motion ahead,
+//! `F⁻ = −F⁺` (straight, steady motion through the frame, as at a clip's first frame): one
+//! neighbour and one flow fewer, about a third less time per frame, and a look that differs
+//! only where motion curves or changes speed within a frame. At the last frame of a clip
+//! (no next frame) it reads the previous one instead.
+
+use majestic_core::flow::{self, Flow, Settings};
+use majestic_core::flowcache;
+use majestic_core::params::{
+    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, layer, popup, slider,
+};
+use majestic_core::sample::Edge;
+use majestic_core::time::{Neighbours, Side, TimeHost, neighbour_times};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px};
+
+pub const PARAMS: &[ParamDef] = &[
+    slider(
+        "shutter",
+        "Shutter Angle",
+        180.0,
+        0.0,
+        1440.0,
+        0.0,
+        720.0,
+        0,
+    ),
+    slider("samples", "Max Samples", 32.0, 2.0, 128.0, 4.0, 64.0, 0),
+    popup("detail", "Vector Detail", &["Full", "Half", "Quarter"], 1),
+    slider(
+        "smoothness",
+        "Vector Smoothness",
+        3.0,
+        1.0,
+        16.0,
+        1.0,
+        10.0,
+        0,
+    ),
+    slider("limit", "Motion Limit", 500.0, 0.0, 4000.0, 0.0, 1000.0, 0),
+    popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels"], 1),
+    popup("view", "View", &["Motion Blur", "Motion Vectors"], 0),
+    layer("source", "Motion Source"),
+    // Last, so projects saved before it keep every other value where it was.
+    popup(
+        "paths",
+        "Motion Paths",
+        &["Curved (Both Frames)", "Straight (Next Frame, Faster)"],
+        0,
+    ),
+];
+
+pub const DEF: EffectDef = EffectDef {
+    id: "com.majestic.flowmotionblur",
+    name: "M_FlowMotionBlur",
+    category: CATEGORY,
+    version: VERSION,
+    author: AUTHOR,
+    description: "Automatic motion blur: tracks every pixel between the neighbouring frames (optical flow) and blurs it along its path, with a shutter angle. On an adjustment layer, set Motion Source to the clip.",
+    params: PARAMS,
+};
+
+/// Why nothing happens on an adjustment layer without a Motion Source (shown on the effect).
+pub const NEEDS_SOURCE: &str = "M_FlowMotionBlur: no other frames here. EffectCraft gives adjustment layers no frames at other times: set Motion Source to the clip below (or apply the effect to the clip itself).";
+
+/// The motion from the current frame to `side`, rescaled to one frame (`step` seconds).
+fn motion_to(
+    cur: &flowcache::Keyed,
+    side: Side,
+    w: usize,
+    h: usize,
+    s: &Settings,
+    time: f64,
+    step: f64,
+) -> Option<Flow> {
+    let gap = (side.time - time).abs();
+    if side.pixels.len() != w * h || gap.is_nan() || gap <= 0.0 {
+        return None;
+    }
+    // From the cache when the same two pictures were tracked before (scrubbing back and forth,
+    // or the next frame, which needs two of this frame's three pyramids).
+    let f = flowcache::flow(cur, &flowcache::pyramid(side.pixels, w, h), s);
+    Some(f.as_ref().clone().scaled((step / gap) as f32))
+}
+
+/// The motion to the next frame and to the previous one (one frame each), mirroring a missing
+/// side. `None` when there is no other frame at all. The current frame's pyramid is built once
+/// and shared by both directions.
+pub fn motion(
+    cur: &[majestic_core::Px],
+    w: usize,
+    h: usize,
+    n: &Neighbours,
+    time: f64,
+    s: &Settings,
+) -> Option<(Flow, Flow)> {
+    let step = n.frame_step(time)?;
+    let pc = flowcache::pyramid(cur, w, h);
+    let ahead = n
+        .next
+        .and_then(|side| motion_to(&pc, side, w, h, s, time, step));
+    let behind = n
+        .prev
+        .and_then(|side| motion_to(&pc, side, w, h, s, time, step));
+    match (ahead, behind) {
+        (Some(a), Some(b)) => Some((a, b)),
+        (Some(a), None) => {
+            let b = a.negated();
+            Some((a, b))
+        }
+        (None, Some(b)) => Some((b.negated(), b)),
+        (None, None) => None,
+    }
+}
+
+/// Render at layer time `time`, reading the neighbouring frames from EffectCraft: this layer's
+/// input, or with a Motion Source that layer's frames (the current one too, so the vectors are
+/// tracked on one picture and applied to this one).
+pub fn render(
+    frame: &mut Frame,
+    p: &Params,
+    time: f64,
+    host: &mut dyn TimeHost,
+) -> Result<(), Error> {
+    let n = frame.width.saturating_mul(frame.height);
+    if n == 0 {
+        return Ok(());
+    }
+    let (tp, tn) = neighbour_times(time, host.frame_rate());
+    let own = p.layer("source").is_none();
+    let fetch = |host: &mut dyn TimeHost, t: f64| -> Option<Vec<Px>> {
+        let px = if own {
+            host.frame_at(t)
+        } else {
+            host.layer_at("source", t)
+        };
+        px.filter(|v| v.len() == n)
+    };
+    let (prev, next) = if p.e("paths") == 1 {
+        // Straight: the next frame alone (the previous one only where there is no next).
+        let next = fetch(host, tn);
+        let prev = if next.is_none() { fetch(host, tp) } else { None };
+        (prev, next)
+    } else {
+        (fetch(host, tp), fetch(host, tn))
+    };
+    let cur = if own { None } else { fetch(host, time) };
+    if prev.is_none() && next.is_none() {
+        return if own {
+            Err(Error::Message(NEEDS_SOURCE))
+        } else {
+            Ok(())
+        };
+    }
+    if !own && cur.is_none() {
+        return Ok(());
+    }
+    fn side(time: f64, px: &Option<Vec<Px>>) -> Option<Side<'_>> {
+        px.as_ref().map(|v| Side {
+            time,
+            pixels: v.as_slice(),
+        })
+    }
+    let nb = Neighbours {
+        prev: side(tp, &prev),
+        next: side(tn, &next),
+    };
+    blur(frame, p, time, &nb, cur.as_deref())
+}
+
+/// The effect on `frame` with its neighbouring frames `n` given. The vectors are tracked from
+/// `vectors_from` (the Motion Source's current frame, on the same grid) to the neighbours, or
+/// from the frame itself when it is `None`.
+pub fn blur(
+    frame: &mut Frame,
+    p: &Params,
+    time: f64,
+    n: &Neighbours,
+    vectors_from: Option<&[Px]>,
+) -> Result<(), Error> {
+    let (w, h) = (frame.width, frame.height);
+    if w == 0 || h == 0 {
+        return Ok(());
+    }
+    if w.saturating_mul(h) > MAX_PIXELS {
+        return Err(Error::TooLarge);
+    }
+    let vectors = p.e("view") == 1;
+    let shutter = (p.f("shutter") / 360.0) as f32;
+    if !vectors && (shutter.is_nan() || shutter <= 0.0) {
+        return Ok(());
+    }
+    let s = Settings::from_params(p.e("detail"), p.f("smoothness"), p.f("limit"), frame.scale);
+    let from = vectors_from
+        .filter(|v| v.len() == frame.pixels.len())
+        .unwrap_or(frame.pixels);
+    let Some((ahead, behind)) = motion(from, w, h, n, time, &s) else {
+        return Ok(());
+    };
+    if vectors {
+        let full = (0.05 * ((w * w + h * h) as f32).sqrt()).max(1.0);
+        for (o, v) in frame.pixels.iter_mut().zip(&ahead.d) {
+            *o = flow::vector_color(*v, full);
+        }
+        return Ok(());
+    }
+    let edge = if p.e("edges") == 1 {
+        Edge::Repeat
+    } else {
+        Edge::Transparent
+    };
+    let img = Image::from_pixels(w, h, frame.pixels);
+    let samples = p.f("samples").round().clamp(2.0, 128.0) as usize;
+    let out = flow::path_blur(&img, &ahead, &behind, shutter, samples, edge);
+    frame.pixels.copy_from_slice(&out);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

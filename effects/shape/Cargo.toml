@@ -1,0 +1,16 @@
+[package]
+name = "majestic-shape"
+description = "M_Shape: rectangle, ellipse, polygon, star and ring shapes with fill and stroke, for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

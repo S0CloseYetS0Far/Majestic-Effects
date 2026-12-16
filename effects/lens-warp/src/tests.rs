@@ -1,0 +1,120 @@
+use super::*;
+use majestic_core::params::{flat_len, manifest_json, validate, with};
+use majestic_core::testing::test_card;
+
+fn warp(set: &[(&str, &[f64])], time: f64) -> Warp {
+    let flat = with(PARAMS, [200.0, 100.0], set);
+    Warp::new(&Params::new(PARAMS, &flat), 200, 100, 1.0, time)
+}
+
+fn run(img: &Image, set: &[(&str, &[f64])]) -> Image {
+    let flat = with(PARAMS, [img.width as f64, img.height as f64], set);
+    let mut out = img.clone();
+    let mut frame = Frame { width: out.width, height: out.height, pixels: &mut out.data, scale: 1.0 };
+    render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
+    out
+}
+
+fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+}
+
+#[test]
+fn manifest_is_what_effectcraft_accepts() {
+    validate(&DEF).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
+    assert_eq!(v["name"], "M_LensWarp");
+    assert_eq!(v["category"], "Majestic VFX");
+    assert_eq!(flat_len(PARAMS), 10 + 4);
+}
+
+#[test]
+fn amount_zero_changes_nothing() {
+    let card = test_card(false);
+    for mode in 0..4 {
+        assert_eq!(run(&card, &[("mode", &[mode as f64]), ("amount", &[0.0])]), card, "mode {mode}");
+    }
+    assert_eq!(run(&card, &[("mode", &[4.0]), ("height", &[0.0])]), card);
+}
+
+#[test]
+fn bubble_magnifies_the_middle_and_leaves_the_outside() {
+    let w = warp(&[("radius", &[40.0]), ("amount", &[50.0])], 0.0);
+    let c = [100.0, 50.0];
+    // A point 10 px out reads closer to the centre (magnified).
+    assert!(dist(w.source([110.0, 50.0]), c) < 10.0);
+    // Outside the radius: untouched; at the rim: continuous.
+    assert_eq!(w.source([150.0, 50.0]), [150.0, 50.0]);
+    assert!(dist(w.source([139.9, 50.0]), [139.9, 50.0]) < 0.05);
+    let pinch = warp(&[("radius", &[40.0]), ("amount", &[-50.0])], 0.0);
+    assert!(dist(pinch.source([110.0, 50.0]), c) > 10.0);
+}
+
+#[test]
+fn vortex_turns_but_keeps_the_distance() {
+    let w = warp(&[("mode", &[1.0]), ("radius", &[40.0]), ("amount", &[25.0])], 0.0);
+    let q = w.source([110.0, 50.0]);
+    assert!((dist(q, [100.0, 50.0]) - 10.0).abs() < 0.05);
+    assert!((q[1] - 50.0).abs() > 2.0, "turned: {q:?}");
+}
+
+#[test]
+fn fish_eye_reads_further_out_at_the_edges() {
+    let w = warp(&[("mode", &[2.0]), ("amount", &[50.0])], 0.0);
+    assert_eq!(w.source([100.0, 50.0]), [100.0, 50.0]);
+    assert!(w.source([190.0, 50.0])[0] > 190.0);
+    let pin = warp(&[("mode", &[2.0]), ("amount", &[-50.0])], 0.0);
+    assert!(pin.source([190.0, 50.0])[0] < 190.0);
+}
+
+#[test]
+fn waves_and_ripples_move_with_time() {
+    let set = [("mode", &[4.0][..]), ("height", &[10.0]), ("wavelength", &[50.0]), ("speed", &[1.0])];
+    let a = warp(&set, 0.0).source([60.0, 50.0]);
+    let b = warp(&set, 0.25).source([60.0, 50.0]);
+    assert_ne!(a, b);
+    // Direction 0 (up): only y moves.
+    assert_eq!(a[0], 60.0);
+    // A full cycle later it's back.
+    let c = warp(&set, 1.0).source([60.0, 50.0]);
+    assert!(dist(a, c) < 1e-3);
+    let r = warp(&[("mode", &[5.0]), ("radius", &[80.0]), ("height", &[10.0])], 0.3);
+    let q = r.source([120.0, 50.0]);
+    assert!((q[1] - 50.0).abs() < 1e-4, "radial only");
+    assert_eq!(r.source([190.0, 50.0]), [190.0, 50.0]);
+}
+
+#[test]
+fn magnify_scales_inside_by_amount() {
+    let w = warp(&[("mode", &[6.0]), ("radius", &[50.0]), ("amount", &[50.0])], 0.0);
+    // 2^(0.5*2) = 2x: 10 px out reads 5 px out.
+    let q = w.source([110.0, 50.0]);
+    assert!((q[0] - 105.0).abs() < 1e-3, "{q:?}");
+    assert_eq!(w.source([160.0, 50.0]), [160.0, 50.0]);
+}
+
+#[test]
+fn polar_maps_the_angle_across() {
+    let w = warp(&[("mode", &[3.0]), ("amount", &[100.0])], 0.0);
+    // Straight above the centre: angle 0 -> x = half way (the seam is straight down).
+    let up = w.source([100.0, 20.0]);
+    assert!((up[0] - 100.0).abs() < 0.5, "{up:?}");
+    let right = w.source([150.0, 50.0]);
+    assert!((right[0] - 150.0).abs() < 0.5, "{right:?}");
+}
+
+#[test]
+fn waves_2_and_puddle_move_pixels_and_change_over_time() {
+    let card = majestic_core::testing::test_card(false);
+    let go = |mode: f64, t: f64| {
+        let flat = with(PARAMS, [card.width as f64, card.height as f64], &[("mode", &[mode]), ("height", &[4.0]), ("wavelength", &[10.0]), ("radius", &[30.0])]);
+        let mut o = card.clone();
+        let mut frame = Frame { width: o.width, height: o.height, pixels: &mut o.data, scale: 1.0 };
+        render(&mut frame, &Params::new(PARAMS, &flat), t).unwrap();
+        o
+    };
+    for mode in [7.0, 8.0] {
+        assert_ne!(go(mode, 0.3), card, "mode {mode} moves pixels");
+        assert_ne!(go(mode, 0.3), go(mode, 0.6), "mode {mode} animates");
+    }
+}

@@ -1,0 +1,6 @@
+# Build output (rebuilt by build.ps1)
+/target/
+/helper/target/
+/tools/bench/target/
+/dist/
+/out/

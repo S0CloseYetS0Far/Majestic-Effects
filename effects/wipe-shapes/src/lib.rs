@@ -1,0 +1,227 @@
+//! # M_WipeShapes
+//!
+//! Patterned wipes (a transition: *Transition Completion* 0 % untouched, 100 % gone). Each
+//! pixel gets a **reveal value** `s` in 0–1, the moment it disappears, and goes when the
+//! threshold passes it, with a soft edge (*Softness*) and an optional coloured edge line
+//! (*Edge Width*, *Edge Color*), as in `majestic_core::transition`. The patterns:
+//!
+//! * **Wedge**: a clock hand sweeping from *Angle* around *Center*; **Double Wedge** opens both
+//!   ways from *Angle*; **Four Wedges** opens four ways.
+//! * **Rings**: concentric rings *Size* apart, each wiping from its inside out.
+//! * **Dots**: a grid of dots growing in each *Size* cell until they cover it.
+//! * **Cells**: irregular (Voronoi) cells, each going at its own random moment, from its
+//!   centre out.
+//! * **Blobs**: soft fractal-noise blobs; **Plasma**: a sum of sine waves; **Moire**: the
+//!   interference of two sets of rings.
+//! * **Weave**: a woven grid whose strips slide away, crossways in alternate cells.
+//! * **Stripes**: parallel stripes across *Angle*, each wiping along its width.
+//! * **Bubbles** / **Pointalize**: round holes (big, or small dots) opening at random moments.
+//! * **Flux**: a wipe that flows like liquid (fractal noise folded by more noise).
+//!
+//! The ends are exact: nothing changes at 0 %, nothing is left at 100 %.
+
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo,
+    clippy::unreachable
+)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+use majestic_core::fast::{atan2_turns, sin_turns};
+use majestic_core::noise::{Gradient, hash2, unit};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, point, popup, slider};
+use majestic_core::transition::{PROGRESS, bump, keep, progress, threshold};
+use majestic_core::{Error, Frame, MAX_PIXELS};
+
+pub const PATTERNS: &[&str] =
+    &["Wedge", "Double Wedge", "Four Wedges", "Rings", "Dots", "Cells", "Blobs", "Plasma", "Moire", "Weave", "Stripes", "Bubbles", "Flux", "Pointalize"];
+
+pub const PARAMS: &[ParamDef] = &[
+    PROGRESS,
+    popup("pattern", "Pattern", PATTERNS, 0),
+    point("center", "Center", [0.5, 0.5]),
+    angle("angle", "Angle", 0.0),
+    slider("size", "Size", 120.0, 2.0, 10_000.0, 10.0, 800.0, 1),
+    slider("softness", "Softness %", 5.0, 0.0, 100.0, 0.0, 50.0, 1),
+    slider("edgeWidth", "Edge Width %", 0.0, 0.0, 50.0, 0.0, 20.0, 1),
+    color("edgeColor", "Edge Color", [1.0, 0.75, 0.3, 1.0]),
+    slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
+];
+
+pub const DEF: EffectDef = EffectDef {
+    id: "com.majestic.wipeshapes",
+    name: "M_WipeShapes",
+    category: CATEGORY,
+    version: VERSION,
+    author: AUTHOR,
+    description: "Patterned wipes: wedges, rings, dots, cells, blobs, plasma, moire, weave and stripes, with soft and coloured edges.",
+    params: PARAMS,
+};
+
+majestic_core::export_effect!(crate::DEF, crate::render);
+
+/// The settings of one frame.
+pub struct Pattern {
+    pub kind: usize,
+    pub c: [f32; 2],
+    pub turn: f32,
+    pub size: f32,
+    pub seed: u32,
+    pub noise: Gradient,
+}
+
+impl Pattern {
+    /// The reveal value of point `p` (buffer pixels), 0–1.
+    pub fn reveal(&self, p: [f32; 2]) -> f32 {
+        let (dx, dy) = (p[0] - self.c[0], p[1] - self.c[1]);
+        let s = self.size;
+        // Angle from straight up, clockwise, in turns, measured from Angle.
+        let ang = || (atan2_turns(dx, -dy) - self.turn).rem_euclid(1.0);
+        let v = match self.kind {
+            0 => ang(),
+            1 => {
+                let a = ang();
+                a.min(1.0 - a) * 2.0
+            }
+            2 => {
+                let a = (ang() * 4.0).fract();
+                a.min(1.0 - a) * 2.0
+            }
+            3 => ((dx * dx + dy * dy).sqrt() / s).fract(),
+            4 => {
+                let (fx, fy) = ((dx / s).rem_euclid(1.0) - 0.5, (dy / s).rem_euclid(1.0) - 0.5);
+                (fx * fx + fy * fy).sqrt() / std::f32::consts::FRAC_1_SQRT_2
+            }
+            5 => {
+                // Nearest of the jittered points of the 3 × 3 cells around.
+                let (gx, gy) = ((dx / s).floor(), (dy / s).floor());
+                let mut best = (f32::INFINITY, 0u32);
+                for j in -1..=1 {
+                    for i in -1..=1 {
+                        let (cx, cy) = (gx + i as f32, gy + j as f32);
+                        let h = hash2(cx as i32 as u32, cy as i32 as u32, self.seed);
+                        let px = (cx + 0.15 + 0.7 * unit(h)) * s;
+                        let py = (cy + 0.15 + 0.7 * unit(h ^ 0x9e37_79b9)) * s;
+                        let d = (dx - px).powi(2) + (dy - py).powi(2);
+                        if d < best.0 {
+                            best = (d, h);
+                        }
+                    }
+                }
+                0.75 * unit(best.1 ^ 0x51) + 0.25 * (best.0.sqrt() / s).min(1.0)
+            }
+            6 => 0.5 + self.noise.fbm(dx / s, dy / s, 0.0, 3.0, 0.5) * 0.9,
+            7 => {
+                let (u, w) = (dx / s, dy / s);
+                let sum = sin_turns(u * 0.5) + sin_turns(w * 0.37 + 0.2) + sin_turns((u + w) * 0.29 + 0.5) + sin_turns((u * u + w * w).sqrt() * 0.4);
+                0.5 + sum / 8.0
+            }
+            8 => {
+                let off = s * 0.37;
+                let r1 = (dx * dx + dy * dy).sqrt();
+                let r2 = ((dx - off).powi(2) + (dy - off * 0.6).powi(2)).sqrt();
+                (0.5 + 0.25 * (sin_turns(r1 / s * 3.0) + sin_turns(r2 / s * 3.0))).clamp(0.0, 1.0)
+            }
+            9 => {
+                let (cx, cy) = ((dx / s).floor(), (dy / s).floor());
+                let (fx, fy) = ((dx / s).rem_euclid(1.0), (dy / s).rem_euclid(1.0));
+                let along = if (cx as i64 + cy as i64).rem_euclid(2) == 0 { fx } else { fy };
+                0.6 * along + 0.4 * unit(hash2(cx as i32 as u32, cy as i32 as u32, self.seed ^ 0x77))
+            }
+            10 => {
+                let (sn, cs) = (sin_turns(self.turn), sin_turns(self.turn + 0.25));
+                let across = dx * cs + dy * sn;
+                (across / s).rem_euclid(1.0)
+            }
+            11 | 13 => {
+                // Bubbles (or small Pointalize dots): round holes opening at random moments.
+                let cell = if self.kind == 13 { s * 0.25 } else { s };
+                let (gx, gy) = ((dx / cell).floor(), (dy / cell).floor());
+                let mut best = (f32::INFINITY, 0u32);
+                for j in -1..=1 {
+                    for i in -1..=1 {
+                        let (cx, cy) = (gx + i as f32, gy + j as f32);
+                        let h = hash2(cx as i32 as u32, cy as i32 as u32, self.seed ^ 0xb0b);
+                        let px = (cx + 0.5 + 0.3 * (unit(h) - 0.5)) * cell;
+                        let py = (cy + 0.5 + 0.3 * (unit(h ^ 7) - 0.5)) * cell;
+                        let d = ((dx - px).powi(2) + (dy - py).powi(2)).sqrt() / cell;
+                        if d < best.0 {
+                            best = (d, h);
+                        }
+                    }
+                }
+                let spread = if self.kind == 13 { 0.85 } else { 0.6 };
+                spread * unit(best.1 ^ 0x33) + (1.0 - spread) * (best.0 / 0.75).min(1.0)
+            }
+            _ => {
+                // Flux: noise flowing sideways, folded by more noise.
+                let a = self.noise.fbm(dx / s * 0.5, dy / s * 0.5, 2.0, 2.0, 0.5);
+                0.5 + self.noise.fbm(dx / s + a * 1.5, dy / s * 0.4, 0.0, 3.0, 0.5) * 0.9
+            }
+        };
+        v.clamp(0.0, 1.0)
+    }
+}
+
+pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
+    let (w, h) = (frame.width, frame.height);
+    if w.saturating_mul(h) > MAX_PIXELS {
+        return Err(Error::TooLarge);
+    }
+    let pr = progress(p.f("progress"));
+    if w == 0 || h == 0 || pr <= 0.0 {
+        return Ok(());
+    }
+    if pr >= 1.0 {
+        frame.pixels.fill([0.0; 4]);
+        return Ok(());
+    }
+    let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
+    let sc = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale as f32 } else { 1.0 };
+    let c = p.point("center", [w as f64, h as f64]);
+    let seed = fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32;
+    let pat = Pattern {
+        kind: p.e("pattern").min(PATTERNS.len() - 1),
+        c: [c[0] as f32, c[1] as f32],
+        turn: (fin(p.f("angle"), 0.0) / 360.0) as f32,
+        size: (fin(p.f("size"), 120.0).max(2.0) as f32 * sc).max(1.0),
+        seed,
+        noise: Gradient::new(seed),
+    };
+    let soft = (fin(p.f("softness"), 5.0).clamp(0.0, 100.0) / 100.0) as f32;
+    let edge = (fin(p.f("edgeWidth"), 0.0).clamp(0.0, 50.0) / 100.0) as f32;
+    let ec = p.color("edgeColor");
+    let th = threshold(pr, soft / 2.0 + edge);
+    // Blobs, Plasma and Flux are smooth: their reveal values come from a coarse grid.
+    let smooth = matches!(pat.kind, 6 | 7 | 12);
+    let field = smooth.then(|| {
+        majestic_core::fill::coarse_field(w, h, majestic_core::fill::grid_step(pat.size / 4.0), |x, y| [pat.reveal([x, y]), 0.0, 0.0, 0.0])
+    });
+    majestic_core::par::rows(frame.pixels, w, |y0, band| {
+        for (i, px) in band.iter_mut().enumerate() {
+            let pt = [(i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5];
+            let sv = match &field {
+                Some(f) => f.get(y0 * w + i).map_or(0.0, |v| v[0]),
+                None => pat.reveal(pt),
+            };
+            let d = sv - th;
+            let k = keep(d, soft);
+            let mut o = px.map(|v| v * k);
+            if edge > 0.0 {
+                // A line of Edge Color just inside the edge.
+                let g = bump((d - edge * 0.5) / (edge * 0.5).max(1e-4)) * k;
+                for c in 0..3 {
+                    o[c] += (ec[c] * o[3] - o[c]) * g;
+                }
+            }
+            *px = o;
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

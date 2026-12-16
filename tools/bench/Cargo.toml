@@ -1,0 +1,15 @@
+# Runs a Majestic plug-in the way EffectCraft does (the wasmi interpreter with fuel metering) and
+# reports its cost: instructions ("fuel") per pixel, and time.
+#
+#   cargo run --release --manifest-path tools/bench/Cargo.toml -- <plugin.wasm> [W H] [id=value[,value…]]…
+[package]
+name = "majestic-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+wasmi = { version = "2", default-features = false, features = ["std", "validate", "deterministic", "portable-dispatch"] }
+serde_json = "1"

@@ -1,0 +1,17 @@
+[package]
+name = "majestic-glitch-jitter"
+description = "M_GlitchJitter: random jolts of blur, colour, light, scale, slide and time, for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# Helper only (the Time operator reads frames several frames away): no .wasm.
+crate-type = ["rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

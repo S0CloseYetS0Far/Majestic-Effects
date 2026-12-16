@@ -1,0 +1,189 @@
+//! # M_ToneMap
+//!
+//! Replaces each pixel's colour by a colour picked by its brightness: a gradient map.
+//!
+//! * **Monochrome**: black → *Color 2* → white (a tinted black-and-white picture).
+//! * **Duotone**: *Color 1* (darks) → *Color 2* (lights).
+//! * **Tritone**: *Color 1* → *Color 2* (mid-tones) → *Color 3*.
+//! * **Quadtone**: *Color 1* → *Color 2* → *Color 3* → *Color 4*, evenly spaced.
+//! * **Pseudo Color**: a spectrum, blue (dark) through cyan, green and yellow to red (light),
+//!   the false-colour look of heat and density maps.
+//! * **Multitone**: *Color 1* … *Color 8*, each placed at its own brightness (*Color N At*);
+//!   *Band Softness* 100 % blends smoothly between neighbours, 0 % makes hard bands (posterized
+//!   colour steps).
+//!
+//! Brightness is Rec. 709 luma of the straight colour, clamped to 0–1, then shaped by
+//! **Balance** (a gamma: positive pushes more of the picture towards the light colours) and
+//! **Contrast** (an S-curve about the middle). The map itself is a 1024-entry table, so each
+//! pixel costs one look-up. *Mix* blends with the original; alpha is kept.
+
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo,
+    clippy::unreachable
+)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+use majestic_core::color::luma;
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, popup, slider};
+use majestic_core::{Error, Frame, MAX_PIXELS};
+
+pub const TONES: &[&str] = &["Monochrome", "Duotone", "Tritone", "Quadtone", "Pseudo Color", "Multitone"];
+
+pub const PARAMS: &[ParamDef] = &[
+    popup("tones", "Tones", TONES, 1),
+    color("color1", "Color 1 (Darks)", [0.04, 0.05, 0.22, 1.0]),
+    color("color2", "Color 2", [0.95, 0.5, 0.18, 1.0]),
+    color("color3", "Color 3", [1.0, 0.86, 0.55, 1.0]),
+    color("color4", "Color 4 (Quadtone Lights)", [1.0, 1.0, 0.95, 1.0]),
+    slider("balance", "Balance", 0.0, -100.0, 100.0, -100.0, 100.0, 0),
+    slider("contrast", "Contrast", 0.0, -100.0, 100.0, -100.0, 100.0, 0),
+    slider("mix", "Mix", 100.0, 0.0, 100.0, 0.0, 100.0, 1),
+    // Multitone (1.19.0): four more colours and where each of the eight sits (the defaults
+    // run dark blue, orange, peach, light yellow, cream, white).
+    color("color5", "Color 5", [0.98, 0.62, 0.45, 1.0]),
+    color("color6", "Color 6", [0.95, 0.78, 0.7, 1.0]),
+    color("color7", "Color 7", [0.98, 0.92, 0.85, 1.0]),
+    color("color8", "Color 8", [1.0, 1.0, 1.0, 1.0]),
+    slider("at1", "Color 1 At %", 0.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("at2", "Color 2 At %", 25.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("at3", "Color 3 At %", 45.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("at4", "Color 4 At %", 100.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("at5", "Color 5 At %", 35.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("at6", "Color 6 At %", 60.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("at7", "Color 7 At %", 80.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("at8", "Color 8 At %", 100.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("softness", "Band Softness %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
+];
+
+pub const DEF: EffectDef = EffectDef {
+    id: "com.majestic.tonemap",
+    name: "M_ToneMap",
+    category: CATEGORY,
+    version: VERSION,
+    author: AUTHOR,
+    description: "Gradient map by brightness: monochrome tint, duotone, tritone, quadtone or pseudo colour, with balance and contrast.",
+    params: PARAMS,
+};
+
+majestic_core::export_effect!(crate::DEF, crate::render);
+
+/// The colour stops (evenly spaced from dark to light) of a tone mode.
+pub fn stops(mode: usize, c: [[f32; 3]; 4]) -> Vec<[f32; 3]> {
+    match mode {
+        0 => vec![[0.0; 3], c[1], [1.0; 3]],
+        2 => vec![c[0], c[1], c[2]],
+        3 => c.to_vec(),
+        4 => vec![[0.0, 0.0, 0.6], [0.0, 0.45, 1.0], [0.0, 0.85, 0.75], [0.15, 0.9, 0.1], [1.0, 0.9, 0.0], [1.0, 0.45, 0.0], [0.9, 0.0, 0.0]],
+        _ => vec![c[0], c[1]],
+    }
+}
+
+/// The colour at `t` (0–1) along evenly spaced stops.
+pub fn along(stops: &[[f32; 3]], t: f32) -> [f32; 3] {
+    let n = stops.len();
+    if n == 0 {
+        return [0.0; 3];
+    }
+    if n == 1 {
+        return stops[0];
+    }
+    let x = t.clamp(0.0, 1.0) * (n - 1) as f32;
+    let i = (x as usize).min(n - 2);
+    let f = x - i as f32;
+    let (a, b) = (stops[i], stops[i + 1]);
+    [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * f)
+}
+
+/// Brightness 0–1 shaped by balance (gamma `2^(−balance/50)`) and contrast (a blend towards
+/// smoothstep, or away from it for negative values).
+pub fn shape(l: f32, balance: f32, contrast: f32) -> f32 {
+    let mut t = l.clamp(0.0, 1.0);
+    if balance != 0.0 {
+        t = t.powf((-balance / 50.0).exp2());
+    }
+    if contrast != 0.0 {
+        let s = t * t * (3.0 - 2.0 * t);
+        t = (t + (s - t) * contrast * 2.0).clamp(0.0, 1.0);
+    }
+    t
+}
+
+/// The colour at `t` among `stops` placed at their own positions (any order), blended across
+/// each gap with `soft` (1 linear, 0 a hard step at the gap's middle).
+pub fn placed(stops: &[(f32, [f32; 3])], t: f32, soft: f32) -> [f32; 3] {
+    let mut s: Vec<(f32, [f32; 3])> = stops.to_vec();
+    s.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (Some(first), Some(last)) = (s.first().copied(), s.last().copied()) else { return [0.0; 3] };
+    if t <= first.0 {
+        return first.1;
+    }
+    if t >= last.0 {
+        return last.1;
+    }
+    for w in s.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if t <= b.0 {
+            let f = if b.0 - a.0 > 1e-6 { (t - a.0) / (b.0 - a.0) } else { 1.0 };
+            let f = ((f - 0.5) / soft.max(1e-3) + 0.5).clamp(0.0, 1.0);
+            return [0, 1, 2].map(|k| a.1[k] + (b.1[k] - a.1[k]) * f);
+        }
+    }
+    last.1
+}
+
+const N: usize = 1024;
+
+pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
+    if frame.width.saturating_mul(frame.height) > MAX_PIXELS {
+        return Err(Error::TooLarge);
+    }
+    let mix = (p.f("mix") / 100.0).clamp(0.0, 1.0) as f32;
+    if mix.is_nan() || mix <= 0.0 {
+        return Ok(());
+    }
+    let col = |id: &str| {
+        let c = p.color(id);
+        [c[0], c[1], c[2]]
+    };
+    let st = stops(p.e("tones"), [col("color1"), col("color2"), col("color3"), col("color4")]);
+    let fin = |v: f64| if v.is_finite() { v.clamp(-100.0, 100.0) as f32 } else { 0.0 };
+    let (bal, con) = (fin(p.f("balance")), fin(p.f("contrast")) / 100.0);
+    let table: Vec<[f32; 3]> = if p.e("tones") == 5 {
+        let pos = |k: usize| {
+            let v = p.f(&format!("at{k}"));
+            if v.is_finite() { (v.clamp(0.0, 100.0) / 100.0) as f32 } else { (k - 1) as f32 / 7.0 }
+        };
+        let st: Vec<(f32, [f32; 3])> = (1..=8).map(|k| (pos(k), col(&format!("color{k}")))).collect();
+        let soft = p.f("softness");
+        let soft = if soft.is_finite() { (soft.clamp(0.0, 100.0) / 100.0) as f32 } else { 1.0 };
+        (0..=N).map(|i| placed(&st, shape(i as f32 / N as f32, bal, con), soft)).collect()
+    } else {
+        (0..=N).map(|i| along(&st, shape(i as f32 / N as f32, bal, con))).collect()
+    };
+    majestic_core::par::rows(frame.pixels, frame.width, |_, band| {
+        for px in band.iter_mut() {
+            let a = px[3];
+            if a <= 1e-6 {
+                continue;
+            }
+            let rgb = [px[0] / a, px[1] / a, px[2] / a];
+            let l = luma(rgb);
+            let x = if l.is_finite() { l.clamp(0.0, 1.0) * N as f32 } else { 0.0 };
+            let i = (x as usize).min(N - 1);
+            let f = x - i as f32;
+            let (c0, c1) = (table[i], table[i + 1]);
+            for k in 0..3 {
+                let m = c0[k] + (c1[k] - c0[k]) * f;
+                px[k] = (rgb[k] + (m - rgb[k]) * mix) * a;
+            }
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

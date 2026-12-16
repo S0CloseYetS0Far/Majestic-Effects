@@ -1,0 +1,16 @@
+[package]
+name = "majestic-flow-motion-blur"
+description = "M_FlowMotionBlur: motion blur from optical flow between the neighbouring frames (native helper), for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

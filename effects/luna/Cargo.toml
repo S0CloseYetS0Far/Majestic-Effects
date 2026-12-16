@@ -1,0 +1,16 @@
+[package]
+name = "majestic-luna"
+description = "M_Luna: a moon with phases, craters, glow and halo, for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

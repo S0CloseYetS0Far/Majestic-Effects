@@ -1,0 +1,16 @@
+[package]
+name = "majestic-color-tweak"
+description = "M_ColorTweak: hue, saturation, brightness, gamma, channel swap, posterize, solarize, threshold and invert, for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

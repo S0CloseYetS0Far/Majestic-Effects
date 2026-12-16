@@ -1,0 +1,58 @@
+use super::*;
+use majestic_core::Image;
+use majestic_core::params::{flat_len, manifest_json, validate, with};
+
+fn run(img: &Image, set: &[(&str, &[f64])]) -> Image {
+    let flat = with(PARAMS, [img.width as f64, img.height as f64], set);
+    let mut out = img.clone();
+    let mut frame = Frame { width: out.width, height: out.height, pixels: &mut out.data, scale: 1.0 };
+    render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
+    out
+}
+
+fn white() -> Image {
+    Image { width: 200, height: 120, data: vec![[1.0; 4]; 200 * 120] }
+}
+
+fn kept(img: &Image) -> f32 {
+    img.data.iter().map(|p| p[3]).sum::<f32>() / img.data.len() as f32
+}
+
+#[test]
+fn manifest_is_what_effectcraft_accepts() {
+    validate(&DEF).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
+    assert_eq!(v["name"], "M_WipeShapes");
+    assert_eq!(v["category"], "Majestic VFX");
+    assert_eq!(flat_len(PARAMS), 8 + 1 + 4);
+}
+
+#[test]
+fn every_pattern_is_exact_at_the_ends_and_wipes_steadily() {
+    for (pat, name) in PATTERNS.iter().enumerate() {
+        let pt = [pat as f64];
+        let start = run(&white(), &[("pattern", &pt), ("progress", &[0.0]), ("size", &[40.0]), ("edgeWidth", &[5.0])]);
+        assert_eq!(start, white(), "{}", name);
+        let gone = run(&white(), &[("pattern", &pt), ("progress", &[100.0])]);
+        assert!(gone.data.iter().all(|p| *p == [0.0; 4]), "{}", name);
+        let quarter = kept(&run(&white(), &[("pattern", &pt), ("progress", &[25.0]), ("size", &[40.0])]));
+        let half = kept(&run(&white(), &[("pattern", &pt), ("progress", &[50.0]), ("size", &[40.0])]));
+        let late = kept(&run(&white(), &[("pattern", &pt), ("progress", &[75.0]), ("size", &[40.0])]));
+        assert!(quarter > half && half > late, "{}: {quarter} {half} {late}", name);
+        assert!(half > 0.1 && half < 0.9, "{}: {half}", name);
+    }
+}
+
+#[test]
+fn wedge_sweeps_clockwise_from_the_angle() {
+    // A quarter of the way through, the top-right quadrant (seen from the centre) has gone.
+    let o = run(&white(), &[("progress", &[30.0]), ("softness", &[0.0])]);
+    assert_eq!(o.data[20 * 200 + 120][3], 0.0, "up and a little right: gone");
+    assert_eq!(o.data[100 * 200 + 80][3], 1.0, "down-left: still there");
+}
+
+#[test]
+fn edge_line_takes_the_edge_colour() {
+    let o = run(&white(), &[("progress", &[40.0]), ("edgeWidth", &[10.0]), ("edgeColor", &[1.0, 0.0, 0.0, 1.0]), ("softness", &[0.0])]);
+    assert!(o.data.iter().any(|p| p[3] > 0.9 && p[1] < 0.2), "a red edge somewhere");
+}

@@ -1,0 +1,17 @@
+[package]
+name = "majestic-lut-stack"
+description = "M_LutStack: up to three .cube LUTs in a row, for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+majestic-looks = { path = "../looks" }
+
+[dev-dependencies]
+serde_json = { workspace = true }

@@ -1,0 +1,16 @@
+[package]
+name = "majestic-edit-tools"
+description = "M_EditTools: random and reverse edits, repair frames, motion detect, cut to dissolve, field remove (native helper), for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

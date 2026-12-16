@@ -1,0 +1,227 @@
+//! # M_Defocus
+//!
+//! A lens defocus: every point spreads into the shape of the aperture (bokeh), unlike a
+//! Gaussian blur's soft smudge.
+//!
+//! * **Aperture**: round, or a polygon of *Blades* sides turned by *Rotation*. Each output
+//!   point averages the picture over that shape of radius *Radius*, sampled at up to 48 points
+//!   on a Vogel (sunflower) spiral, whose even spread over the disc avoids banding; for a
+//!   polygon each sample's distance is scaled to the polygon's edge in its direction,
+//!   `cos(π/n) / cos(θ mod (2π/n) − π/n)`.
+//! * **Highlights**: brightness above *Threshold* is multiplied by up to 1 + *Highlight Boost*
+//!   before the averaging, so lights turn into bright, clearly shaped discs, as on a real lens.
+//! * **Prism**: red spread wider and blue narrower than green by *Prism* %: the coloured edges
+//!   of cheap or vintage lenses.
+//! * **Focus**: everywhere, or **Tilt-Shift**: sharp in a band at *Focus Height* (*Focus
+//!   Width* tall), defocusing smoothly above and below (the miniature look).
+//!
+//! * **Bokeh Style** (1.20.0): Flat discs, **Ring** (the doughnut bokeh of a mirror /
+//!   catadioptric lens: the middle 55 % of the disc is dark), **Soap Bubble** (bright rims, as
+//!   from over-corrected vintage lenses) or **Onion Rings** (concentric ripples from aspherical
+//!   elements). *Rel Height* squeezes the shape (100 % round, 50 % an anamorphic oval) and
+//!   *Roundness* bends a polygon's sides towards a circle.
+//! * **Free Lens**: the focus band of Tilt-Shift turned by *Focus Angle* (both modes use it),
+//!   plus a warm *Light Leak* that rises with the defocus on the side away from the band:
+//!   the "lens whacking" look of a lens held loose in front of the camera.
+//!
+//! Defocus wider than 6 px is worked out on a half, quarter or eighth size copy (where the
+//! radius is about 6 px or less) with up to 48 samples, and scaled back up. Animate *Radius* for a rack focus.
+
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo,
+    clippy::unreachable
+)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+use majestic_core::color::LUMA_709;
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, popup, slider};
+use majestic_core::pyramid::{down_to, up2};
+use majestic_core::sample::{Edge, Padded};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+
+pub const PARAMS: &[ParamDef] = &[
+    slider("radius", "Radius", 15.0, 0.0, 1000.0, 0.0, 100.0, 1),
+    slider("blades", "Blades (0 = round)", 0.0, 0.0, 12.0, 0.0, 9.0, 0),
+    angle("rotation", "Rotation", 0.0),
+    slider("boost", "Highlight Boost %", 150.0, 0.0, 2000.0, 0.0, 500.0, 0),
+    slider("threshold", "Threshold %", 75.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("prism", "Prism %", 0.0, 0.0, 100.0, 0.0, 50.0, 1),
+    popup("focus", "Focus", &["Everywhere", "Tilt-Shift", "Free Lens"], 0),
+    slider("focusY", "Focus Height %", 55.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("focusW", "Focus Width %", 15.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("mix", "Mix", 100.0, 0.0, 100.0, 0.0, 100.0, 1),
+    // 1.20.0
+    popup("bokehStyle", "Bokeh Style", &["Flat", "Ring", "Soap Bubble", "Onion Rings"], 0),
+    slider("relHeight", "Rel Height %", 100.0, 10.0, 300.0, 25.0, 200.0, 0),
+    slider("roundness", "Roundness %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    angle("focusAngle", "Focus Angle", 0.0),
+    slider("leak", "Light Leak %", 40.0, 0.0, 400.0, 0.0, 200.0, 0),
+    color("leakColor", "Leak Color", [1.0, 0.45, 0.15, 1.0]),
+];
+
+pub const DEF: EffectDef = EffectDef {
+    id: "com.majestic.defocus",
+    name: "M_Defocus",
+    category: CATEGORY,
+    version: VERSION,
+    author: AUTHOR,
+    description: "Lens defocus with round or bladed bokeh, bright highlight discs, prism colour split and tilt-shift focus.",
+    params: PARAMS,
+};
+
+majestic_core::export_effect!(crate::DEF, crate::render);
+
+/// The weight of a sample at unit radius `r` for bokeh style `style`.
+pub fn style_weight(style: usize, r: f32) -> f32 {
+    match style {
+        1 => if r < 0.55 { 0.0 } else { 1.0 },
+        2 => 0.35 + 0.65 * r * r * r,
+        3 => 1.0 + 0.35 * (r * 22.0).sin(),
+        _ => 1.0,
+    }
+}
+
+pub use majestic_core::bokeh::kernel;
+
+pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
+    let (w, h) = (frame.width, frame.height);
+    if w.saturating_mul(h) > MAX_PIXELS {
+        return Err(Error::TooLarge);
+    }
+    let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
+    let mix = (fin(p.f("mix"), 100.0).clamp(0.0, 100.0) / 100.0) as f32;
+    let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale as f32 } else { 1.0 };
+    let radius = fin(p.f("radius"), 15.0).max(0.0) as f32 * s;
+    if w == 0 || h == 0 || mix <= 0.0 || radius < 0.5 {
+        return Ok(());
+    }
+    let boost = (fin(p.f("boost"), 150.0).clamp(0.0, 2000.0) / 100.0) as f32;
+    let thr = (fin(p.f("threshold"), 75.0).clamp(0.0, 100.0) / 100.0) as f32;
+    let prism = (fin(p.f("prism"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
+    let blades = fin(p.f("blades"), 0.0).clamp(0.0, 12.0).round() as u32;
+    let turn = (fin(p.f("rotation"), 0.0) as f32).to_radians();
+    let focus_mode = p.e("focus").min(2);
+    let tilt = focus_mode >= 1;
+    let fy = (fin(p.f("focusY"), 55.0) / 100.0) as f32 * h as f32;
+    // The focus line through (w/2, fy) at Focus Angle: signed distance d(x, y) = n·(p − c).
+    let (fa_s, fa_c) = (fin(p.f("focusAngle"), 0.0) as f32).to_radians().sin_cos();
+    let (fcx, fcy) = (w as f32 / 2.0, fy);
+    let dist = move |x: f32, y: f32| (x - fcx) * -fa_s + (y - fcy) * fa_c;
+    let style = p.e("bokehStyle").min(3);
+    let rel_h = (fin(p.f("relHeight"), 100.0).clamp(10.0, 300.0) / 100.0) as f32;
+    let roundness = (fin(p.f("roundness"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
+    let fw = ((fin(p.f("focusW"), 15.0).clamp(0.0, 100.0) / 100.0) as f32 * h as f32 / 2.0).max(0.5);
+    // Highlights boosted (premultiplied colour times 1 + boost · smoothstep).
+    let mut lit = Image::from_pixels(w, h, frame.pixels);
+    if boost > 0.0 {
+        for px in &mut lit.data {
+            if px[3] <= 1e-6 {
+                continue;
+            }
+            let l = (LUMA_709[0] * px[0] + LUMA_709[1] * px[1] + LUMA_709[2] * px[2]) / px[3];
+            let t = ((l - thr) / (1.0 - thr).max(0.05)).clamp(0.0, 1.0);
+            let k = 1.0 + boost * t * t * (3.0 - 2.0 * t);
+            for v in px.iter_mut().take(3) {
+                *v *= k;
+            }
+        }
+    }
+    // Down to where samples are about 8 px apart.
+    let widest = radius * (1.0 + prism);
+    let mut level = 0u32;
+    while level < 3 && widest / (1u32 << level) as f32 > 6.0 && (w >> (level + 1)) >= 8 && (h >> (level + 1)) >= 8 {
+        level += 1;
+    }
+    let mut small = lit;
+    for l in 1..=level {
+        small = down_to(&small, l);
+    }
+    let scale = (1u32 << level) as f32;
+    let r_l = radius / scale;
+    let n = ((r_l * r_l * 0.8) as usize).clamp(16, 48);
+    let mut ker = kernel(n, blades, turn);
+    if blades >= 3 && roundness > 0.0 {
+        for (k, c) in ker.iter_mut().zip(kernel(n, 0, turn)) {
+            k[0] += (c[0] - k[0]) * roundness;
+            k[1] += (c[1] - k[1]) * roundness;
+        }
+    }
+    // Each sample's style weight (by its radius on the round disc).
+    let wts: Vec<f32> = kernel(n, 0, turn).iter().map(|c| style_weight(style, (c[0] * c[0] + c[1] * c[1]).sqrt())).collect();
+    let wsum: f32 = wts.iter().sum::<f32>().max(1e-6);
+    for k in &mut ker {
+        k[1] *= rel_h;
+    }
+    let (sw, sh) = (small.width, small.height);
+    let src = Padded::new(&small, Edge::Repeat);
+    let ks = [1.0 + prism, 1.0, 1.0 - prism];
+    let mut out = Image::new(sw, sh);
+    majestic_core::par::rows(&mut out.data, sw, |y0, band| {
+        for (i, o) in band.iter_mut().enumerate() {
+            let (x, y) = ((i % sw) as f32 + 0.5, (y0 + i / sw) as f32 + 0.5);
+            // Tilt-shift: the radius grows with the distance from the focus band.
+            let f = if tilt {
+                let d = (dist(x * scale, y * scale).abs() - fw).max(0.0) / (h as f32 * 0.35);
+                d.min(1.0)
+            } else {
+                1.0
+            };
+            let r = r_l * f;
+            let mut acc = [0.0f32; 4];
+            for (k, wt) in ker.iter().zip(&wts) {
+                if prism > 0.0 {
+                    for c in 0..3 {
+                        let q = src.at(x + k[0] * r * ks[c], y + k[1] * r * ks[c]);
+                        acc[c] += q[c] * wt;
+                        if c == 1 {
+                            acc[3] += q[3] * wt;
+                        }
+                    }
+                } else {
+                    let q = src.at(x + k[0] * r, y + k[1] * r);
+                    for c in 0..4 {
+                        acc[c] += q[c] * wt;
+                    }
+                }
+            }
+            *o = acc.map(|v| v / wsum);
+        }
+    });
+    let mut big = out;
+    for l in (0..level).rev() {
+        big = up2(&big, w.div_ceil(1 << l), h.div_ceil(1 << l));
+    }
+    let leak = if focus_mode == 2 { (fin(p.f("leak"), 40.0).clamp(0.0, 400.0) / 100.0) as f32 } else { 0.0 };
+    let lc = p.color("leakColor");
+    for (i, (px, q)) in frame.pixels.iter_mut().zip(&big.data).enumerate() {
+        // Tilt-shift: the focus band comes straight from the picture (no resampling there).
+        let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+        let k = if tilt {
+            ((dist(x, y).abs() - fw).max(0.0) / (h as f32 * 0.05)).min(1.0)
+        } else {
+            1.0
+        } * mix;
+        for c in 0..4 {
+            let v = px[c] + (q[c] - px[c]) * k;
+            px[c] = if v.is_finite() { v.max(0.0) } else { 0.0 };
+        }
+        if leak > 0.0 {
+            // Light leaking in on the far side of the band, growing with the defocus.
+            let d = dist(x, y);
+            let side = if d > 0.0 { 1.0 } else { 0.35 };
+            let g = (((d.abs() - fw).max(0.0)) / (h as f32 * 0.5)).min(1.0);
+            let l = leak * g * g * side * lc[3] * mix;
+            for c in 0..3 {
+                px[c] += (lc[c] * l).min(1.0) * (1.0 - px[c]).max(0.0);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

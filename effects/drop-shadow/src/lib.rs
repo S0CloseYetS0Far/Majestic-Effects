@@ -1,0 +1,96 @@
+//! # M_DropShadow
+//!
+//! A soft shadow cast by the layer's shape. The layer's alpha is moved *Distance* px towards
+//! *Direction* (0° up, clockwise; 135° casts down and to the right, light from the top left),
+//! blurred by *Softness* (σ = Softness / 2), grown by *Spread* (alpha × (1 + Spread), clamped),
+//! and filled with *Color* at *Opacity*. The layer is then laid over its shadow
+//! (`out = layer + shadow · (1 − layer alpha)`), or the shadow is shown alone.
+//!
+//! The shadow is only visible where the layer has transparent areas (text, logos, cut-outs);
+//! it can reach past the layer's own edges only as far as its buffer goes.
+
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo,
+    clippy::unreachable
+)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, slider};
+use majestic_core::sample::{Edge, Padded};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+
+pub const PARAMS: &[ParamDef] = &[
+    color("color", "Color", [0.0, 0.0, 0.0, 1.0]),
+    slider("opacity", "Opacity %", 60.0, 0.0, 100.0, 0.0, 100.0, 0),
+    angle("direction", "Direction", 135.0),
+    slider("distance", "Distance", 15.0, 0.0, 2000.0, 0.0, 200.0, 1),
+    slider("softness", "Softness", 12.0, 0.0, 1000.0, 0.0, 100.0, 1),
+    slider("spread", "Spread %", 0.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    checkbox("only", "Shadow Only", false),
+];
+
+pub const DEF: EffectDef = EffectDef {
+    id: "com.majestic.dropshadow",
+    name: "M_DropShadow",
+    category: CATEGORY,
+    version: VERSION,
+    author: AUTHOR,
+    description: "A soft drop shadow from the layer's shape: colour, opacity, direction, distance, softness and spread.",
+    params: PARAMS,
+};
+
+majestic_core::export_effect!(crate::DEF, crate::render);
+
+pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
+    let (w, h) = (frame.width, frame.height);
+    if w.saturating_mul(h) > MAX_PIXELS {
+        return Err(Error::TooLarge);
+    }
+    let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
+    let c = p.color("color");
+    let opacity = (fin(p.f("opacity"), 60.0).clamp(0.0, 100.0) / 100.0) as f32 * c[3];
+    let only = p.b("only");
+    if w == 0 || h == 0 || (opacity <= 0.0 && !only) {
+        return Ok(());
+    }
+    let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale } else { 1.0 };
+    let a = fin(p.f("direction"), 135.0).to_radians();
+    let dist = fin(p.f("distance"), 15.0).max(0.0) * s;
+    let (ox, oy) = ((a.sin() * dist) as f32, (-a.cos() * dist) as f32);
+    let sigma = fin(p.f("softness"), 12.0).max(0.0) * s / 2.0;
+    let grow = 1.0 + (fin(p.f("spread"), 0.0).clamp(0.0, 1000.0) / 100.0) as f32;
+    // The alpha, moved.
+    let mut alpha = Image::new(w, h);
+    for (o, px) in alpha.data.iter_mut().zip(frame.pixels.iter()) {
+        *o = [px[3], 0.0, 0.0, 0.0];
+    }
+    let pad = Padded::new(&alpha, Edge::Transparent);
+    let mut shadow = Image::new(w, h);
+    for (i, o) in shadow.data.iter_mut().enumerate() {
+        let (x, y) = ((i % w) as f32 + 0.5 - ox, (i / w) as f32 + 0.5 - oy);
+        *o = [pad.at(x, y)[0], 0.0, 0.0, 0.0];
+    }
+    if sigma > 0.05 {
+        majestic_core::blur::gaussian(&mut shadow, sigma, sigma);
+    }
+    for (px, sh) in frame.pixels.iter_mut().zip(&shadow.data) {
+        let sa = (sh[0] * grow).clamp(0.0, 1.0) * opacity;
+        let shadow_px = [c[0] * sa, c[1] * sa, c[2] * sa, sa];
+        if only {
+            *px = shadow_px;
+        } else {
+            let k = 1.0 - px[3];
+            for j in 0..4 {
+                px[j] += shadow_px[j] * k;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

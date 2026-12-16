@@ -1,0 +1,16 @@
+[package]
+name = "majestic-clouds-fx"
+description = "M_CloudsFX: multi-colour, perspective, psychedelic and vortex clouds, for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

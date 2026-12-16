@@ -1,0 +1,111 @@
+# The Majestic VFX native helper: the same effects as the .wasm plug-ins, compiled to native code
+# and served to EffectCraft over its external effect helper protocol (docs/external-helpers.md
+# in EffectCraft). Same effect ids, so projects open with either one.
+#
+# It is a native program with its own dependencies, so it's a separate workspace and isn't
+# part of the plug-in (wasm32) build. Build it with ..\build.ps1 (or cargo build --release here).
+[package]
+name = "majestic-helper"
+description = "Majestic VFX effects for EffectCraft as a native, multi-threaded external effect helper"
+version = "1.20.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[[bin]]
+# EffectCraft finds helpers by this name pattern: effectcraft-helper-<name>(.exe).
+name = "effectcraft-helper-majestic"
+path = "src/main.rs"
+
+[dependencies]
+majestic-core = { path = "../majestic-core" }
+majestic-bloom-glow = { path = "../effects/bloom-glow" }
+majestic-chroma-split = { path = "../effects/chroma-split" }
+majestic-light-rays = { path = "../effects/light-rays" }
+majestic-speed-blur = { path = "../effects/speed-blur" }
+majestic-noise-warp = { path = "../effects/noise-warp" }
+majestic-emulsion-grain = { path = "../effects/emulsion-grain" }
+majestic-lens-vignette = { path = "../effects/lens-vignette" }
+majestic-neon-edges = { path = "../effects/neon-edges" }
+majestic-camera-flare = { path = "../effects/camera-flare" }
+majestic-color-ramp = { path = "../effects/color-ramp" }
+majestic-pattern-maker = { path = "../effects/pattern-maker" }
+majestic-shape-reveal = { path = "../effects/shape-reveal" }
+majestic-noise-reveal = { path = "../effects/noise-reveal" }
+majestic-tile-scatter = { path = "../effects/tile-scatter" }
+majestic-blowout-fade = { path = "../effects/blowout-fade" }
+majestic-flow-motion-blur = { path = "../effects/flow-motion-blur" }
+majestic-glitch-jitter = { path = "../effects/glitch-jitter" }
+majestic-flow-retime = { path = "../effects/flow-retime" }
+majestic-looks = { path = "../effects/looks" }
+majestic-color-tweak = { path = "../effects/color-tweak" }
+majestic-tone-map = { path = "../effects/tone-map" }
+majestic-lens-warp = { path = "../effects/lens-warp" }
+majestic-kaleido = { path = "../effects/kaleido" }
+majestic-half-tone = { path = "../effects/half-tone" }
+majestic-mosaic = { path = "../effects/mosaic" }
+majestic-edge-style = { path = "../effects/edge-style" }
+majestic-shake = { path = "../effects/shake" }
+majestic-blur = { path = "../effects/blur" }
+majestic-sharpen = { path = "../effects/sharpen" }
+majestic-glint = { path = "../effects/glint" }
+majestic-glow-fx = { path = "../effects/glow-fx" }
+majestic-film-damage = { path = "../effects/film-damage" }
+majestic-video-damage = { path = "../effects/video-damage" }
+majestic-pixel-sort = { path = "../effects/pixel-sort" }
+majestic-time-tools = { path = "../effects/time-tools" }
+majestic-dissolve = { path = "../effects/dissolve" }
+majestic-wipe-shapes = { path = "../effects/wipe-shapes" }
+majestic-swish-pan = { path = "../effects/swish-pan" }
+majestic-lightning = { path = "../effects/lightning" }
+majestic-sparkles = { path = "../effects/sparkles" }
+majestic-grid = { path = "../effects/grid" }
+majestic-light-leak = { path = "../effects/light-leak" }
+majestic-drop-shadow = { path = "../effects/drop-shadow" }
+majestic-paint-style = { path = "../effects/paint-style" }
+majestic-textures = { path = "../effects/textures" }
+majestic-clouds-fx = { path = "../effects/clouds-fx" }
+majestic-aurora = { path = "../effects/aurora" }
+majestic-scramble = { path = "../effects/scramble" }
+majestic-vintage-color = { path = "../effects/vintage-color" }
+majestic-deflicker = { path = "../effects/deflicker" }
+majestic-feedback = { path = "../effects/feedback" }
+majestic-light-dissolve = { path = "../effects/light-dissolve" }
+majestic-motion-transition = { path = "../effects/motion-transition" }
+majestic-defocus = { path = "../effects/defocus" }
+majestic-edge-blur = { path = "../effects/edge-blur" }
+majestic-warp-tools = { path = "../effects/warp-tools" }
+majestic-zebra = { path = "../effects/zebra" }
+majestic-lighting = { path = "../effects/lighting" }
+majestic-bokeh-lights = { path = "../effects/bokeh-lights" }
+majestic-caustics = { path = "../effects/caustics" }
+majestic-dust = { path = "../effects/dust" }
+majestic-muzzle-flash = { path = "../effects/muzzle-flash" }
+majestic-shape = { path = "../effects/shape" }
+majestic-grunge = { path = "../effects/grunge" }
+majestic-edit-tools = { path = "../effects/edit-tools" }
+majestic-matte-ops = { path = "../effects/matte-ops" }
+majestic-luna = { path = "../effects/luna" }
+majestic-prism-lens = { path = "../effects/prism-lens" }
+majestic-point-gradient = { path = "../effects/point-gradient" }
+majestic-laser-beam = { path = "../effects/laser-beam" }
+majestic-night-sky = { path = "../effects/night-sky" }
+majestic-color-space = { path = "../effects/color-space" }
+majestic-tracked-whip = { path = "../effects/tracked-whip" }
+majestic-layer-mix = { path = "../effects/layer-mix" }
+majestic-lut-stack = { path = "../effects/lut-stack" }
+majestic-mo-curves = { path = "../effects/mo-curves" }
+majestic-clean-plate = { path = "../effects/clean-plate" }
+majestic-depth-fx = { path = "../effects/depth-fx" }
+serde_json = "1"
+# Images are copied through a memory map of the exchange file (MIT OR Apache-2.0).
+memmap2 = "0.9"
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+# Unwinding, so a panic in one render becomes an error reply instead of killing the helper.
+panic = "unwind"

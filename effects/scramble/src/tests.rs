@@ -1,0 +1,64 @@
+use super::*;
+use majestic_core::params::{flat_len, manifest_json, validate, with};
+use majestic_core::testing::test_card;
+
+fn run(img: &Image, set: &[(&str, &[f64])], t: f64) -> Image {
+    let flat = with(PARAMS, [img.width as f64, img.height as f64], set);
+    let mut out = img.clone();
+    let mut frame = Frame { width: out.width, height: out.height, pixels: &mut out.data, scale: 1.0 };
+    render(&mut frame, &Params::new(PARAMS, &flat), t).unwrap();
+    out
+}
+
+fn ramp() -> Image {
+    let mut img = Image::new(80, 40);
+    for y in 0..40 {
+        for x in 0..80 {
+            img.data[y * 80 + x] = [x as f32 / 80.0, y as f32 / 40.0, 0.5, 1.0];
+        }
+    }
+    img
+}
+
+#[test]
+fn manifest_is_what_effectcraft_accepts() {
+    validate(&DEF).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
+    assert_eq!(v["name"], "M_Scramble");
+    assert_eq!(v["category"], "Majestic VFX");
+    assert_eq!(flat_len(PARAMS), 8);
+}
+
+#[test]
+fn diffuse_stays_within_the_radius() {
+    let img = ramp();
+    let o = run(&img, &[("amount", &[4.0])], 0.0);
+    assert_ne!(o, img);
+    // Red is x / 80: a pixel can only come from within 4 px (bilinear adds half a pixel).
+    for y in 0..40 {
+        for x in 0..80 {
+            let from = o.data[y * 80 + x][0] * 80.0;
+            assert!((from - x as f32).abs() <= 5.0, "{x} {y} {from}");
+        }
+    }
+}
+
+#[test]
+fn strips_slide_opposite_ways() {
+    let img = ramp();
+    let o = run(&img, &[("mode", &[2.0]), ("amount", &[5.0]), ("size", &[10.0])], 0.0);
+    // Strip 0 (rows 0-9) moved right, strip 1 (rows 10-19) left.
+    assert!((o.data[5 * 80 + 40][0] * 80.0 - 35.0).abs() < 1.0);
+    assert!((o.data[15 * 80 + 40][0] * 80.0 - 45.0).abs() < 1.0);
+}
+
+#[test]
+fn tiles_move_whole_and_speed_reshuffles() {
+    let card = test_card(false);
+    let a = run(&card, &[("mode", &[1.0]), ("size", &[8.0]), ("speed", &[10.0])], 0.0);
+    assert_ne!(a, card);
+    let b = run(&card, &[("mode", &[1.0]), ("size", &[8.0]), ("speed", &[10.0])], 0.15);
+    assert_ne!(a, b);
+    assert_eq!(run(&card, &[("mode", &[1.0]), ("shuffle", &[0.0])], 0.0), card);
+    assert_eq!(run(&card, &[("mix", &[0.0])], 0.0), card);
+}

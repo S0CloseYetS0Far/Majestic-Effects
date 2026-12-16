@@ -1,0 +1,239 @@
+//! # M_LaserBeam
+//!
+//! A sci-fi laser bolt on the path from *Start* to *Stop*. The visible bolt is *Length* % of the
+//! path long and centred at *Position* % along it (animate Position from −50 to 150 % to fire
+//! it across; the parts off the path are cut). Across the bolt: a hot *Core Color* line and a
+//! wider *Edge Color* glow (*Width*, *Glow* ×, *Color Balance* between them). Along it, the
+//! *Shape* tapers the width: **Smooth** (round both ends), **Spear** (a point in front),
+//! **Forward** (widest in front) or **Backward** (widest behind); *Fade Front* / *Fade Back*
+//! dim the ends. *Breakup* breaks it into drifting pulses; *Atmosphere* adds hazy light around
+//! it, as if fired through dust. *Combine*: Screen or Add over the layer, or the beam alone.
+//!
+//! Only the pixels within the glow's reach of the bolt are visited.
+
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo,
+    clippy::unreachable
+)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+use majestic_core::noise::Gradient;
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, point, popup, slider};
+use majestic_core::{Error, Frame, MAX_PIXELS, fast};
+
+pub const SHAPES: &[&str] = &["Smooth", "Spear", "Forward", "Backward"];
+
+pub const PARAMS: &[ParamDef] = &[
+    point("start", "Start", [0.15, 0.8]),
+    point("stop", "Stop", [0.85, 0.2]),
+    slider("position", "Position %", 50.0, -200.0, 300.0, -50.0, 150.0, 1),
+    slider("length", "Length %", 40.0, 0.0, 200.0, 0.0, 100.0, 1),
+    slider("width", "Width", 14.0, 0.1, 1000.0, 1.0, 60.0, 1),
+    slider("glow", "Glow ×", 4.0, 1.0, 50.0, 1.0, 12.0, 1),
+    color("core", "Core Color", [1.0, 1.0, 0.85, 1.0]),
+    color("edge", "Edge Color", [1.0, 0.15, 0.05, 1.0]),
+    slider("balance", "Color Balance %", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("brightness", "Brightness %", 160.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    popup("shape", "Shape", SHAPES, 2),
+    slider("fadeFront", "Fade Front %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("fadeBack", "Fade Back %", 30.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("breakup", "Breakup %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("atmosphere", "Atmosphere %", 0.0, 0.0, 200.0, 0.0, 100.0, 0),
+    slider("speed", "Noise Speed", 1.0, 0.0, 50.0, 0.0, 5.0, 2),
+    slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
+    popup("combine", "Combine", &["Screen", "Add", "Beam Only"], 0),
+];
+
+pub const DEF: EffectDef = EffectDef {
+    id: "com.majestic.laserbeam",
+    name: "M_LaserBeam",
+    category: CATEGORY,
+    version: VERSION,
+    author: AUTHOR,
+    description: "A travelling laser bolt from Start to Stop: core and edge colours, tapered shapes, fades, breakup and dusty atmosphere.",
+    params: PARAMS,
+};
+
+majestic_core::export_effect!(crate::DEF, crate::render);
+
+/// The bolt's relative width at `u` (0 back … 1 front) for shape `shape`.
+pub fn taper(shape: usize, u: f32) -> f32 {
+    let u = fast::clamp(u, 0.0, 1.0);
+    match shape {
+        0 => (4.0 * u * (1.0 - u)).sqrt(),
+        1 => fast::min(1.0, (1.0 - u) * 4.0) * fast::min(1.0, u * 4.0 + 0.25),
+        3 => (1.0 - u).sqrt() * fast::min(1.0, u * 8.0),
+        _ => u.sqrt() * fast::min(1.0, (1.0 - u) * 8.0),
+    }
+}
+
+pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    let (w, h) = (frame.width, frame.height);
+    if w.saturating_mul(h) > MAX_PIXELS {
+        return Err(Error::TooLarge);
+    }
+    let combine = p.e("combine").min(2);
+    if combine == 2 {
+        frame.pixels.fill([0.0; 4]);
+    }
+    if w == 0 || h == 0 {
+        return Ok(());
+    }
+    let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
+    let pct = |id: &str, fb: f64, hi: f64| (fin(p.f(id), fb).clamp(0.0, hi) / 100.0) as f32;
+    let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale as f32 } else { 1.0 };
+    let size = [w as f64, h as f64];
+    let (a, b) = (p.point("start", size), p.point("stop", size));
+    if !a.iter().chain(&b).all(|v| v.is_finite()) {
+        return Ok(());
+    }
+    // The visible part of the path, in path fractions.
+    let pos = (fin(p.f("position"), 50.0) / 100.0) as f32;
+    let len = pct("length", 40.0, 200.0);
+    let (t0, t1) = ((pos - len / 2.0).max(0.0), (pos + len / 2.0).min(1.0));
+    if !(t1 > t0) {
+        return Ok(());
+    }
+    let (ax, ay, bx, by) = (a[0] as f32, a[1] as f32, b[0] as f32, b[1] as f32);
+    let (dx, dy) = (bx - ax, by - ay);
+    let (p0x, p0y) = (ax + dx * t0, ay + dy * t0);
+    let seg = (dx * dx + dy * dy).sqrt() * (t1 - t0);
+    if seg < 1e-3 {
+        return Ok(());
+    }
+    let (ux, uy) = (dx / (dx * dx + dy * dy).sqrt(), dy / (dx * dx + dy * dy).sqrt());
+    // Where the bolt's ends sit within the whole bolt (a bolt cut by the path end keeps the
+    // shape it would have had).
+    let (u0, u1) = (((t0 - (pos - len / 2.0)) / len.max(1e-6)), ((t1 - (pos - len / 2.0)) / len.max(1e-6)));
+    let width = fin(p.f("width"), 14.0).clamp(0.1, 1000.0) as f32 * s / 2.0;
+    let glow = fin(p.f("glow"), 4.0).clamp(1.0, 50.0) as f32;
+    let (core, edge) = (p.color("core"), p.color("edge"));
+    let balance = pct("balance", 50.0, 100.0);
+    let bright = pct("brightness", 160.0, 1000.0);
+    let shape = p.e("shape").min(SHAPES.len() - 1);
+    let (ff, fb) = (pct("fadeFront", 0.0, 100.0), pct("fadeBack", 30.0, 100.0));
+    let breakup = pct("breakup", 0.0, 100.0);
+    let atmos = pct("atmosphere", 0.0, 200.0);
+    let z = (fin(time, 0.0) * fin(p.f("speed"), 1.0)) as f32;
+    let noise = Gradient::new(fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32);
+    // How far the light reaches from the bolt's line.
+    let reach = width * glow * (5.0 + atmos * 4.0);
+    let (minx, maxx) = (p0x.min(p0x + ux * seg) - reach, p0x.max(p0x + ux * seg) + reach);
+    let (miny, maxy) = (p0y.min(p0y + uy * seg) - reach, p0y.max(p0y + uy * seg) + reach);
+    let x0 = minx.floor().clamp(0.0, w as f32) as usize;
+    let x1 = maxx.ceil().clamp(0.0, w as f32) as usize;
+    let y0 = miny.floor().clamp(0.0, h as f32) as usize;
+    let y1 = maxy.ceil().clamp(0.0, h as f32) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return Ok(());
+    }
+    let core_k = 1.0 - balance * 0.5;
+    let edge_k = 0.5 + balance;
+    for y in y0..y1 {
+        let Some(row) = frame.pixels.get_mut(y * w + x0..y * w + x1) else { continue };
+        for (i, px) in row.iter_mut().enumerate() {
+            let (qx, qy) = ((x0 + i) as f32 + 0.5 - p0x, y as f32 + 0.5 - p0y);
+            let along = qx * ux + qy * uy;
+            let across = (-qx * uy + qy * ux).abs();
+            let t = fast::clamp(along / seg, 0.0, 1.0);
+            // Past an end: the distance to that end.
+            let out = if along < 0.0 { -along } else if along > seg { along - seg } else { 0.0 };
+            let d = (across * across + out * out).sqrt();
+            let u = u0 + (u1 - u0) * t;
+            let wid = width * taper(shape, u) + 0.35;
+            let mut fade = 1.0;
+            if fb > 0.0 {
+                fade *= fast::clamp(u / fb, 0.0, 1.0);
+            }
+            if ff > 0.0 {
+                fade *= fast::clamp((1.0 - u) / ff, 0.0, 1.0);
+            }
+            if breakup > 0.0 {
+                let n = noise.at(along / (width * 6.0).max(1.0) - z * 3.0, 0.5, z);
+                fade *= 1.0 - breakup * fast::clamp(0.5 - n * 2.0, 0.0, 1.0);
+            }
+            if fade <= 0.0 {
+                continue;
+            }
+            let c = d / wid;
+            let k_core = (-c * c * 2.0).exp() * core_k;
+            let g = d / (wid * glow);
+            let mut k_edge = (-g * 2.0).exp() * edge_k;
+            if atmos > 0.0 && d < reach {
+                let n = noise.fbm((qx + p0x) / (width * 12.0).max(1.0), (qy + p0y) / (width * 12.0).max(1.0), z * 0.2, 3.0, 0.5);
+                k_edge += atmos * 0.35 * (-g * 0.5).exp() * fast::clamp(0.5 + n * 1.5, 0.0, 1.0);
+            }
+            let k = fade * bright;
+            let l = [0, 1, 2].map(|ch| (core[ch] * k_core + edge[ch] * k_edge) * k);
+            if combine == 1 {
+                for ch in 0..3 {
+                    px[ch] += l[ch];
+                }
+            } else {
+                for ch in 0..3 {
+                    px[ch] += fast::clamp(l[ch], 0.0, 1.0) * fast::max(1.0 - px[ch], 0.0);
+                }
+            }
+            px[3] = fast::max(px[3], fast::clamp(fast::max(fast::max(l[0], l[1]), l[2]), 0.0, 1.0));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use majestic_core::Image;
+    use majestic_core::params::{flat_len, manifest_json, validate, with};
+
+    fn run(set: &[(&str, &[f64])]) -> Image {
+        let mut img = Image::new(200, 40);
+        let mut set = set.to_vec();
+        set.push(("start", &[0.0, 20.0]));
+        set.push(("stop", &[200.0, 20.0]));
+        let flat = with(PARAMS, [200.0, 40.0], &set);
+        let mut frame = Frame { width: 200, height: 40, pixels: &mut img.data, scale: 1.0 };
+        render(&mut frame, &Params::new(PARAMS, &flat), 0.3).unwrap();
+        img
+    }
+
+    fn at(img: &Image, x: usize, y: usize) -> f32 {
+        img.data[y * 200 + x][1]
+    }
+
+    #[test]
+    fn manifest_is_what_effectcraft_accepts() {
+        validate(&DEF).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
+        assert_eq!(v["name"], "M_LaserBeam");
+        assert_eq!(flat_len(PARAMS), 4 + 8 + 14);
+    }
+
+    #[test]
+    fn the_bolt_sits_at_its_position_and_travels() {
+        // Position 50 %, length 40 %: x 60..140, brightest along y = 20.
+        let o = run(&[("fadeBack", &[0.0])]);
+        assert!(at(&o, 110, 20) > 0.5, "{}", at(&o, 110, 20));
+        assert!(at(&o, 110, 20) > at(&o, 110, 30));
+        assert!(at(&o, 20, 20) < 0.01 && at(&o, 190, 20) < 0.01);
+        let later = run(&[("position", &[80.0]), ("fadeBack", &[0.0])]);
+        assert!(at(&later, 170, 20) > 0.5 && at(&later, 80, 20) < 0.05);
+        // Fully off the path: nothing.
+        assert!(run(&[("position", &[200.0])]).data.iter().all(|p| p[3] == 0.0));
+    }
+
+    #[test]
+    fn shapes_taper_and_breakup_breaks() {
+        assert!(taper(2, 0.95) > taper(2, 0.1), "forward is wider in front");
+        assert!(taper(3, 0.1) > taper(3, 0.95), "backward is wider behind");
+        assert!(taper(0, 0.5) > taper(0, 0.05));
+        let solid = run(&[("fadeBack", &[0.0])]);
+        let broken = run(&[("fadeBack", &[0.0]), ("breakup", &[100.0])]);
+        let sum = |img: &Image| (60..140).map(|x| at(img, x, 20)).sum::<f32>();
+        assert!(sum(&broken) < sum(&solid) * 0.9);
+    }
+}

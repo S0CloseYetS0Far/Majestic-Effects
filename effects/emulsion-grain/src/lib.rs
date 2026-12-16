@@ -1,0 +1,249 @@
+//! # M_EmulsionGrain
+//!
+//! (1.20.0) *Red / Green / Blue Amount* and *Size* set each channel's grain on its own, like the
+//! three emulsion layers of colour film (the blue layer's grain is usually the coarsest).
+//!
+//! Film grain: fine random texture over the picture, strongest in the midtones like the
+//! silver grains of photographic film, renewed every frame.
+//!
+//! ## How it works
+//!
+//! 1. **White noise.** Every pixel gets four independent, approximately Gaussian random numbers
+//!    (mean 0, spread 1; [`majestic_core::noise::gauss`]) from a hash of its position, the
+//!    *Random Seed* and, with *Every Frame* animation, the frame's time. One is shared by all
+//!    three channels (mono grain), the others are one per channel (colour grain).
+//! 2. **Grain size.** Grains bigger than a pixel are made by blurring the noise with a
+//!    Gaussian of σ = 0.42 × *Grain Size* (so a grain's half-height width is about its size).
+//!    Blurring averages neighbouring random numbers, which lowers their spread: by the square
+//!    root of the sum of the squared kernel weights, `sqrt(Σ k²)`. The blurred noise is divided
+//!    by exactly that (measured on the blur kernel itself), so the grain keeps the same
+//!    strength at any size. Grains smaller than a pixel (as at Half resolution) can't be
+//!    drawn; a pixel then averages several, so the noise is weakened in proportion instead.
+//! 3. **Colour.** *Color Grain* blends mono and per-channel noise,
+//!    `n_c = ((1 − k)·mono + k·chan_c) / sqrt((1 − k)² + k²)`; the division keeps the spread
+//!    at 1 for every blend of the two independent noises.
+//! 4. **Tonal response.** Film grain shows most in the midtones. The grain's strength follows
+//!    a smooth curve through *Shadows* at black, 100 % at mid-grey and *Highlights* at white
+//!    (the parabola through those three points, by Lagrange interpolation), measured on the
+//!    pixel's luminance.
+//! 5. **Apply.** `c' = c + σ · response(L) · n_c` on the straight (un-premultiplied) colour,
+//!    with σ = *Amount* × 0.1, never below 0. Transparent pixels stay transparent.
+
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo,
+    clippy::unreachable
+)]
+// Tests may unwrap and panic: a failing test is supposed to stop.
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+use majestic_core::blur;
+use majestic_core::color::{luma, unpremultiply};
+use majestic_core::noise::{gauss, hash2, hash32};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, popup, slider};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+
+pub const PARAMS: &[ParamDef] = &[
+    slider("amount", "Amount", 30.0, 0.0, 300.0, 0.0, 100.0, 1),
+    // Layer pixels.
+    slider("size", "Grain Size", 1.2, 0.1, 50.0, 0.3, 6.0, 2),
+    slider("color", "Color Grain", 40.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("shadows", "Shadows", 60.0, 0.0, 200.0, 0.0, 150.0, 1),
+    slider("highlights", "Highlights", 40.0, 0.0, 200.0, 0.0, 150.0, 1),
+    popup("animate", "Animation", &["Every Frame", "Still"], 0),
+    slider("seed", "Random Seed", 0.0, 0.0, 100_000.0, 0.0, 1000.0, 0),
+    // 1.20.0: per-channel grain, as film's three emulsion layers differ.
+    slider("redAmount", "Red Amount %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("greenAmount", "Green Amount %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("blueAmount", "Blue Amount %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("redSize", "Red Size %", 100.0, 10.0, 400.0, 25.0, 300.0, 0),
+    slider("greenSize", "Green Size %", 100.0, 10.0, 400.0, 25.0, 300.0, 0),
+    slider("blueSize", "Blue Size %", 100.0, 10.0, 400.0, 25.0, 300.0, 0),
+];
+
+pub const DEF: EffectDef = EffectDef {
+    id: "com.majestic.emulsiongrain",
+    name: "M_EmulsionGrain",
+    category: CATEGORY,
+    version: VERSION,
+    author: AUTHOR,
+    description: "Film grain with size, colour and shadow/midtone/highlight response, renewed every frame or held still.",
+    params: PARAMS,
+};
+
+majestic_core::export_effect!(crate::DEF, crate::render);
+
+/// Grain strength (standard deviation, 0–1 colour units) at 100 % Amount, midtones.
+pub const SIGMA_AT_100: f32 = 0.1;
+
+/// The blur σ for grains of `size` buffer pixels.
+pub fn blur_sigma(size: f64) -> f64 {
+    0.42 * size
+}
+
+/// How much blurring by `sigma` (with [`blur::gaussian`]) lowers the spread of white noise:
+/// `sqrt(Σ k²)` over its 2-D kernel. The kernel is separable, so that is the 1-D sum squared;
+/// the 1-D kernel is measured by blurring a single bright pixel.
+pub fn noise_gain(sigma: f64) -> f64 {
+    if !(sigma.is_finite() && sigma > 0.0) {
+        return 1.0;
+    }
+    let half = (blur::reach(sigma).ceil() as usize + 4).min(4096);
+    let n = 2 * half + 1;
+    let mut line = Image::new(n, 1);
+    if let Some(p) = line.data.get_mut(half) {
+        *p = [1.0; 4];
+    }
+    blur::gaussian(&mut line, sigma, 0.0);
+    let e1: f64 = line.data.iter().map(|p| (p[0] as f64).powi(2)).sum();
+    // 2-D: (Σ k_i²)², so the spread falls by its square root, e1.
+    e1.max(1e-12)
+}
+
+/// The grain strength curve through (0, `shadows`), (½, 1), (1, `highlights`), for luminance
+/// `l` (clamped to 0–1, so over-range highlights use the Highlights value). Never negative.
+pub fn response(l: f32, shadows: f32, highlights: f32) -> f32 {
+    let l = l.clamp(0.0, 1.0);
+    // Lagrange basis polynomials for the nodes 0, ½, 1.
+    let b0 = (2.0 * l - 1.0) * (l - 1.0);
+    let bm = -4.0 * l * (l - 1.0);
+    let b1 = l * (2.0 * l - 1.0);
+    (shadows * b0 + bm + highlights * b1).max(0.0)
+}
+
+/// The seed of one frame: the Random Seed, and with animation the time in milliseconds (so
+/// each frame of any frame rate gets its own grain, and re-rendering a frame gives the same).
+pub fn frame_seed(seed: f64, time: f64, animate: bool) -> u32 {
+    let s = if seed.is_finite() {
+        seed.round().clamp(0.0, 4e9) as u32
+    } else {
+        0
+    };
+    let t = if animate && time.is_finite() {
+        (time * 1000.0).round().clamp(-2e9, 2e9) as i64 as u32
+    } else {
+        0
+    };
+    hash32(s.wrapping_mul(0x9e37_79b9) ^ hash32(t))
+}
+
+/// The noise image: per pixel `[chan_r, chan_g, chan_b, mono]`, each with spread ~1 after
+/// the grain-size blur.
+///
+/// The noise is made a little larger than the frame and cropped after blurring, so the
+/// blur's edges (where it would average in nothing) fall outside: the grain is as strong at
+/// the frame's borders as in its middle.
+pub fn grain(w: usize, h: usize, size: f64, seed: u32) -> Image {
+    let blurred = size >= 1.0;
+    let s = blur_sigma(size);
+    let m = if blurred {
+        blur::reach(s).ceil() as usize + 2
+    } else {
+        0
+    };
+    let (pw, ph) = (w + 2 * m, h + 2 * m);
+    let mut img = Image::new(pw, ph);
+    majestic_core::par::rows(&mut img.data, pw, |y0, band| {
+        for (i, p) in band.iter_mut().enumerate() {
+            // Hash the frame position (x − m, y − m), so a pixel's noise doesn't depend on the
+            // margin.
+            let (x, y) = ((i % pw.max(1)) as u32, (y0 + i / pw.max(1)) as u32);
+            let base = hash2(x.wrapping_sub(m as u32), y.wrapping_sub(m as u32), seed);
+            *p = [
+                gauss(hash32(base ^ 0x68e3_1da4)),
+                gauss(hash32(base ^ 0xb529_7a4d)),
+                gauss(hash32(base ^ 0x1b56_c4e9)),
+                gauss(base),
+            ];
+        }
+    });
+    // Grains a pixel or larger: blur and restore the spread. Smaller ones: a pixel averages
+    // about 1/size² of them, which lowers the spread by the factor `size`.
+    let gain = if blurred {
+        blur::gaussian(&mut img, s, s);
+        1.0 / noise_gain(s)
+    } else {
+        size.max(0.0)
+    } as f32;
+    let mut out = Image::new(w, h);
+    majestic_core::par::rows(&mut out.data, w.max(1), |y0, band| {
+        for (y, row) in band
+            .chunks_exact_mut(w.max(1))
+            .enumerate()
+            .map(|(i, r)| (y0 + i, r))
+        {
+            let Some(src) = img.data.get((y + m) * pw + m..(y + m) * pw + m + w) else {
+                continue;
+            };
+            for (o, p) in row.iter_mut().zip(src) {
+                *o = [p[0] * gain, p[1] * gain, p[2] * gain, p[3] * gain];
+            }
+        }
+    });
+    out
+}
+
+pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    let (w, h) = (frame.width, frame.height);
+    if w.saturating_mul(h) > MAX_PIXELS {
+        return Err(Error::TooLarge);
+    }
+    let sigma = (p.f("amount") / 100.0) as f32 * SIGMA_AT_100;
+    if sigma <= 0.0 || w == 0 || h == 0 {
+        return Ok(());
+    }
+    let seed = frame_seed(p.f("seed"), time, p.e("animate") == 0);
+    let noise = grain(w, h, p.f("size") * frame.scale, seed);
+    // Per channel: the colour grain of each channel at its own size (film's blue layer is
+    // typically the coarsest), and each channel's amount.
+    let pc = |id: &str| {
+        let v = p.f(id);
+        if v.is_finite() { (v.clamp(0.0, 400.0) / 100.0) as f32 } else { 1.0 }
+    };
+    let amt = [pc("redAmount"), pc("greenAmount"), pc("blueAmount")];
+    let sizes = [pc("redSize"), pc("greenSize"), pc("blueSize")];
+    let own: Vec<Option<Image>> = sizes
+        .iter()
+        .enumerate()
+        .map(|(c, k)| ((k - 1.0).abs() > 1e-3).then(|| grain(w, h, p.f("size") * frame.scale * f64::from(k.max(0.1)), seed ^ (0x51 + c as u32))))
+        .collect();
+    let k = (p.f("color") / 100.0) as f32;
+    let norm = 1.0 / ((1.0 - k) * (1.0 - k) + k * k).sqrt();
+    let (wm, wc) = ((1.0 - k) * norm, k * norm);
+    let (sh, hi) = (
+        (p.f("shadows") / 100.0) as f32,
+        (p.f("highlights") / 100.0) as f32,
+    );
+    majestic_core::par::rows(frame.pixels, w, |y0, band| {
+        let noise_rows = noise.data.get(y0 * w..).unwrap_or_default();
+        for (j, (o, n)) in band.iter_mut().zip(noise_rows).enumerate() {
+            let i = y0 * w + j;
+            let mut n = *n;
+            for c in 0..3 {
+                if let Some(img) = &own[c] {
+                    n[c] = img.data.get(i).map_or(n[c], |q| q[c]);
+                }
+            }
+            let a = o[3];
+            if a <= 0.0 {
+                continue;
+            }
+            let c = unpremultiply(*o);
+            let s = sigma * response(luma(c), sh, hi);
+            let mono = n[3] * wm;
+            let out = [
+                (c[0] + s * amt[0] * (mono + n[0] * wc)).max(0.0),
+                (c[1] + s * amt[1] * (mono + n[1] * wc)).max(0.0),
+                (c[2] + s * amt[2] * (mono + n[2] * wc)).max(0.0),
+            ];
+            *o = [out[0] * a, out[1] * a, out[2] * a, a];
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,16 @@
+[package]
+name = "majestic-light-leak"
+description = "M_LightLeak: drifting coloured film light leaks, for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

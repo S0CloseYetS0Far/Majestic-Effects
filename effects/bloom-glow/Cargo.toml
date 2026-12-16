@@ -1,0 +1,17 @@
+[package]
+name = "majestic-bloom-glow"
+description = "M_BloomGlow: a camera-style bloom (threshold, several blur sizes summed, tint, Screen/Add) for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# cdylib = the .wasm EffectCraft loads; rlib = so `cargo test` can call the render function.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

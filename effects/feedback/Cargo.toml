@@ -1,0 +1,16 @@
+[package]
+name = "majestic-feedback"
+description = "M_Feedback: video feedback from earlier frames, zoomed and turned (native helper), for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

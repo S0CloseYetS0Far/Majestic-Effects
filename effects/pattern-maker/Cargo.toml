@@ -1,0 +1,16 @@
+[package]
+name = "majestic-pattern-maker"
+description = "M_PatternMaker: procedural textures (clouds, turbulence, ridges, marble, wood, cells, cracks) for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

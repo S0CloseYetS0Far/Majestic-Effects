@@ -1,0 +1,212 @@
+//! # M_Luna
+//!
+//! A moon over the layer. The disc (*Center*, *Size* = radius, *Rotation*) is a sphere lit by a
+//! sun at *Lunar Phase* (0° new, 90° first quarter lit on the right, 180° full, 270° last
+//! quarter): light direction `L = (sin φ, 0, −cos φ)`. The surface reflects like the real
+//! moon (Lommel–Seeliger, `μ₀ / (μ₀ + μ)`): a full moon is evenly bright to its limb, not
+//! shaded like a ball. Its dark seas and craters are fractal noise on longitude / latitude, so
+//! they turn with the moon; *Bumpiness* tilts the surface normals by the noise's slope (relief
+//! that shows near the terminator), *Contrast* scales the seas. *Earth Glow* faintly lights the
+//! dark side (earthshine).
+//!
+//! Around it: *Glow* (falls off over *Glow Size* px past the limb) and a wide soft *Halo*
+//! (*Halo Size* % of the radius, *Halo Tint*), both as bright as the lit part of the disc.
+//! *Atmosphere* passes drifting haze in front. *Combine*: Over the layer (whose brightness is
+//! *Background* %), Add, Screen, or the moon alone on transparent.
+
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo,
+    clippy::unreachable
+)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+use majestic_core::fill::{coarse_field, grid_step};
+use majestic_core::noise::Gradient;
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, point, popup, slider};
+use majestic_core::{Error, Frame, MAX_PIXELS, fast};
+
+pub const PARAMS: &[ParamDef] = &[
+    angle("phase", "Lunar Phase", 140.0),
+    point("center", "Center", [0.7, 0.3]),
+    slider("size", "Size", 160.0, 1.0, 10_000.0, 10.0, 1000.0, 1),
+    angle("rotation", "Rotation", -20.0),
+    slider("bump", "Bumpiness %", 60.0, 0.0, 300.0, 0.0, 200.0, 0),
+    slider("contrast", "Contrast %", 100.0, 0.0, 300.0, 0.0, 200.0, 0),
+    slider("brightness", "Brightness %", 85.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    color("color", "Color", [1.0, 0.97, 0.9, 1.0]),
+    slider("earth", "Earth Glow %", 8.0, 0.0, 100.0, 0.0, 50.0, 0),
+    slider("glow", "Glow %", 25.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("glowSize", "Glow Size", 40.0, 1.0, 5000.0, 1.0, 300.0, 1),
+    slider("halo", "Halo %", 6.0, 0.0, 1000.0, 0.0, 100.0, 0),
+    slider("haloSize", "Halo Size %", 400.0, 100.0, 3000.0, 100.0, 1000.0, 0),
+    color("haloTint", "Halo Tint", [0.7, 0.8, 1.0, 1.0]),
+    slider("atmos", "Atmosphere %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("atmosSize", "Atmosphere Size", 200.0, 5.0, 10_000.0, 20.0, 1000.0, 1),
+    slider("atmosSpeed", "Atmosphere Speed", 0.3, 0.0, 50.0, 0.0, 3.0, 2),
+    slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
+    popup("combine", "Combine", &["Over", "Add", "Screen", "Moon Only"], 0),
+    slider("bg", "Background %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
+];
+
+pub const DEF: EffectDef = EffectDef {
+    id: "com.majestic.luna",
+    name: "M_Luna",
+    category: CATEGORY,
+    version: VERSION,
+    author: AUTHOR,
+    description: "A moon: phase, size, rotation, seas and craters, earthshine, glow, halo and passing haze, over the layer or alone.",
+    params: PARAMS,
+};
+
+majestic_core::export_effect!(crate::DEF, crate::render);
+
+/// Lommel–Seeliger brightness (×2, so a full moon is 1) for incidence cosine `mu0` and view
+/// cosine `mu`, with a soft terminator.
+pub fn reflect(mu0: f32, mu: f32) -> f32 {
+    let lit = fast::clamp((mu0 + 0.03) / 0.08, 0.0, 1.0);
+    let m0 = fast::max(mu0, 0.0);
+    lit * 2.0 * m0 / fast::max(m0 + mu, 1e-4)
+}
+
+pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    let (w, h) = (frame.width, frame.height);
+    if w.saturating_mul(h) > MAX_PIXELS {
+        return Err(Error::TooLarge);
+    }
+    if w == 0 || h == 0 {
+        return Ok(());
+    }
+    let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
+    let pct = |id: &str, fb: f64, hi: f64| (fin(p.f(id), fb).clamp(0.0, hi) / 100.0) as f32;
+    let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale } else { 1.0 };
+    let c = p.point("center", [w as f64, h as f64]);
+    let (cx, cy) = (fin(c[0], w as f64 * 0.7) as f32, fin(c[1], h as f64 * 0.3) as f32);
+    let rad = (fin(p.f("size"), 160.0).clamp(1.0, 10_000.0) * s) as f32;
+    let phase = fin(p.f("phase"), 140.0).to_radians();
+    let light = [phase.sin() as f32, 0.0, -phase.cos() as f32];
+    let lit_frac = ((1.0 - phase.cos()) / 2.0) as f32;
+    let (rs, rc) = fin(p.f("rotation"), -20.0).to_radians().sin_cos();
+    let (rs, rc) = (rs as f32, rc as f32);
+    let bump = pct("bump", 60.0, 300.0);
+    let contrast = pct("contrast", 100.0, 300.0);
+    let col = p.color("color");
+    let bright = pct("brightness", 85.0, 1000.0);
+    let earth = pct("earth", 8.0, 100.0) * 0.12;
+    let glow = pct("glow", 25.0, 1000.0) * lit_frac;
+    let glow_size = (fin(p.f("glowSize"), 40.0).max(1.0) * s) as f32;
+    let halo = pct("halo", 6.0, 1000.0) * lit_frac;
+    let halo_r = rad * pct("haloSize", 400.0, 3000.0).max(1.0);
+    let tint = p.color("haloTint");
+    let atmos = pct("atmos", 0.0, 100.0);
+    let atmos_size = (fin(p.f("atmosSize"), 200.0).max(5.0) * s) as f32;
+    let z = (fin(time, 0.0) * fin(p.f("atmosSpeed"), 0.3)) as f32;
+    let seed = fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32;
+    let combine = p.e("combine").min(3);
+    let bg = pct("bg", 100.0, 100.0);
+
+    // The disc's bounding box.
+    let x0 = (cx - rad - 1.0).floor().max(0.0) as usize;
+    let y0 = (cy - rad - 1.0).floor().max(0.0) as usize;
+    let x1 = ((cx + rad + 1.0).ceil().max(0.0) as usize).min(w);
+    let y1 = ((cy + rad + 1.0).ceil().max(0.0) as usize).min(h);
+    let (bw, bh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    // The moon in the box: premultiplied colour (light) and coverage.
+    let surface = Gradient::new(seed ^ 0x6d6f_6f6e);
+    let haze = Gradient::new(seed.wrapping_add(17));
+    // Finest surface detail is about rad / 16 px across.
+    let step = grid_step(rad / 16.0);
+    let moon = coarse_field(bw, bh, step, |bx, by| {
+        let (dx, dy) = ((x0 as f32 + bx - cx) / rad, (y0 as f32 + by - cy) / rad);
+        // Rotated into the moon's own frame.
+        let (u, v) = (dx * rc + dy * rs, -dx * rs + dy * rc);
+        let r2 = u * u + v * v;
+        if r2 >= 1.0 {
+            return [0.0; 4];
+        }
+        let zz = (1.0 - r2).sqrt();
+        let (lon, lat) = (u.atan2(zz), v.clamp(-1.0, 1.0).asin());
+        // Seas: large dark patches; fine speckle on top.
+        let sea = surface.fbm(lon * 1.3 + 3.1, lat * 1.3 - 1.7, 0.0, 4.0, 0.5);
+        let albedo = 1.0 - 0.55 * fast::clamp((sea + 0.04) / 0.22, 0.0, 1.0);
+        let albedo = fast::max(0.5 + (albedo - 0.5 + 0.08 * surface.at(lon * 9.0, lat * 9.0, 4.0)) * contrast, 0.0);
+        // Relief: the slope of ridged noise (crater rims) tilts the normal.
+        let height = |a: f32, b: f32| 1.0 - surface.fbm(a * 6.0, b * 6.0, 9.0, 4.0, 0.5).abs() * 2.0;
+        let (e, h0) = (0.02, height(lon, lat));
+        let (gx, gy) = ((height(lon + e, lat) - h0) / e, (height(lon, lat + e) - h0) / e);
+        let k = bump * 0.02;
+        let n = [u - gx * k * zz, v - gy * k * zz, zz];
+        let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
+        let mu0 = (n[0] * light[0] + n[1] * light[1] + n[2] * light[2]) / nl;
+        let lit = reflect(mu0, zz) + earth * (1.0 - fast::clamp(mu0 * 8.0, 0.0, 1.0));
+        let l = lit * albedo * bright;
+        [l, 0.0, 0.0, 1.0]
+    });
+    let atm = (atmos > 0.0).then(|| {
+        coarse_field(bw, bh, grid_step(atmos_size / 4.0), |bx, by| {
+            let n = haze.fbm((x0 as f32 + bx) / atmos_size + z, (y0 as f32 + by) / atmos_size, z * 0.3, 4.0, 0.5);
+            [1.0 - atmos * fast::clamp(0.5 + n * 1.5, 0.0, 1.0), 0.0, 0.0, 0.0]
+        })
+    });
+    let glow_reach = rad + glow_size * 8.0;
+    let halo_reach = halo_r * 2.8;
+    majestic_core::par::rows(frame.pixels, w, |yb, band| {
+        for (i, px) in band.iter_mut().enumerate() {
+            let (x, y) = (i % w, yb + i / w);
+            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+            let d = (dx * dx + dy * dy).sqrt();
+            // The disc, antialiased over one pixel.
+            let (mut m, mut cov) = (0.0f32, 0.0f32);
+            if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                let j = (y - y0) * bw + (x - x0);
+                cov = fast::clamp(rad - d + 0.5, 0.0, 1.0);
+                m = moon.get(j).map_or(0.0, |q| q[0]);
+                if let Some(a) = atm.as_ref().and_then(|a| a.get(j)) {
+                    m *= a[0];
+                }
+            }
+            // Light around it.
+            let mut g = [0.0f32; 3];
+            if glow > 0.0 && d < glow_reach {
+                let k = glow * (-(d - rad).max(0.0) / glow_size).exp() * bright;
+                for ch in 0..3 {
+                    g[ch] += k * col[ch];
+                }
+            }
+            if halo > 0.0 && d < halo_reach {
+                let q = d / halo_r;
+                let k = halo * (-q * q).exp() * bright;
+                for ch in 0..3 {
+                    g[ch] += k * tint[ch];
+                }
+            }
+            let moon_px = [m * col[0] * cov, m * col[1] * cov, m * col[2] * cov, cov];
+            let base = [px[0] * bg, px[1] * bg, px[2] * bg, px[3]];
+            let mut o = match combine {
+                0 => {
+                    let k = 1.0 - cov;
+                    [moon_px[0] + base[0] * k, moon_px[1] + base[1] * k, moon_px[2] + base[2] * k, cov + base[3] * k]
+                }
+                1 => [base[0] + moon_px[0], base[1] + moon_px[1], base[2] + moon_px[2], fast::max(base[3], cov)],
+                2 => {
+                    let sc = |a: f32, b: f32| a + fast::clamp(b, 0.0, 1.0) * fast::max(1.0 - a, 0.0);
+                    [sc(base[0], moon_px[0]), sc(base[1], moon_px[1]), sc(base[2], moon_px[2]), fast::max(base[3], cov)]
+                }
+                _ => moon_px,
+            };
+            // Glow and halo are light: screened on (added past white only in Add).
+            for ch in 0..3 {
+                o[ch] = if combine == 1 { o[ch] + g[ch] } else { o[ch] + fast::clamp(g[ch], 0.0, 1.0) * fast::max(1.0 - o[ch], 0.0) };
+            }
+            o[3] = fast::max(o[3], fast::clamp(fast::max(fast::max(g[0], g[1]), g[2]), 0.0, 1.0));
+            *px = o;
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

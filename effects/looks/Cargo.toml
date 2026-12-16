@@ -1,0 +1,18 @@
+[package]
+name = "majestic-looks"
+description = "M_Looks: a stack of look tools in five stages (Scene, Filter, Optics, Capture, Grade), native helper, for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# Helper only (it reads .cube files, which a WebAssembly plug-in can't): no .wasm.
+crate-type = ["rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+majestic-lens-vignette = { path = "../lens-vignette" }
+
+[dev-dependencies]
+serde_json = { workspace = true }

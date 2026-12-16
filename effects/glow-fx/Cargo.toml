@@ -1,0 +1,16 @@
+[package]
+name = "majestic-glow-fx"
+description = "M_GlowFX: rainbow, ring, dark and noise glows, for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

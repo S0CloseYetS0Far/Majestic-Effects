@@ -1,0 +1,111 @@
+use super::*;
+use majestic_core::params::{flat_len, manifest_json, validate, with};
+
+fn run(img: &Image, set: &[(&str, &[f64])], t: f64) -> Image {
+    let flat = with(PARAMS, [img.width as f64, img.height as f64], set);
+    let mut out = img.clone();
+    let mut frame = Frame { width: out.width, height: out.height, pixels: &mut out.data, scale: 1.0 };
+    render(&mut frame, &Params::new(PARAMS, &flat), t).unwrap();
+    out
+}
+
+/// Grey with a bright square in the middle.
+fn light(v: f32) -> Image {
+    let (w, h) = (200, 200);
+    let mut img = Image { width: w, height: h, data: vec![[v, v, v, 1.0]; w * h] };
+    for y in 95..105 {
+        for x in 95..105 {
+            img.data[y * w + x] = [1.0, 1.0, 1.0, 1.0];
+        }
+    }
+    img
+}
+
+fn at(img: &Image, x: usize, y: usize) -> [f32; 4] {
+    img.data[y * img.width + x]
+}
+
+#[test]
+fn manifest_is_what_effectcraft_accepts() {
+    validate(&DEF).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
+    assert_eq!(v["name"], "M_GlowFX");
+    assert_eq!(v["category"], "Majestic VFX");
+    assert_eq!(flat_len(PARAMS), 15 + 4 * 3);
+}
+
+#[test]
+fn rainbow_is_red_near_and_blue_far() {
+    let out = run(&light(0.0), &[("radius", &[90.0])], 0.0);
+    let row: Vec<[f32; 4]> = (100..200).step_by(5).map(|x| at(&out, x, 100)).collect();
+    let near = at(&out, 106, 100);
+    let far = at(&out, 120, 100);
+    assert!(near[0] > near[2], "near {near:?} {row:?}");
+    assert!(far[2] > far[0], "far {far:?} {row:?}");
+    assert!(at(&out, 10, 10)[0] < 0.02);
+}
+
+#[test]
+fn rings_are_brighter_away_from_the_light_than_next_to_it() {
+    let out = run(&light(0.0), &[("mode", &[1.0]), ("radius", &[120.0]), ("ringWidth", &[60.0]), ("output", &[1.0])], 0.0);
+    // A ring has a hole: the glow just outside the square is weaker than further out.
+    let profile: Vec<f32> = (106..199).map(|x| at(&out, x, 100)[0]).collect();
+    let peak = profile.iter().cloned().fold(0.0f32, f32::max);
+    let first = profile[0];
+    assert!(peak > first * 1.05 || first < 1e-3, "{first} vs {peak}");
+}
+
+#[test]
+fn darks_darken_around_dark_areas() {
+    // Light grey with a black square: Darks spreads the black.
+    let (w, h) = (200, 200);
+    let mut img = Image { width: w, height: h, data: vec![[0.8, 0.8, 0.8, 1.0]; w * h] };
+    for y in 90..110 {
+        for x in 90..110 {
+            img.data[y * w + x] = [0.0, 0.0, 0.0, 1.0];
+        }
+    }
+    let out = run(&img, &[("mode", &[2.0]), ("threshold", &[50.0]), ("radius", &[60.0])], 0.0);
+    assert!(at(&out, 115, 100)[0] < 0.75, "{:?}", at(&out, 115, 100));
+    assert!((at(&out, 5, 5)[0] - 0.8).abs() < 0.02);
+}
+
+#[test]
+fn noise_breaks_the_glow_up_and_moves() {
+    let a = run(&light(0.0), &[("mode", &[3.0]), ("noiseSize", &[20.0]), ("noiseSpeed", &[2.0])], 0.0);
+    let b = run(&light(0.0), &[("mode", &[3.0]), ("noiseSize", &[20.0]), ("noiseSpeed", &[2.0])], 1.0);
+    assert_ne!(a, b);
+    assert_eq!(run(&light(0.2), &[("strength", &[0.0])], 0.0), light(0.2));
+}
+
+#[test]
+fn distance_spills_outward_with_blue_reaching_furthest() {
+    let o = run(&light(0.0), &[("mode", &[5.0]), ("radius", &[60.0]), ("tint", &[1.0, 1.0, 1.0, 1.0])], 0.0);
+    // Inside the light: nothing added (it is the light itself).
+    assert!((at(&o, 100, 100)[0] - 1.0).abs() < 1e-3);
+    // Outside: glow, bluer further out (blue spreads 1.4× as far).
+    let near = at(&o, 112, 100);
+    let far = at(&o, 140, 100);
+    assert!(near[0] > 0.01, "{near:?}");
+    assert!(far[2] > far[0], "{far:?}");
+    let flat = run(&light(0.0), &[("mode", &[5.0]), ("fringe", &[0.0]), ("tint", &[1.0, 1.0, 1.0, 1.0])], 0.0);
+    let f = at(&flat, 140, 100);
+    assert!((f[2] - f[0]).abs() < 1e-4, "no fringe: {f:?}");
+}
+
+#[test]
+fn aura_ultra_and_halation() {
+    let white = [("tint", &[1.0, 1.0, 1.0, 1.0][..])];
+    // Aura: bluer at the fringe than near the light.
+    let a = run(&light(0.0), &[("mode", &[6.0]), ("radius", &[60.0]), white[0]], 0.0);
+    let (near, far) = (at(&a, 108, 100), at(&a, 140, 100));
+    assert!(far[2] / far[0].max(1e-6) > near[2] / near[0].max(1e-6), "{near:?} {far:?}");
+    // Ultra with Stretch Y 0: a sideways glow only (streaks off, after glow off).
+    let u = run(&light(0.0), &[("mode", &[7.0]), ("stretchY", &[0.0]), ("streaks", &[0.0]), ("afterGlow", &[0.0]), white[0]], 0.0);
+    assert!(at(&u, 115, 100)[0] > 0.01 && at(&u, 100, 115)[0] < 1e-4);
+    // Halation: red past the edge, nothing added inside the light.
+    let hl = run(&light(0.0), &[("mode", &[8.0]), ("radius", &[60.0])], 0.0);
+    let e = at(&hl, 107, 100);
+    assert!(e[0] > e[2] * 3.0 && e[0] > 0.01, "{e:?}");
+    assert!((at(&hl, 100, 100)[0] - 1.0).abs() < 1e-3);
+}

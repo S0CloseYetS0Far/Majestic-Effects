@@ -1,0 +1,704 @@
+//! # M_CameraFlare
+//!
+//! A procedural lens flare: the light a bright source makes inside a camera lens. Nothing is
+//! sampled from the picture: every element is drawn from a formula and added over the layer.
+//!
+//! ## How it works
+//!
+//! All sizes are in units `u` = 1/1000 of the buffer's diagonal × *Size*, so the flare keeps
+//! its proportions in any composition and at any preview resolution. `(dx, dy)` is a pixel's
+//! offset from the *Light Position* and `r = √(dx² + dy²)` its distance.
+//!
+//! 1. **Glow.** Light scattered by the glass and the sensor, strongest at the source. The
+//!    profile is a sum of three falloffs (a tight Gaussian hot spot, `exp(−(r/10u)²)`, and two
+//!    exponential haloes, `0.35·exp(−r/45u)` and `0.08·exp(−r/160u)`), multiplied by the window
+//!    `(1 − ρ²)²` with `ρ = r / 450u` so it reaches exactly 0 at 450u. It is tabulated once
+//!    per frame (1024 entries, linear interpolation), so a pixel costs a table read instead of
+//!    three `exp` calls.
+//! 2. **Star rays.** Diffraction spikes from the aperture blades: *Star Rays* half-lines from the
+//!    source at angles `Rotation + k·360°/N`. For each, `along = dx·cos θ + dy·sin θ` and
+//!    `across = −dx·sin θ + dy·cos θ`; the ray's brightness is a Lorentzian across it,
+//!    `w² / (w² + d²)` (`d = |across|` beside the ray and `d = r` behind the source, which joins
+//!    up continuously at the source), times `(1 − along/L)²` along it, so it fades out at its
+//!    length `L`. Each ray's length varies a little, from the *Seed*. The Lorentzian's tail never
+//!    quite reaches 0, so it is multiplied by the window `1 − across²/(400·w²)`, which ends it
+//!    smoothly at 20 widths (where it is below 1/400 of its peak anyway): pixels farther from a
+//!    ray skip it after one dot product.
+//! 3. **Anamorphic streak.** Anamorphic lenses squeeze the picture horizontally, which stretches
+//!    bright points into a horizontal line: the same Lorentzian across (`d = |dy|`) and falloff
+//!    along (`|dx|`), in its own (usually blue) *Streak Color*.
+//! 4. **Halo.** A thin ring around the source (light reflected between lens elements). Its
+//!    profile is the smooth bump `(1 − t²)²` for `|t| < 1`, `t = (r − R)/width`. With *Color
+//!    Dispersion* the red, green and blue rings have slightly different radii
+//!    (`R·(1 ± 0.08·dispersion)`), since glass bends short wavelengths more: a rainbow edge.
+//! 5. **Ghosts.** Reflections between lens surfaces form out-of-focus images of the aperture
+//!    lined up on the axis through the source and the lens centre: ghost `i` sits at
+//!    `P = S + (C − S)·tᵢ` (`S` the source, `C` the *Lens Center*; `t = 1` is the centre and
+//!    `t = 2` the mirror image of the source), so the ghosts swing across the frame as the
+//!    light moves. Each has a seeded position, size, tint and strength. Its shape is the
+//!    aperture: round, or a regular polygon with 5–8 blades, measured as
+//!    `ρ = max_k(dx·nₖ) / apothem` over the blade normals `nₖ` (`ρ = 1` exactly on the polygon's
+//!    edge), with a smoothstep soft edge, a slightly brighter rim, and per-channel sizes for
+//!    dispersion. Some ghosts are hollow rings.
+//! 6. **Flicker.** The brightness is scaled by `1 − Flicker·n(t)`, where `n` is smooth 1D value
+//!    noise over time: seeded random values at whole steps of `t·Flicker Speed`, joined with
+//!    smoothstep curves.
+//! 7. **Composite.** The flare is light, so it is added (or screened) over the layer like
+//!    M_LightRays' rays; *Flare Only* outputs just the flare.
+//!
+//! ## Bounds
+//!
+//! The flare is drawn inside the layer's buffer. Apply it to an **adjustment layer** (or a
+//! black solid set to Add) to flare the whole composition; on text layers the buffer is the
+//! composition already. The Light Position may be outside the frame: the ghosts and rays still
+//! cross it, as with a light just out of shot.
+
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unimplemented,
+    clippy::todo,
+    clippy::unreachable
+)]
+// Tests may unwrap and panic: a failing test is supposed to stop.
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+use majestic_core::color::{Blend, blend, light_alpha};
+use majestic_core::fast;
+use majestic_core::noise::{hash2, unit};
+use majestic_core::params::{
+    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, point, popup, slider,
+};
+use majestic_core::{Error, Frame, MAX_PIXELS};
+
+pub const APERTURES: &[&str] = &["Round", "5 Blades", "6 Blades", "7 Blades", "8 Blades"];
+
+pub const PARAMS: &[ParamDef] = &[
+    point("source", "Light Position", [0.3, 0.3]),
+    point("center", "Lens Center", [0.5, 0.5]),
+    slider(
+        "brightness",
+        "Brightness",
+        100.0,
+        0.0,
+        1000.0,
+        0.0,
+        300.0,
+        1,
+    ),
+    // Percent; 100 % = units of 1/1000 of the frame diagonal.
+    slider("size", "Size", 100.0, 1.0, 1000.0, 10.0, 300.0, 1),
+    color("color", "Light Color", [1.0, 0.86, 0.7, 1.0]),
+    slider("glow", "Glow", 100.0, 0.0, 1000.0, 0.0, 300.0, 1),
+    slider("rays", "Star Rays", 6.0, 0.0, 32.0, 0.0, 16.0, 0),
+    slider("rayLength", "Ray Length", 100.0, 0.0, 1000.0, 0.0, 300.0, 1),
+    slider(
+        "rayStrength",
+        "Ray Strength",
+        100.0,
+        0.0,
+        1000.0,
+        0.0,
+        300.0,
+        1,
+    ),
+    angle("rotation", "Rotation", 15.0),
+    slider(
+        "streak",
+        "Anamorphic Streak",
+        40.0,
+        0.0,
+        1000.0,
+        0.0,
+        300.0,
+        1,
+    ),
+    slider(
+        "streakLength",
+        "Streak Length",
+        100.0,
+        0.0,
+        1000.0,
+        0.0,
+        300.0,
+        1,
+    ),
+    color("streakColor", "Streak Color", [0.45, 0.65, 1.0, 1.0]),
+    slider("halo", "Halo", 30.0, 0.0, 1000.0, 0.0, 300.0, 1),
+    slider("ghosts", "Ghosts", 100.0, 0.0, 1000.0, 0.0, 300.0, 1),
+    slider("ghostCount", "Ghost Count", 7.0, 0.0, 32.0, 0.0, 16.0, 0),
+    popup("aperture", "Aperture Shape", APERTURES, 2),
+    slider(
+        "dispersion",
+        "Color Dispersion",
+        50.0,
+        0.0,
+        200.0,
+        0.0,
+        200.0,
+        1,
+    ),
+    slider("seed", "Seed", 1.0, 0.0, 100_000.0, 0.0, 1000.0, 0),
+    slider("flicker", "Flicker", 0.0, 0.0, 100.0, 0.0, 100.0, 1),
+    // Changes per second.
+    slider(
+        "flickerSpeed",
+        "Flicker Speed",
+        8.0,
+        0.0,
+        60.0,
+        0.0,
+        30.0,
+        1,
+    ),
+    popup("blend", "Blend Mode", &["Add", "Screen"], 0),
+    popup("output", "Output", &["Composite", "Flare Only"], 0),
+    checkbox("track", "Track Brightest Spot", false),
+    slider("trackThreshold", "Track Threshold %", 60.0, 0.0, 100.0, 0.0, 100.0, 1),
+];
+
+pub const DEF: EffectDef = EffectDef {
+    id: "com.majestic.cameraflare",
+    name: "M_CameraFlare",
+    category: CATEGORY,
+    version: VERSION,
+    author: AUTHOR,
+    description: "Procedural lens flare: glow, star rays, anamorphic streak, halo ring and aperture-shaped ghosts along the lens axis, with dispersion and flicker.",
+    params: PARAMS,
+};
+
+majestic_core::export_effect!(crate::DEF, crate::render);
+
+/// Glow table size, and the glow's reach in units `u`.
+const GLOW_N: usize = 1024;
+const GLOW_REACH: f64 = 450.0;
+/// Halo radius and half-width, in `u`.
+const HALO_RADIUS: f32 = 260.0;
+const HALO_WIDTH: f32 = 22.0;
+/// Ray and streak lengths at 100 %, and their half-widths, in `u`.
+const RAY_LENGTH: f32 = 300.0;
+const RAY_WIDTH: f32 = 1.2;
+const STREAK_LENGTH: f32 = 700.0;
+const STREAK_WIDTH: f32 = 1.6;
+/// Thinnest line, in buffer pixels: thinner lines would flicker between pixels.
+const MIN_WIDTH: f32 = 0.6;
+/// Lines end where their Lorentzian has fallen to 1/CUT of its peak (see [`window`]).
+const CUT: f32 = 400.0;
+/// Base ghost radius, in `u`.
+const GHOST_RADIUS: f32 = 45.0;
+/// Soft edge of the ghosts, as a fraction of their radius.
+const GHOST_SOFT: f32 = 0.12;
+
+/// The glow profile at distance `r` (in `u`), before the Glow amount (see the module docs).
+pub fn glow_profile(r: f64) -> f64 {
+    let rho = r / GLOW_REACH;
+    if rho >= 1.0 {
+        return 0.0;
+    }
+    let window = (1.0 - rho * rho).powi(2);
+    ((-(r / 10.0).powi(2)).exp() + 0.35 * (-r / 45.0).exp() + 0.08 * (-r / 160.0).exp()) * window
+}
+
+/// The window `1 − d²/(CUT·w²)` that takes a line's Lorentzian `w²/(w² + d²)` smoothly to
+/// exactly 0 at `d² = CUT·w²` (where it is 1/401 of its peak anyway): pixels farther from the
+/// line can then skip it without a visible edge. `inv_cut` is `1/(CUT·w²)`.
+#[inline(always)]
+fn window(d2: f32, inv_cut: f32) -> f32 {
+    1.0 - d2 * inv_cut
+}
+
+/// The smooth bump `(1 − t²)²` on `|t| < 1`.
+#[inline(always)]
+fn bump(t: f32) -> f32 {
+    let q = 1.0 - t * t;
+    if q > 0.0 { q * q } else { 0.0 }
+}
+
+/// `3t² − 2t³` of `t` clamped to 0..1.
+#[inline(always)]
+fn smooth01(t: f32) -> f32 {
+    let t = fast::clamp(t, 0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// A colour from hue (turns), saturation and value 1 (the standard HSV hexcone).
+fn hue_rgb(h: f32, s: f32) -> [f32; 3] {
+    let h6 = (h - h.floor()) * 6.0;
+    let c = |k: f32| {
+        // Distance from this channel's hue, 0..3 around the wheel.
+        let d = (h6 - k).abs();
+        let d = if d > 3.0 { 6.0 - d } else { d };
+        let pure = fast::clamp(2.0 - d, 0.0, 1.0);
+        1.0 - s + s * pure
+    };
+    [c(0.0), c(2.0), c(4.0)]
+}
+
+/// One star ray: direction, 1 / length, strength.
+#[derive(Clone, Copy, Debug)]
+struct Ray {
+    cos: f32,
+    sin: f32,
+    inv_len: f32,
+    peak: f32,
+}
+
+/// One ghost, with its position for this frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Ghost {
+    pub center: [f32; 2],
+    pub radius: f32,
+    pub color: [f32; 3],
+    pub hollow: bool,
+}
+
+/// The seeded ghost layout: (position along the axis `t`, radius in `u`, tint, strength,
+/// hollow) for each of `count` ghosts.
+pub fn ghost_layout(seed: u32, count: usize) -> Vec<(f32, f32, [f32; 3], f32, bool)> {
+    (0..count as u32)
+        .map(|i| {
+            let r = |k: u32| unit(hash2(i, k, seed ^ 0x6a09_e667));
+            let t = 0.15 + 2.15 * r(0);
+            let size = 0.25 + 1.5 * r(1) * r(1);
+            let tint = hue_rgb(r(2), 0.35 + 0.4 * r(3));
+            let strength = 0.06 + 0.16 * r(4);
+            (t, size, tint, strength, r(5) < 0.35)
+        })
+        .collect()
+}
+
+/// Everything about this frame's flare that doesn't depend on the pixel.
+pub struct Flare {
+    source: [f32; 2],
+    /// Light colour × brightness.
+    light: [f32; 3],
+    glow: Vec<f32>,
+    /// Table entries per buffer pixel of distance; distances past the table are unlit.
+    glow_scale: f32,
+    rays: Vec<Ray>,
+    ray_w2: f32,
+    /// `1 / (CUT·w²)`: the window `1 − d²/(CUT·w²)` ends the ray's Lorentzian at `d² = CUT·w²`.
+    ray_inv_cut: f32,
+    /// Beyond this squared distance from the source no ray reaches.
+    ray_reach2: f32,
+    streak: [f32; 3],
+    streak_w2: f32,
+    streak_inv_cut: f32,
+    streak_inv_len: f32,
+    has_streak: bool,
+    has_halo: bool,
+    halo: [f32; 3],
+    halo_r: [f32; 3],
+    halo_inv_w: f32,
+    /// The halo is lit only within this distance of the green ring.
+    halo_extent: f32,
+    ghosts: Vec<Ghost>,
+    /// Blade normals and the factor turning `max dot / radius` into ρ.
+    normals: Vec<[f32; 2]>,
+    inv_apothem: f32,
+    /// Per-channel radius factors for dispersion.
+    ghost_k: [f32; 3],
+    /// Ghosts this far beyond their radius (as a factor) are skipped.
+    ghost_reach: f32,
+}
+
+/// Smooth value noise over time in 0..1 (see the module docs).
+pub fn flicker_noise(t: f64, seed: u32) -> f32 {
+    if !t.is_finite() {
+        return 0.0;
+    }
+    let f = t.floor();
+    let i = f as i64 as u32;
+    let s = smooth01((t - f) as f32);
+    let (a, b) = (
+        unit(hash2(i, 0x9e37, seed)),
+        unit(hash2(i.wrapping_add(1), 0x9e37, seed)),
+    );
+    a + (b - a) * s
+}
+
+impl Flare {
+    /// This frame's flare for a `w × h` buffer, or `None` when nothing would be drawn.
+    pub fn new(p: &Params, w: usize, h: usize, time: f64) -> Option<Flare> {
+        Flare::with_source(p, w, h, time, None)
+    }
+
+    /// [`Flare::new`] with the light at `source` (buffer pixels) instead of *Light Position*.
+    pub fn with_source(p: &Params, w: usize, h: usize, time: f64, source: Option<[f64; 2]>) -> Option<Flare> {
+        let (wf, hf) = (w as f64, h as f64);
+        let diag = (wf * wf + hf * hf).sqrt();
+        let unit_px = diag / 1000.0 * p.f("size") / 100.0;
+        let u = unit_px as f32;
+        let mut s = source.unwrap_or_else(|| p.point("source", [wf, hf]));
+        let mut c = p.point("center", [wf, hf]);
+        if !(s.iter().chain(&c).all(|v| v.is_finite())) || u.is_nan() || u <= 0.0 {
+            return None;
+        }
+        // Keep the points within ten frame diagonals: far enough that the flare is out of
+        // shot, near enough that f32 distances stay exact.
+        for v in s.iter_mut().chain(c.iter_mut()) {
+            *v = v.clamp(-10.0 * diag, 11.0 * diag);
+        }
+        let seed = p.f("seed") as u32;
+        let flicker = (p.f("flicker") / 100.0) as f32;
+        let flick = if flicker > 0.0 {
+            1.0 - flicker * flicker_noise(time * p.f("flickerSpeed"), seed)
+        } else {
+            1.0
+        };
+        let gain = (p.f("brightness") / 100.0) as f32 * flick;
+        if gain.is_nan() || gain <= 0.0 {
+            return None;
+        }
+        let lc = p.color("color");
+        let light = [lc[0] * gain, lc[1] * gain, lc[2] * gain];
+
+        // Glow table, in buffer pixels: entry i is distance i / glow_scale.
+        let glow_amount = p.f("glow") / 100.0;
+        let reach_px = GLOW_REACH * unit_px;
+        let glow: Vec<f32> = if glow_amount > 0.0 {
+            (0..=GLOW_N)
+                .map(|i| (glow_profile(i as f64 / GLOW_N as f64 * GLOW_REACH) * glow_amount) as f32)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let glow_scale = (GLOW_N as f64 / reach_px) as f32;
+
+        // Rays.
+        let n_rays = p.f("rays").round() as usize;
+        let ray_strength = (p.f("rayStrength") / 100.0) as f32;
+        let ray_len = (p.f("rayLength") / 100.0) as f32 * RAY_LENGTH * u;
+        let rot = p.f("rotation").to_radians();
+        let rays = if n_rays > 0 && ray_strength > 0.0 && ray_len > 0.0 {
+            (0..n_rays)
+                .map(|k| {
+                    let a = rot + k as f64 * std::f64::consts::TAU / n_rays as f64;
+                    let vary = 0.7 + 0.3 * unit(hash2(k as u32, 0x5bd1, seed));
+                    Ray {
+                        cos: a.cos() as f32,
+                        sin: a.sin() as f32,
+                        inv_len: 1.0 / (ray_len * vary),
+                        peak: ray_strength * 0.5,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let ray_w = fast::max(RAY_WIDTH * u, MIN_WIDTH);
+
+        // Streak.
+        let sc = p.color("streakColor");
+        let st = (p.f("streak") / 100.0) as f32 * gain * 0.6;
+        let streak_len = (p.f("streakLength") / 100.0) as f32 * STREAK_LENGTH * u;
+        let streak = if streak_len > 0.0 {
+            [sc[0] * st, sc[1] * st, sc[2] * st]
+        } else {
+            [0.0; 3]
+        };
+        let streak_w = fast::max(STREAK_WIDTH * u, MIN_WIDTH);
+
+        // Halo.
+        let disp = (p.f("dispersion") / 100.0) as f32;
+        let ha = (p.f("halo") / 100.0) as f32 * 0.25;
+        let halo = [light[0] * ha, light[1] * ha, light[2] * ha];
+        let hr = HALO_RADIUS * u;
+        let halo_r = [hr * (1.0 + 0.08 * disp), hr, hr * (1.0 - 0.08 * disp)];
+
+        // Ghosts.
+        let ga = (p.f("ghosts") / 100.0) as f32;
+        let n_ghosts = if ga > 0.0 {
+            p.f("ghostCount").round() as usize
+        } else {
+            0
+        };
+        let axis = [(c[0] - s[0]) as f32, (c[1] - s[1]) as f32];
+        let ghosts = ghost_layout(seed, n_ghosts)
+            .into_iter()
+            .map(|(t, size, tint, strength, hollow)| {
+                let k = strength * ga;
+                Ghost {
+                    center: [s[0] as f32 + axis[0] * t, s[1] as f32 + axis[1] * t],
+                    radius: fast::max(GHOST_RADIUS * size * u, 0.5),
+                    color: [
+                        light[0] * tint[0] * k,
+                        light[1] * tint[1] * k,
+                        light[2] * tint[2] * k,
+                    ],
+                    hollow,
+                }
+            })
+            .collect();
+        let blades = match p.e("aperture") {
+            0 => 0,
+            i => i + 4,
+        };
+        let normals: Vec<[f32; 2]> = (0..blades)
+            .map(|k| {
+                // Rotated half a blade from the rays, so a polygon's corners point along them.
+                let a = rot + (k as f64 + 0.5) * std::f64::consts::TAU / blades as f64;
+                [a.cos() as f32, a.sin() as f32]
+            })
+            .collect();
+        let inv_apothem = if blades > 0 {
+            1.0 / (std::f64::consts::PI / blades as f64).cos() as f32
+        } else {
+            1.0
+        };
+        let ghost_k = [1.0 + 0.03 * disp, 1.0, 1.0 - 0.03 * disp];
+        let ghost_reach = (1.0 + 0.03 * disp) * inv_apothem;
+
+        Some(Flare {
+            source: [s[0] as f32, s[1] as f32],
+            light,
+            glow,
+            glow_scale,
+            rays,
+            ray_w2: ray_w * ray_w,
+            ray_inv_cut: 1.0 / (CUT * ray_w * ray_w),
+            ray_reach2: (ray_len * ray_len + CUT * ray_w * ray_w) * 1.01,
+            streak,
+            streak_w2: streak_w * streak_w,
+            streak_inv_cut: 1.0 / (CUT * streak_w * streak_w),
+            streak_inv_len: if streak_len > 0.0 {
+                1.0 / streak_len
+            } else {
+                0.0
+            },
+            has_streak: streak.iter().any(|c| *c != 0.0),
+            has_halo: halo.iter().any(|c| *c != 0.0),
+            halo,
+            halo_r,
+            halo_inv_w: 1.0 / fast::max(HALO_WIDTH * u, MIN_WIDTH),
+            halo_extent: fast::max(HALO_WIDTH * u, MIN_WIDTH) + 0.08 * disp * hr,
+            ghosts,
+            normals,
+            inv_apothem,
+            ghost_k,
+            ghost_reach,
+        })
+    }
+
+    /// The flare's light (linear RGB) at buffer point (`x`, `y`).
+    pub fn at(&self, x: f32, y: f32) -> [f32; 3] {
+        let mut out = self.base_at(x, y);
+        for g in &self.ghosts {
+            self.add_ghost(g, x, y, &mut out);
+        }
+        out
+    }
+
+    /// Everything but the ghosts at (`x`, `y`).
+    #[inline(always)]
+    pub fn base_at(&self, x: f32, y: f32) -> [f32; 3] {
+        let (dx, dy) = (x - self.source[0], y - self.source[1]);
+        let r2 = dx * dx + dy * dy;
+        let r = r2.sqrt();
+        let mut k = 0.0f32;
+
+        // Glow.
+        if let Some(last) = self.glow.len().checked_sub(1) {
+            let f = r * self.glow_scale;
+            let i = f as usize;
+            if i < last
+                && let (Some(a), Some(b)) = (self.glow.get(i), self.glow.get(i + 1))
+            {
+                k += a + (b - a) * (f - i as f32);
+            }
+        }
+        // Rays. Each is windowed by its distance across, so most rays are skipped after one
+        // dot product; behind the source the distance to the ray is `r`.
+        if r2 < self.ray_reach2 && !self.rays.is_empty() {
+            let behind = self.ray_w2 / (self.ray_w2 + r2);
+            for ray in &self.rays {
+                let across = dy * ray.cos - dx * ray.sin;
+                let win = window(across * across, self.ray_inv_cut);
+                if win <= 0.0 {
+                    continue;
+                }
+                let along = dx * ray.cos + dy * ray.sin;
+                if along <= 0.0 {
+                    k += ray.peak * behind * win;
+                } else {
+                    let f = 1.0 - along * ray.inv_len;
+                    if f > 0.0 {
+                        k += ray.peak * f * f * win * self.ray_w2 / (self.ray_w2 + across * across);
+                    }
+                }
+            }
+        }
+        let mut out = [self.light[0] * k, self.light[1] * k, self.light[2] * k];
+
+        // Streak.
+        let f = 1.0 - dx.abs() * self.streak_inv_len;
+        let win = window(dy * dy, self.streak_inv_cut);
+        if self.has_streak && f > 0.0 && win > 0.0 {
+            let s = f * f * win * self.streak_w2 / (self.streak_w2 + dy * dy);
+            for (o, c) in out.iter_mut().zip(self.streak) {
+                *o += c * s;
+            }
+        }
+        // Halo, one ring per channel.
+        if self.has_halo && (r - self.halo_r[1]).abs() < self.halo_extent {
+            for ((o, c), rc) in out.iter_mut().zip(self.halo).zip(self.halo_r) {
+                *o += c * bump((r - rc) * self.halo_inv_w);
+            }
+        }
+        out
+    }
+
+    /// Ghost `g`'s light at (`x`, `y`) added to `out`.
+    #[inline(always)]
+    fn add_ghost(&self, g: &Ghost, x: f32, y: f32, out: &mut [f32; 3]) {
+        {
+            let (gx, gy) = (x - g.center[0], y - g.center[1]);
+            let reach = g.radius * self.ghost_reach;
+            if gx * gx + gy * gy >= reach * reach {
+                return;
+            }
+            let rho = if self.normals.is_empty() {
+                (gx * gx + gy * gy).sqrt() / g.radius
+            } else {
+                let mut m = f32::MIN;
+                for n in &self.normals {
+                    m = fast::max(m, gx * n[0] + gy * n[1]);
+                }
+                m * self.inv_apothem / g.radius
+            };
+            for ((o, c), kc) in out.iter_mut().zip(g.color).zip(self.ghost_k) {
+                let q = rho / kc;
+                let edge = 1.0 - smooth01((q - (1.0 - GHOST_SOFT)) * (1.0 / GHOST_SOFT));
+                if edge <= 0.0 {
+                    continue;
+                }
+                let q2 = q * q;
+                // Filled: slightly brighter towards the rim. Hollow: mostly rim.
+                let body = if g.hollow {
+                    0.15 + q2 * q2 * q2
+                } else {
+                    0.75 + 0.25 * q2
+                };
+                *o += c * body * edge;
+            }
+        }
+    }
+
+    /// Adds the ghosts to one row of light, `line` (row centre `yc`): each ghost only over the
+    /// pixels its bounding circle covers, so a ghost costs in proportion to its area rather
+    /// than to the frame.
+    pub fn add_ghosts_row(&self, yc: f32, line: &mut [[f32; 3]]) {
+        let w = line.len() as f32;
+        for g in &self.ghosts {
+            let reach = g.radius * self.ghost_reach;
+            let gy = yc - g.center[1];
+            let half2 = reach * reach - gy * gy;
+            if half2.is_nan() || half2 <= 0.0 {
+                continue;
+            }
+            let half = half2.sqrt();
+            // Pixel centres x + 0.5 within (cx − half, cx + half).
+            let x0 = fast::clamp((g.center[0] - half - 0.5).floor(), 0.0, w) as usize;
+            let x1 = fast::clamp((g.center[0] + half + 0.5).ceil(), 0.0, w) as usize;
+            if let Some(span) = line.get_mut(x0..x1) {
+                for (i, o) in span.iter_mut().enumerate() {
+                    self.add_ghost(g, (x0 + i) as f32 + 0.5, yc, o);
+                }
+            }
+        }
+    }
+}
+
+pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    let (w, h) = (frame.width, frame.height);
+    if w.saturating_mul(h) > MAX_PIXELS {
+        return Err(Error::TooLarge);
+    }
+    if w == 0 || h == 0 {
+        return Ok(());
+    }
+    let only = p.e("output") == 1;
+    // Auto-track: the light sits on the brightest spot, and fades out below the threshold.
+    let (mut source, mut fade) = (None, 1.0f32);
+    if p.b("track") {
+        let (spot, level) = brightest_spot(frame.pixels, w, h);
+        let thr = (p.f("trackThreshold").clamp(0.0, 100.0) / 100.0) as f32;
+        fade = fast::clamp((level - thr) / 0.1 + 1.0, 0.0, 1.0);
+        source = Some(spot);
+    }
+    let flare = if fade > 0.0 { Flare::with_source(p, w, h, time, source) } else { None };
+    let Some(flare) = flare else {
+        if only {
+            frame.pixels.fill([0.0; 4]);
+        }
+        return Ok(());
+    };
+    let mode = if p.e("blend") == 1 {
+        Blend::Screen
+    } else {
+        Blend::Add
+    };
+    majestic_core::par::rows(frame.pixels, w, |y0, band| {
+        let mut line = vec![[0.0f32; 3]; w];
+        for (y, row) in band
+            .chunks_exact_mut(w)
+            .enumerate()
+            .map(|(i, r)| (y0 + i, r))
+        {
+            let yc = y as f32 + 0.5;
+            for (x, l) in line.iter_mut().enumerate() {
+                *l = flare.base_at(x as f32 + 0.5, yc);
+            }
+            flare.add_ghosts_row(yc, &mut line);
+            for (o, l) in row.iter_mut().zip(&line) {
+                let l = [l[0] * fade, l[1] * fade, l[2] * fade];
+                let light = [l[0], l[1], l[2], light_alpha(l)];
+                let under = if only { [0.0; 4] } else { *o };
+                *o = blend(under, light, mode);
+            }
+        }
+    });
+    Ok(())
+}
+
+/// The centre of the brightest spot of the picture (buffer pixels) and its brightness (the
+/// largest channel, averaged over 8 × 8 blocks so a lone hot pixel doesn't win), refined to the
+/// brightness-weighted centre of the blocks around it.
+pub fn brightest_spot(px: &[majestic_core::Px], w: usize, h: usize) -> ([f64; 2], f32) {
+    const B: usize = 8;
+    let (bw, bh) = (w.div_ceil(B), h.div_ceil(B));
+    let mut blocks = vec![0.0f32; bw * bh];
+    for (i, p) in px.iter().enumerate() {
+        let (x, y) = (i % w, i / w);
+        if let Some(b) = blocks.get_mut((y / B) * bw + x / B) {
+            *b += fast::max(fast::max(p[0], p[1]), p[2]);
+        }
+    }
+    let (mut best, mut at) = (f32::MIN, 0usize);
+    for (i, b) in blocks.iter().enumerate() {
+        if *b > best {
+            best = *b;
+            at = i;
+        }
+    }
+    let (cx, cy) = ((at % bw) as isize, (at / bw) as isize);
+    let (mut sx, mut sy, mut sw) = (0.0f64, 0.0f64, 0.0f64);
+    for dy in -1..=1isize {
+        for dx in -1..=1isize {
+            let (x, y) = (cx + dx, cy + dy);
+            if x < 0 || y < 0 || x as usize >= bw || y as usize >= bh {
+                continue;
+            }
+            let v = f64::from(blocks[y as usize * bw + x as usize]).max(0.0).powi(4);
+            sx += v * (x as f64 + 0.5);
+            sy += v * (y as f64 + 0.5);
+            sw += v;
+        }
+    }
+    let spot = if sw > 0.0 { [sx / sw * B as f64, sy / sw * B as f64] } else { [w as f64 / 2.0, h as f64 / 2.0] };
+    (spot.map(|v| v.min(w.max(h) as f64)), best / (B * B) as f32)
+}
+
+#[cfg(test)]
+mod tests;

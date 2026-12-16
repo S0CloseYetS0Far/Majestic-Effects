@@ -1,0 +1,92 @@
+use super::*;
+use majestic_core::params::{flat_len, manifest_json, validate, with};
+use majestic_core::testing::test_card;
+
+fn run(img: &Image, set: &[(&str, &[f64])]) -> Image {
+    let flat = with(PARAMS, [img.width as f64, img.height as f64], set);
+    let mut out = img.clone();
+    let mut frame = Frame { width: out.width, height: out.height, pixels: &mut out.data, scale: 1.0 };
+    render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
+    out
+}
+
+fn coverage(img: &Image) -> f32 {
+    img.data.iter().map(|p| p[3]).sum::<f32>() / img.data.len() as f32
+}
+
+#[test]
+fn manifest_is_what_effectcraft_accepts() {
+    validate(&DEF).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
+    assert_eq!(v["name"], "M_SwishPan");
+    assert_eq!(v["category"], "Majestic VFX");
+    assert_eq!(flat_len(PARAMS), 8);
+}
+
+#[test]
+fn easing_runs_from_0_to_1_with_matching_slopes() {
+    for kind in 0..3 {
+        assert_eq!(ease(kind, 0.0), 0.0);
+        assert!((ease(kind, 1.0) - 1.0).abs() < 1e-6);
+        for i in 1..20 {
+            let p = i as f32 / 20.0;
+            let num = (ease(kind, p + 1e-3) - ease(kind, p - 1e-3)) / 2e-3;
+            assert!((num - speed(kind, p)).abs() < 1e-2, "{kind} {p}");
+        }
+    }
+}
+
+#[test]
+fn it_slides_off_in_the_direction_and_is_exact_at_the_ends() {
+    let white = Image { width: 100, height: 50, data: vec![[1.0; 4]; 5000] };
+    assert_eq!(run(&white, &[("progress", &[0.0])]), white);
+    assert!(run(&white, &[("progress", &[100.0])]).data.iter().all(|p| *p == [0.0; 4]));
+    let mid = run(&white, &[("progress", &[50.0]), ("blur", &[0.0])]);
+    // Direction 90° (right): half way through a whip it has moved half the width right.
+    assert!(mid.data[25 * 100 + 10][3] < 0.01 && mid.data[25 * 100 + 90][3] > 0.99);
+    assert!((coverage(&mid) - 0.5).abs() < 0.03);
+    let card = test_card(false);
+    let blurred = run(&card, &[("progress", &[30.0])]);
+    assert!(blurred.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
+    let up = run(&white, &[("progress", &[50.0]), ("direction", &[0.0]), ("blur", &[0.0])]);
+    assert!(up.data[5 * 100 + 50][3] > 0.99 && up.data[45 * 100 + 50][3] < 0.01, "moves up");
+}
+
+#[test]
+fn angled_pans_blur_along_the_angle_and_match_the_box() {
+    let white = Image { width: 100, height: 100, data: vec![[1.0; 4]; 10_000] };
+    let o = run(&white, &[("progress", &[50.0]), ("direction", &[45.0])]);
+    assert!(o.data.iter().all(|p| p.iter().all(|v| v.is_finite() && *v >= 0.0)));
+    // Moving up and to the right: the bottom-left corner has emptied, the top-right not.
+    assert!(o.data[95 * 100 + 5][3] < 0.2 && o.data[5 * 100 + 95][3] > 0.5);
+    // The running-sum box keeps the light and spreads it the right way.
+    let mut line = vec![[0.0f32; 4]; 50];
+    line[20] = [1.0; 4];
+    let mut out = vec![[0.0f32; 4]; 50];
+    let mut sum = vec![[0.0f64; 4]; 51];
+    box_line(&line, &mut out, &mut sum, 2.0, 12.0);
+    let total: f32 = out.iter().map(|p| p[0]).sum();
+    assert!((total - 1.0).abs() < 1e-4, "keeps the light: {total}");
+    assert!(out[25][0] > 0.09 && out[19][0] == 0.0, "spread to the right");
+}
+
+#[test]
+fn bounce_and_snap_end_exact_and_rgb_split_tears_colour() {
+    for kind in [3, 4] {
+        assert!(ease(kind, 0.0).abs() < 1e-6 && (ease(kind, 1.0) - 1.0).abs() < 1e-6);
+    }
+    assert!((0..100).any(|i| ease(3, i as f32 / 100.0) > 1.0), "bounce overshoots");
+    let card = majestic_core::testing::test_card(false);
+    let go = |set: &[(&str, &[f64])]| {
+        let flat = with(PARAMS, [card.width as f64, card.height as f64], set);
+        let mut o = card.clone();
+        let mut frame = Frame { width: o.width, height: o.height, pixels: &mut o.data, scale: 1.0 };
+        render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
+        o
+    };
+    let plain = go(&[("progress", &[30.0])]);
+    let split = go(&[("progress", &[30.0]), ("rgbSplit", &[40.0])]);
+    assert_ne!(plain, split);
+    let turned = go(&[("progress", &[30.0]), ("rotate", &[45.0]), ("scale", &[200.0])]);
+    assert_ne!(plain, turned);
+}

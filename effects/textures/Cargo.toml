@@ -1,0 +1,16 @@
+[package]
+name = "majestic-textures"
+description = "M_Textures: procedural textures (plasma, moire, loops, spots, tiles, weave, spiral, cells and more), for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

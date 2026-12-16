@@ -1,0 +1,16 @@
+[package]
+name = "majestic-bokeh-lights"
+description = "M_BokehLights: drifting out-of-focus light discs and camera flashbulbs, for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

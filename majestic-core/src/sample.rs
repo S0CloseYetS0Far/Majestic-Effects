@@ -1,0 +1,344 @@
+//! Bilinear sampling.
+//!
+//! Pixel `(x, y)` covers the square from `(x, y)` to `(x + 1, y + 1)`, so its centre is at
+//! `(x + 0.5, y + 0.5)`. To read the image at an arbitrary point `(fx, fy)` we find the four
+//! pixel centres around it and blend them by how close the point is to each one (linear in x,
+//! then linear in y: "bi-linear"). Sampling exactly at a pixel centre returns that pixel.
+//!
+//! Outside the image everything is transparent, so a shifted channel slides off the frame
+//! instead of repeating the border.
+
+use crate::{Image, Px};
+
+/// The image at point (`fx`, `fy`) (pixel units, (0, 0) = top-left corner of the frame).
+pub fn bilinear(img: &Image, fx: f64, fy: f64) -> Px {
+    if !(fx.is_finite() && fy.is_finite()) {
+        return [0.0; 4];
+    }
+    // Move from "corner" coordinates to "centre" coordinates.
+    let (x, y) = (fx - 0.5, fy - 0.5);
+    // Far outside: avoid huge casts.
+    let lim = (img.width.max(img.height) as f64) + 2.0;
+    if x < -2.0 || y < -2.0 || x > lim || y > lim {
+        return [0.0; 4];
+    }
+    let (x0, y0) = (x.floor(), y.floor());
+    let (tx, ty) = ((x - x0) as f32, (y - y0) as f32);
+    let (x0, y0) = (x0 as isize, y0 as isize);
+    // Fast path: all four pixels inside the frame, read as two pairs of neighbours.
+    // (WebAssembly plug-ins run in an interpreter, so the few instructions saved per sample
+    // matter: effects take tens of samples per pixel.)
+    if let (Some(top), Some(bottom)) = (pair(img, x0, y0), pair(img, x0, y0 + 1)) {
+        let mut out = [0.0f32; 4];
+        for c in 0..4 {
+            let t = top[0][c] + (top[1][c] - top[0][c]) * tx;
+            let b = bottom[0][c] + (bottom[1][c] - bottom[0][c]) * tx;
+            out[c] = t + (b - t) * ty;
+        }
+        return out;
+    }
+    let p00 = img.get(x0, y0);
+    let p10 = img.get(x0 + 1, y0);
+    let p01 = img.get(x0, y0 + 1);
+    let p11 = img.get(x0 + 1, y0 + 1);
+    let mut out = [0.0f32; 4];
+    for c in 0..4 {
+        let top = p00[c] + (p10[c] - p00[c]) * tx;
+        let bottom = p01[c] + (p11[c] - p01[c]) * tx;
+        out[c] = top + (bottom - top) * ty;
+    }
+    out
+}
+
+/// Pixels `(x, y)` and `(x + 1, y)` when both are inside the frame.
+#[inline(always)]
+fn pair(img: &Image, x: isize, y: isize) -> Option<&[Px; 2]> {
+    if x < 0 || y < 0 || x as usize + 1 >= img.width || y as usize >= img.height {
+        return None;
+    }
+    let i = y as usize * img.width + x as usize;
+    img.data.get(i..i + 2).and_then(|s| s.try_into().ok())
+}
+
+/// [`bilinear_edge`] reading only channel `ch` and alpha: `[channel, alpha]`. Cheaper when an
+/// effect samples each channel at a different place.
+pub fn bilinear_channel(img: &Image, fx: f64, fy: f64, ch: usize, edge: Edge) -> [f32; 2] {
+    let (mut fx, mut fy) = (fx, fy);
+    if edge == Edge::Repeat && img.width > 0 && img.height > 0 && fx.is_finite() && fy.is_finite() {
+        fx = fx.clamp(0.5, img.width as f64 - 0.5);
+        fy = fy.clamp(0.5, img.height as f64 - 0.5);
+    }
+    let (x, y) = (fx - 0.5, fy - 0.5);
+    if x.is_finite()
+        && y.is_finite()
+        && x >= -1.0
+        && y >= -1.0
+        && x < img.width as f64
+        && y < img.height as f64
+    {
+        let (x0, y0) = (x.floor(), y.floor());
+        let (tx, ty) = ((x - x0) as f32, (y - y0) as f32);
+        if let (Some(top), Some(bottom)) = (
+            pair(img, x0 as isize, y0 as isize),
+            pair(img, x0 as isize, y0 as isize + 1),
+        ) {
+            let mut out = [0.0f32; 2];
+            for (o, c) in out.iter_mut().zip([ch.min(3), 3]) {
+                let t = top[0][c] + (top[1][c] - top[0][c]) * tx;
+                let b = bottom[0][c] + (bottom[1][c] - bottom[0][c]) * tx;
+                *o = t + (b - t) * ty;
+            }
+            return out;
+        }
+    }
+    let p = bilinear_edge(img, fx, fy, edge);
+    [p[ch.min(3)], p[3]]
+}
+
+/// What a sample outside the frame reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    /// Transparent: content slides off the frame.
+    Transparent,
+    /// The nearest edge pixel: footage that fills the frame keeps filling it.
+    Repeat,
+}
+
+/// [`bilinear`] with a choice of what lies outside the frame. `Repeat` clamps the point into
+/// the frame's pixel centres before sampling, so the border pixels extend outward.
+pub fn bilinear_edge(img: &Image, fx: f64, fy: f64, edge: Edge) -> Px {
+    match edge {
+        Edge::Transparent => bilinear(img, fx, fy),
+        Edge::Repeat => {
+            if !(fx.is_finite() && fy.is_finite()) || img.width == 0 || img.height == 0 {
+                return [0.0; 4];
+            }
+            let fx = fx.clamp(0.5, img.width as f64 - 0.5);
+            let fy = fy.clamp(0.5, img.height as f64 - 0.5);
+            bilinear(img, fx, fy)
+        }
+    }
+}
+
+/// An image prepared for fast bilinear sampling: a copy with a one-pixel border around it
+/// (transparent, or the edge pixels repeated). Any point, however far outside, clamps onto the
+/// border, which reads what lies outside the frame, so a sample needs no edge cases at all.
+///
+/// Effects that take many samples per pixel (rays, distortions) use this. WebAssembly
+/// plug-ins run in an interpreter, where [`bilinear`]'s checks for every corner case cost
+/// about four times as much as the sample itself.
+pub struct Padded {
+    /// Padded width and height (frame + 2).
+    pw: usize,
+    ph: usize,
+    data: Vec<Px>,
+}
+
+impl Padded {
+    pub fn new(img: &Image, edge: Edge) -> Padded {
+        let (w, h) = (img.width, img.height);
+        let (pw, ph) = (w + 2, h + 2);
+        let mut data = vec![[0.0f32; 4]; pw * ph];
+        if w > 0 && h > 0 {
+            // Rows in parallel (each padded row is a copy of one frame row).
+            crate::par::rows(&mut data, pw, |py0, band| {
+                for (i, dst) in band.chunks_exact_mut(pw).enumerate() {
+                    let py = py0 + i;
+                    // Row of the frame this padded row shows: the border rows repeat the edge
+                    // rows (only used with `Edge::Repeat`).
+                    let inside = (1..=h).contains(&py);
+                    if !inside && edge == Edge::Transparent {
+                        continue;
+                    }
+                    let y = py.saturating_sub(1).min(h - 1);
+                    let Some(src) = img.data.get(y * w..y * w + w) else {
+                        continue;
+                    };
+                    if let Some(mid) = dst.get_mut(1..=w) {
+                        mid.copy_from_slice(src);
+                    }
+                    if let (Edge::Repeat, Some(first), Some(last)) =
+                        (edge, src.first(), src.last())
+                    {
+                        if let Some(d) = dst.first_mut() {
+                            *d = *first;
+                        }
+                        if let Some(d) = dst.last_mut() {
+                            *d = *last;
+                        }
+                    }
+                }
+            });
+        }
+        Padded { pw, ph, data }
+    }
+
+    /// [`Padded::at`] for a point known to lie within the frame or its one-pixel border
+    /// (`−0.5 ≤ fx ≤ width + 0.5`, likewise `fy`): no clamping. A point outside still reads
+    /// safely (an edge pixel or transparent), just not exactly.
+    #[inline(always)]
+    pub fn at_inside(&self, fx: f32, fy: f32) -> Px {
+        self.at_padded(fx + 0.5, fy + 0.5)
+    }
+
+    /// Whether `(fx, fy)` is a point [`Padded::at_inside`] reads exactly.
+    pub fn inside(&self, fx: f32, fy: f32) -> bool {
+        (-0.5..=(self.pw - 1) as f32 - 0.5).contains(&fx)
+            && (-0.5..=(self.ph - 1) as f32 - 0.5).contains(&fy)
+    }
+
+    /// Frame point `(fx, fy)` (pixels, (0, 0) = top-left corner), bilinear. Not-a-number
+    /// coordinates read the top-left border.
+    #[inline(always)]
+    pub fn at(&self, fx: f32, fy: f32) -> Px {
+        // Padded pixel centres: frame pixel x has its centre at x + 0.5, and sits at padded
+        // column x + 1, so the padded centre coordinate is fx − 0.5 + 1.
+        // `max` turns NaN into 0; the clamps keep x0 + 1 and y0 + 1 inside the padded image.
+        let x = crate::fast::clamp(fx + 0.5, 0.0, (self.pw - 1) as f32);
+        let y = crate::fast::clamp(fy + 0.5, 0.0, (self.ph - 1) as f32);
+        self.at_padded(x, y)
+    }
+
+    /// Bilinear sample at padded centre coordinates `x` in `0 ..= pw − 1`, `y` in
+    /// `0 ..= ph − 1` (frame point + 0.5). Callers that know their points are inside (such as
+    /// [`Padded::at_inside`]) skip the clamping in [`Padded::at`]. Coordinates outside that
+    /// range (or not-a-number) still read inside the image, just not exactly.
+    #[inline(always)]
+    fn at_padded(&self, x: f32, y: f32) -> Px {
+        // `as u32` saturates (negative and NaN give 0), and the `min`s keep the 2 × 2 block
+        // inside the padded image, so the four reads below are always in bounds.
+        let (x0, y0) = (
+            (x as u32).min(self.pw as u32 - 2),
+            (y as u32).min(self.ph as u32 - 2),
+        );
+        let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+        let i = y0 as usize * self.pw + x0 as usize;
+        if i + self.pw + 1 >= self.data.len() {
+            return [0.0; 4]; // an empty image (never taken otherwise)
+        }
+        // SAFETY: i + pw + 1 < data.len() was just checked, and i, i + 1, i + pw are smaller.
+        // (Unchecked reads matter here: WebAssembly plug-ins run in an interpreter, where the
+        // four bounds checks cost about as much as the arithmetic.)
+        let (a, b, c, d) = unsafe {
+            (
+                *self.data.get_unchecked(i),
+                *self.data.get_unchecked(i + 1),
+                *self.data.get_unchecked(i + self.pw),
+                *self.data.get_unchecked(i + self.pw + 1),
+            )
+        };
+        // The four corner weights once, then one multiply-add per corner and channel: fewer
+        // instructions than three lerps per channel.
+        let (sx, sy) = (1.0 - tx, 1.0 - ty);
+        let (wa, wb, wc, wd) = (sx * sy, tx * sy, sx * ty, tx * ty);
+        [
+            a[0] * wa + b[0] * wb + c[0] * wc + d[0] * wd,
+            a[1] * wa + b[1] * wb + c[1] * wc + d[1] * wd,
+            a[2] * wa + b[2] * wb + c[2] * wc + d[2] * wd,
+            a[3] * wa + b[3] * wb + c[3] * wc + d[3] * wd,
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ramp() -> Image {
+        let mut img = Image::new(4, 3);
+        for y in 0..3 {
+            for x in 0..4 {
+                img.data[y * 4 + x] = [x as f32, y as f32, 0.0, 1.0];
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn centres_return_the_pixel_and_midpoints_average() {
+        let img = ramp();
+        assert_eq!(bilinear(&img, 1.5, 2.5), [1.0, 2.0, 0.0, 1.0]);
+        let mid = bilinear(&img, 2.0, 1.5);
+        assert!((mid[0] - 1.5).abs() < 1e-6 && (mid[1] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn outside_is_transparent() {
+        let img = ramp();
+        assert_eq!(bilinear(&img, -10.0, 1.0), [0.0; 4]);
+        assert_eq!(bilinear(&img, 1.0, 1e300), [0.0; 4]);
+        assert_eq!(bilinear(&img, f64::NAN, 1.0), [0.0; 4]);
+        // Half a pixel past the edge: half the edge pixel.
+        let edge = bilinear(&img, 0.0, 0.5);
+        assert!((edge[3] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn repeat_extends_the_border() {
+        let img = ramp();
+        assert_eq!(
+            bilinear_edge(&img, -50.0, 2.5, Edge::Repeat),
+            [0.0, 2.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            bilinear_edge(&img, 99.0, 99.0, Edge::Repeat),
+            [3.0, 2.0, 0.0, 1.0]
+        );
+        assert_eq!(bilinear_edge(&img, -50.0, 2.5, Edge::Transparent), [0.0; 4]);
+        assert_eq!(
+            bilinear_edge(&Image::new(0, 0), 0.0, 0.0, Edge::Repeat),
+            [0.0; 4]
+        );
+    }
+
+    #[test]
+    fn channel_sampler_matches_the_full_one() {
+        let img = ramp();
+        for (fx, fy) in [
+            (1.3, 1.7),
+            (0.1, 0.2),
+            (3.9, 2.9),
+            (-0.7, 1.0),
+            (5.0, 1.0),
+            (2.0, -3.0),
+            (f64::NAN, 1.0),
+        ] {
+            for edge in [Edge::Transparent, Edge::Repeat] {
+                let full = bilinear_edge(&img, fx, fy, edge);
+                for ch in 0..4 {
+                    let got = bilinear_channel(&img, fx, fy, ch, edge);
+                    assert!(
+                        (got[0] - full[ch]).abs() < 1e-6 && (got[1] - full[3]).abs() < 1e-6,
+                        "({fx}, {fy}) {edge:?} ch {ch}: {got:?} vs {full:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn padded_sampler_matches_bilinear() {
+        let img = ramp();
+        for edge in [Edge::Transparent, Edge::Repeat] {
+            let p = Padded::new(&img, edge);
+            for i in -30..=70 {
+                for j in -20..=50 {
+                    let (fx, fy) = (i as f64 * 0.13 - 0.7, j as f64 * 0.11 - 0.9);
+                    let a = p.at(fx as f32, fy as f32);
+                    let b = bilinear_edge(&img, fx, fy, edge);
+                    for c in 0..4 {
+                        assert!(
+                            (a[c] - b[c]).abs() < 1e-4,
+                            "({fx}, {fy}) {edge:?}: {a:?} vs {b:?}"
+                        );
+                    }
+                }
+            }
+            // Far away and not-a-number.
+            assert_eq!(p.at(1e30, -1e30), bilinear_edge(&img, 1e30, -1e30, edge));
+            assert!(p.at(f32::NAN, 1.0).iter().all(|v| v.is_finite()));
+        }
+        let empty = Padded::new(&Image::new(0, 0), Edge::Repeat);
+        assert_eq!(empty.at(0.5, 0.5), [0.0; 4]);
+    }
+}

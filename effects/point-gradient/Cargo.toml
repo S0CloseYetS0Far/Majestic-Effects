@@ -1,0 +1,16 @@
+[package]
+name = "majestic-point-gradient"
+description = "M_PointGradient: a smooth gradient between up to six coloured points, for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

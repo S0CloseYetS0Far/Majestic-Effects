@@ -1,0 +1,130 @@
+Majestic VFX effects for EffectCraft
+====================================
+
+
+INSTALL
+  1. Close EffectCraft.
+  2. Double-click "Install Majestic VFX.cmd".
+  3. Press 1 (Standard) and Enter. That's it: start EffectCraft.
+
+  Or always start EffectCraft with "Start EffectCraft with Majestic VFX.cmd": it updates Majestic VFX
+  first (no questions, in the mode you installed) and then opens EffectCraft.
+  If EffectCraft is open, NOTHING is installed (the installer says so in red): close it first.
+
+  All 78 effects are in Effects & Presets under "Majestic VFX" (M_BloomGlow, M_FlowMotionBlur,
+  M_FlowRetime ...), every time EffectCraft opens: no scan, no other step.
+  The 40 ready-made animations are under "* Animation Presets" (all named "Majestic VFX - ...").
+  Select a layer, double-click a preset, and it starts at the current time.
+  The curve editor for keyframe easing is in Window > Majestic VFX > M_EaseGraph.jsx (docked) and
+  File > Scripts > Majestic VFX > M_EaseGraph.jsx (floating; it can have a keyboard shortcut).
+
+THE CURVE EDITOR (M_EaseGraph)
+  Open it with a key: Edit > Keyboard Shortcuts, search "M_EaseGraph" (under File > Scripts),
+  give it a key. Then select keyframes and press the key: the editor opens on their curve. If
+  it is open already, the key makes it read the selected keys again.
+  (The keyframe right-click menu is EffectCraft's own; scripts can't add to it.)
+  1. Select keyframes in the Timeline.
+  2. Drag the two orange handles in the graph, or click one of My curves.
+  3. Click the yellow Apply (or double-click one of My curves).
+  Shift while dragging: the handle goes flat on the nearer line (bottom or top).
+  Ctrl: symmetric curve. Alt: snap.
+  Ease In-Out / In / Out picks the sides of each key. Live applies after every change.
+  Read Keys takes the curve of eased keys back. Save keeps the curve in My curves, which holds
+  only the curves you saved. Bezier shows the curve as four numbers; paste four numbers (or a
+  CSS cubic-bezier) to set it.
+
+STANDARD OR FAST?
+  1  Standard  64 effects run inside EffectCraft's WebAssembly sandbox. Fourteen need a
+               native helper program: M_FlowMotionBlur, M_FlowRetime, M_GlitchJitter,
+               M_TimeTools, M_Deflicker, M_Feedback, M_EditTools, M_LayerMix, M_MoCurves,
+               M_CleanPlate, M_DepthFX and M_TrackedWhip read other frames, other layers or other times, and M_Looks
+               and M_LutStack read .cube LUT files. So Standard adds a small
+               helper (effectcraft-helper-majestic-time.exe) for just those fourteen.
+               Recommended.
+  2  Fast      All 78 effects, as one native program (a "helper") that uses every
+               processor core: about 8x faster renders, same pictures (except that
+               glows and streaks can spread past a layer's edge).
+  EffectCraft starts helpers when it opens only if the Windows user environment variable
+  EFFECTCRAFT_HELPERS=1 is set, so the installer sets it. It starts every helper you have
+  installed, not only Majestic VFX's. (-NoAutoStart leaves it alone; then choose
+  Effect > Scan for Effect Helpers each time you open EffectCraft.)
+  You can switch any time by running the installer again; it removes the other kind.
+  Projects (.ecproj) open the same with either.
+
+M_LOOKS
+  One effect, a whole look: 22 tools in 5 stages (Scene, Filter, Optics, Capture, Grade).
+  Tick a tool to switch it on; each has a Strength and an Order within its stage. Start
+  from one of the 10 looks in * Animation Presets (M_Desert Gold, M_Night Teal,
+  M_Bleached Memory, M_Warm 16mm, M_Soft Mist, M_Steel Blue, M_Faded Polaroid,
+  M_Neon Noir, M_Golden Hour, M_Clean Punch). LUT: paste a .cube file's path into
+  "LUT: .cube File". If your project uses Linearize Working Space, set Footage to Linear.
+
+WHAT EACH EFFECT IS CLOSEST TO
+  The installer prints this after installing (.\install.ps1 -List prints it any time):
+  Majestic VFX           Closest to                            Made by
+  ----------------  ------------------------------------  ------------------
+  M_BloomGlow       Sapphire S_Glow                       Boris FX
+  M_LightRays       Sapphire S_Rays                       Boris FX
+  M_NeonEdges       Sapphire S_GlowEdges                  Boris FX
+  M_CameraFlare     Sapphire S_LensFlare                  Boris FX
+  M_SpeedBlur       Sapphire S_BlurMotion                 Boris FX
+  M_NoiseWarp       Sapphire S_WarpBubble                 Boris FX
+  M_ChromaSplit     Sapphire S_DistortRGB                 Boris FX
+  M_EmulsionGrain   Sapphire S_Grain                      Boris FX
+  M_LensVignette    Sapphire S_Vignette                   Boris FX
+  M_ColorRamp       Sapphire S_Gradient                   Boris FX
+  M_PatternMaker    Sapphire S_Clouds / S_Texture         Boris FX
+  M_ShapeReveal     Sapphire S_WipeCircle (shape wipes)   Boris FX
+  M_NoiseReveal     Sapphire S_WipeClouds                 Boris FX
+  M_TileScatter     Sapphire S_DissolveTiles              Boris FX
+  M_BlowoutFade     Sapphire S_DissolveGlow               Boris FX
+  M_FlowMotionBlur  ReelSmart Motion Blur (RSMB)          RE:Vision Effects
+  M_FlowRetime      Twixtor                               RE:Vision Effects
+  M_GlitchJitter    Twitch                                Video Copilot
+  M_Looks           Magic Bullet Looks                    Maxon (Red Giant)
+  M_EaseGraph       Flow (curve editor panel)             aescripts
+  Product names are their owners' trademarks, shown for comparison. Majestic VFX is not
+  affiliated with them and uses none of their code, presets or artwork.
+
+M_FLOWRETIME AND M_FLOWMOTIONBLUR SPEED
+  For a smooth preview set the viewer to Half resolution (with 4K footage always). Slow motion
+  reuses the work of the previous frame, so playing forward is quicker than jumping around.
+  M_FlowMotionBlur: Motion Paths = Straight reads one neighbouring frame instead of two,
+  about a third quicker.
+
+TIME EFFECTS AND ADJUSTMENT LAYERS
+  M_FlowMotionBlur, M_FlowRetime and M_GlitchJitter's Time operator read the layer's other
+  frames. EffectCraft gives an adjustment layer no frames at other times, so on an
+  adjustment layer pick the clip in the effect's layer menu:
+    M_FlowMotionBlur  Motion Source = the clip below
+    M_FlowRetime      Source Layer  = the clip below
+  Until you do, the effect leaves the picture alone and shows a warning sign after its name
+  (hover over it for the message). On the clip itself (footage or a precomp) nothing needs
+  to be picked.
+
+UPDATING
+  Run the installer again. From 1.5.0 it also replaces M_FlowMotionBlur.wasm (that effect is
+  now in the helper, so it can work on adjustment layers) and
+  effectcraft-helper-majestic-retime.exe.
+
+UNINSTALL
+  Close EffectCraft and double-click "Uninstall Majestic VFX.cmd". It removes only Majestic VFX's own
+  files: the M_*.wasm plug-ins, effectcraft-helper-majestic.exe,
+  effectcraft-helper-majestic-time.exe (and the 1.5.0 retime helper), the "Majestic VFX - *"
+  presets and the 10 M_Looks looks, the M_EaseGraph panel (both places), and EFFECTCRAFT_HELPERS when no other helper is left.
+  Your saved curves stay in EffectCraft's script settings.
+
+WHERE THE FILES GO
+  Plug-ins   %APPDATA%\EffectCraft\Plug-ins
+  Helper     %APPDATA%\EffectCraft\helpers
+  Presets    Documents\EffectCraft\Presets
+  Panel      %APPDATA%\EffectCraft\Scripts\ScriptUI Panels\Majestic VFX (Window menu)
+             %APPDATA%\EffectCraft\Scripts\Majestic VFX (File > Scripts)
+  (A portable EffectCraft, EFFECTCRAFT_CONFIG_DIR or EC_PRESETS_DIR are followed too.)
+
+FROM POWERSHELL
+  .\install.ps1 -Mode Standard [-NoHelper]
+  .\install.ps1 -Mode Fast
+  .\install.ps1 -Uninstall
+  Add -NoPresets to leave the presets out, -NoPanel the curve editor, -NoAutoStart to leave
+  EFFECTCRAFT_HELPERS alone.

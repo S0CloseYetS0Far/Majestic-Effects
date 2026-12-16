@@ -1,0 +1,16 @@
+[package]
+name = "majestic-layer-mix"
+description = "M_LayerMix: two-layer blend, math, light wrap, lens blur, matte, rack focus and convolve, for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

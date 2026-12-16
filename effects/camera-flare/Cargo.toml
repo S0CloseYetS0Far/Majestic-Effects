@@ -1,0 +1,16 @@
+[package]
+name = "majestic-camera-flare"
+description = "M_CameraFlare: procedural lens flare (glow, star rays, anamorphic streak, halo, aperture ghosts) for EffectCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+majestic-core = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

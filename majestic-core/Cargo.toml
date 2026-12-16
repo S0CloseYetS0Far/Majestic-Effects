@@ -1,0 +1,12 @@
+[package]
+name = "majestic-core"
+description = "Shared image-processing code of the Majestic effect pack (blurs, sampling, thresholds, blending, the EffectCraft plug-in ABI glue)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+serde_json = { workspace = true }
