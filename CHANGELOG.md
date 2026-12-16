@@ -198,7 +198,7 @@ The 11 left need a depth pass, are effect / transition builders, or need Mocha t
     circles), grout gaps.
   * **M_EdgeStyle**: edges, coloured edges, emboss, emboss colour, sketch.
   * **M_Shake**: seeded smooth camera shake (position, rotation, zoom), scale to hide edges.
-* **`SAPPHIRE COVERAGE.md`** (and a second sheet in the comparison spreadsheet): all 298
+* **`SAPPHIRE COVERAGE.md`**: all 298
   Sapphire effects from the public Sapphire 2027 After Effects index, each marked done (60),
   partly (31) or left (207), with the Majestic VFX effect that covers it.
 * 43 new tests.
@@ -286,8 +286,6 @@ moment, eased in and out.
   (WebAssembly ABI 2 emulation) is removed: nothing uses it now.
 * **Presets**: Glitch Jitter, Glitch Burst and Glitch Slide RGB remade, plus Glitch Punch and
   Glitch Time Skip (40 presets).
-* **`Majestic effects comparison.xlsx`**: each effect, the better-known effect it is closest to
-  and who makes that, as a spreadsheet.
 * 13 tests: irregular timing, the attack and release, speed and chance, per-operator and
   together timing, tendency, motion-blur streaks, RGB split, time jumps within Max Frames,
   light, colorize, blur modes, repeatability.
