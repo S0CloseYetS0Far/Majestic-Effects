@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.20.1 — 2026-12-18
+
+* **M_Lighting** Light 3D no longer stalls EffectCraft: 3× faster (3.6 s → 1.2 s a 1080p frame
+  in the plug-in sandbox, 15 s → 5 s at 4K). The highlight comes from a table instead of a
+  power per pixel, the slopes are read row by row, and the height is blurred as one channel.
+  Long renders kept EffectCraft waiting ("waiting for frame renders to stop") until it was
+  closed by force.
+* Faster: M_DropShadow (40 % less work), M_EdgeStyle (33 %; pencil strokes 25 %), via
+  `majestic_core::blur::gaussian1` (single-channel Gaussian) and a row-based Sobel.
+* The installer now recommends **Fast** (all effects as one native program, 8× faster or
+  more); Standard keeps the slower sandbox.
+
 ## 1.20.0 — 2026-12-15
 
 **Every Sapphire "Partly" closed: 39 upgrades and 3 new effects (78 in all). Coverage 296 done,

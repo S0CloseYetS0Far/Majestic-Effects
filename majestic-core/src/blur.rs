@@ -419,3 +419,96 @@ mod tests {
         }
     }
 }
+
+/// [`gaussian`] for a single channel (`v`, `w × h`, row-major): the same extended-box passes
+/// (or 3-tap passes for small blurs) on plain `f32`s, about a quarter of the work of blurring a
+/// four-channel image when only one value per pixel matters (heights, mattes, brightness).
+/// Outside the frame is 0.
+pub fn gaussian1(v: &mut [f32], w: usize, h: usize, sigma_x: f64, sigma_y: f64) {
+    if w == 0 || h == 0 || v.len() != w * h {
+        return;
+    }
+    let var = |s: f64| if s.is_finite() && s > 0.0 { s * s } else { 0.0 };
+    let (vx, vy) = (var(sigma_x), var(sigma_y));
+    if vx > 0.0 {
+        lines1(v, w, vx);
+    }
+    if vy > 0.0 && h > 1 {
+        let mut t = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                t[x * h + y] = v[y * w + x];
+            }
+        }
+        lines1(&mut t, h, vy);
+        for y in 0..h {
+            for x in 0..w {
+                v[y * w + x] = t[x * h + y];
+            }
+        }
+    }
+}
+
+/// Blurs every line (`len` long) of `v` by `variance`, as [`gaussian`] does along rows.
+fn lines1(v: &mut [f32], len: usize, variance: f64) {
+    if variance <= SMALL_PASSES as f64 * SMALL_VARIANCE {
+        let passes = small_passes(variance);
+        let (a, mid) = three_tap_weights(variance / passes as f64);
+        crate::par::rows(v, len, |_, band| {
+            let mut line = vec![0.0f32; len + 2];
+            for row in band.chunks_exact_mut(len) {
+                for _ in 0..passes {
+                    line[1..=len].copy_from_slice(row);
+                    for (o, win) in row.iter_mut().zip(line.windows(3)) {
+                        *o = mid * win[1] + a * (win[0] + win[2]);
+                    }
+                }
+            }
+        });
+        return;
+    }
+    let (r, alpha) = extended_box(variance / PASSES as f64);
+    let norm = 1.0 / (2.0 * r as f64 + 1.0 + 2.0 * alpha);
+    let r = r.min(len);
+    let pad = r + 1;
+    let alpha = alpha as f32;
+    crate::par::rows(v, len, |_, band| {
+        let mut a = vec![0.0f32; len + 2 * pad];
+        let mut b = a.clone();
+        for row in band.chunks_exact_mut(len) {
+            a[pad..pad + len].copy_from_slice(row);
+            for _ in 0..PASSES {
+                // Running sum over the window, plus the fractional end taps.
+                let mut s: f64 = a[1..2 * r + 2].iter().map(|x| f64::from(*x)).sum();
+                for i in 0..len {
+                    b[pad + i] = ((s + f64::from(alpha * (a[i] + a[i + 2 * r + 2]))) * norm) as f32;
+                    s += f64::from(a[i + 2 * r + 2] - a[i + 1]);
+                }
+                std::mem::swap(&mut a, &mut b);
+            }
+            row.copy_from_slice(&a[pad..pad + len]);
+        }
+    });
+}
+
+#[cfg(test)]
+mod gaussian1_tests {
+    use super::*;
+
+    #[test]
+    fn matches_the_four_channel_blur() {
+        let (w, h) = (37usize, 23usize);
+        let v: Vec<f32> = (0..w * h).map(|i| ((i * 7919) % 101) as f32 / 100.0).collect();
+        for sigma in [0.6, 1.5, 4.0, 11.0] {
+            let mut img = Image::new(w, h);
+            for (o, x) in img.data.iter_mut().zip(&v) {
+                *o = [*x, 0.0, 0.0, 0.0];
+            }
+            gaussian(&mut img, sigma, sigma * 0.7);
+            let mut one = v.clone();
+            gaussian1(&mut one, w, h, sigma, sigma * 0.7);
+            let worst = img.data.iter().zip(&one).map(|(a, b)| (a[0] - b).abs()).fold(0.0, f32::max);
+            assert!(worst < 1e-4, "sigma {sigma}: {worst}");
+        }
+    }
+}

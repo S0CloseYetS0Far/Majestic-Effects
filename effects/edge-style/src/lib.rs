@@ -85,6 +85,29 @@ pub fn sobel(l: &[f32], w: usize, h: usize, x: usize, y: usize) -> [f32; 2] {
     [gx / 4.0, gy / 4.0]
 }
 
+/// [`sobel`] for every pixel at once, reading whole rows (edges repeat): the same values,
+/// without the per-tap clamping.
+pub fn sobel_all(l: &[f32], w: usize, h: usize) -> Vec<[f32; 2]> {
+    let mut out = vec![[0.0f32; 2]; w * h];
+    if w == 0 || h == 0 {
+        return out;
+    }
+    majestic_core::par::rows(&mut out, w, |y0, band| {
+        for (r, row) in band.chunks_exact_mut(w).enumerate() {
+            let y = y0 + r;
+            let (ya, yb) = (y.saturating_sub(1), (y + 1).min(h - 1));
+            let (up, mid, down) = (&l[ya * w..ya * w + w], &l[y * w..y * w + w], &l[yb * w..yb * w + w]);
+            for (x, o) in row.iter_mut().enumerate() {
+                let (a, b) = (x.saturating_sub(1), (x + 1).min(w - 1));
+                let gx = (up[b] + 2.0 * mid[b] + down[b]) - (up[a] + 2.0 * mid[a] + down[a]);
+                let gy = (down[a] + 2.0 * down[x] + down[b]) - (up[a] + 2.0 * up[x] + up[b]);
+                *o = [gx / 4.0, gy / 4.0];
+            }
+        }
+    });
+    out
+}
+
 fn straight(p: [f32; 4]) -> [f32; 3] {
     if p[3] <= 1e-6 { [0.0; 3] } else { [p[0] / p[3], p[1] / p[3], p[2] / p[3]] }
 }
@@ -107,26 +130,18 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let ld = [a.sin() as f32, -a.cos() as f32];
     let mode = p.e("mode").min(MODES.len() - 1);
     let ec = p.color("edgeColor");
-    // Brightness, softened.
-    let mut lum = Image::new(w, h);
-    for (o, px) in lum.data.iter_mut().zip(frame.pixels.iter()) {
-        let l = luma(straight(*px));
-        *o = [l, 0.0, 0.0, 0.0];
-    }
+    // Brightness, softened (one channel: the single-channel blur).
+    let mut l: Vec<f32> = frame.pixels.iter().map(|px| luma(straight(*px))).collect();
     if width > 0.05 {
-        majestic_core::blur::gaussian(&mut lum, width, width);
+        majestic_core::blur::gaussian1(&mut l, w, h, width, width);
     }
-    let l: Vec<f32> = lum.data.iter().map(|p| p[0]).collect();
     // Double Edges: the edges of the edge image, so every edge becomes two parallel lines.
-    let edges1: Vec<f32> = if mode == 6 {
-        (0..w * h)
-            .map(|i| {
-                let g = sobel(&l, w, h, i % w, i / w);
-                (g[0] * g[0] + g[1] * g[1]).sqrt()
-            })
-            .collect()
+    let grads = sobel_all(&l, w, h);
+    let grads = if mode == 6 {
+        let edges1: Vec<f32> = grads.iter().map(|g| (g[0] * g[0] + g[1] * g[1]).sqrt()).collect();
+        sobel_all(&edges1, w, h)
     } else {
-        Vec::new()
+        grads
     };
     if mode == 9 {
         // Pencil strokes along the contours: noise smeared along the tangent, kept where the
@@ -148,7 +163,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let density = (fin(p.f("density"), 50.0).clamp(0.0, 100.0) / 100.0) as f32;
         let paper = p.color("paper");
         for (i, px) in frame.pixels.iter_mut().enumerate() {
-            let g = sobel(&l, w, h, i % w, i / w);
+            let g = grads[i];
             let mag = ((g[0] * g[0] + g[1] * g[1]).sqrt() * strength * 3.0).min(1.0);
             let dark = (1.0 - l[i]).clamp(0.0, 1.0);
             // How much ink this pixel wants; the stroke texture decides where it goes.
@@ -179,7 +194,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (i, px) in band.iter_mut().enumerate() {
             let (x, y) = (i % w, y0 + i / w);
-            let g = if mode == 6 { sobel(&edges1, w, h, x, y) } else { sobel(&l, w, h, x, y) };
+            let g = grads[y * w + x];
             let mag = (g[0] * g[0] + g[1] * g[1]).sqrt() * strength;
             let before = straight(*px);
             let out: [f32; 3] = match mode {

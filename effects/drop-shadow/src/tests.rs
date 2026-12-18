@@ -1,4 +1,5 @@
 use super::*;
+use majestic_core::Image;
 use majestic_core::params::{flat_len, manifest_json, validate, with};
 
 fn run(img: &Image, set: &[(&str, &[f64])]) -> Image {

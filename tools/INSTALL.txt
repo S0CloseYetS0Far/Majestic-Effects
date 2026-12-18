@@ -40,10 +40,10 @@ STANDARD OR FAST?
                M_CleanPlate, M_DepthFX and M_TrackedWhip read other frames, other layers or other times, and M_Looks
                and M_LutStack read .cube LUT files. So Standard adds a small
                helper (effectcraft-helper-majestic-time.exe) for just those fourteen.
-               Recommended.
+               Slower: the sandbox runs code several times slower than the CPU.
   2  Fast      All 78 effects, as one native program (a "helper") that uses every
                processor core: about 8x faster renders, same pictures (except that
-               glows and streaks can spread past a layer's edge).
+               glows and streaks can spread past a layer's edge). Recommended.
   EffectCraft starts helpers when it opens only if the Windows user environment variable
   EFFECTCRAFT_HELPERS=1 is set, so the installer sets it. It starts every helper you have
   installed, not only Majestic VFX's. (-NoAutoStart leaves it alone; then choose

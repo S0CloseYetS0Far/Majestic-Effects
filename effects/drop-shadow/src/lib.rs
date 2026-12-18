@@ -20,8 +20,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, slider};
-use majestic_core::sample::{Edge, Padded};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const PARAMS: &[ParamDef] = &[
     color("color", "Color", [0.0, 0.0, 0.0, 1.0]),
@@ -63,22 +62,27 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let (ox, oy) = ((a.sin() * dist) as f32, (-a.cos() * dist) as f32);
     let sigma = fin(p.f("softness"), 12.0).max(0.0) * s / 2.0;
     let grow = 1.0 + (fin(p.f("spread"), 0.0).clamp(0.0, 1000.0) / 100.0) as f32;
-    // The alpha, moved.
-    let mut alpha = Image::new(w, h);
-    for (o, px) in alpha.data.iter_mut().zip(frame.pixels.iter()) {
-        *o = [px[3], 0.0, 0.0, 0.0];
-    }
-    let pad = Padded::new(&alpha, Edge::Transparent);
-    let mut shadow = Image::new(w, h);
-    for (i, o) in shadow.data.iter_mut().enumerate() {
-        let (x, y) = ((i % w) as f32 + 0.5 - ox, (i / w) as f32 + 0.5 - oy);
-        *o = [pad.at(x, y)[0], 0.0, 0.0, 0.0];
-    }
+    // The alpha, blurred, then read moved by the offset (blurring and moving commute): one
+    // channel, so the single-channel blur.
+    let mut alpha: Vec<f32> = frame.pixels.iter().map(|px| px[3]).collect();
     if sigma > 0.05 {
-        majestic_core::blur::gaussian(&mut shadow, sigma, sigma);
+        majestic_core::blur::gaussian1(&mut alpha, w, h, sigma, sigma);
     }
-    for (px, sh) in frame.pixels.iter_mut().zip(&shadow.data) {
-        let sa = (sh[0] * grow).clamp(0.0, 1.0) * opacity;
+    let at = |x: isize, y: isize| if x < 0 || y < 0 || x as usize >= w || y as usize >= h { 0.0 } else { alpha[y as usize * w + x as usize] };
+    let shadow: Vec<f32> = (0..w * h)
+        .map(|i| {
+            // Bilinear at the moved point (pixel centres at +0.5; transparent outside).
+            let (fx, fy) = ((i % w) as f32 - ox, (i / w) as f32 - oy);
+            let (x0, y0) = (fx.floor(), fy.floor());
+            let (tx, ty) = (fx - x0, fy - y0);
+            let (x0, y0) = (x0 as isize, y0 as isize);
+            let top = at(x0, y0) * (1.0 - tx) + at(x0 + 1, y0) * tx;
+            let bottom = at(x0, y0 + 1) * (1.0 - tx) + at(x0 + 1, y0 + 1) * tx;
+            top * (1.0 - ty) + bottom * ty
+        })
+        .collect();
+    for (px, sh) in frame.pixels.iter_mut().zip(&shadow) {
+        let sa = (sh * grow).clamp(0.0, 1.0) * opacity;
         let shadow_px = [c[0] * sa, c[1] * sa, c[2] * sa, sa];
         if only {
             *px = shadow_px;

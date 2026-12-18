@@ -106,3 +106,17 @@ fn pencil_strokes_and_shiny_emboss() {
     let shiny = go(&[("mode", &[10.0]), ("strength", &[300.0])], 0.0);
     assert!(shiny.data.iter().any(|p| p[0] > 0.95) && shiny.data.iter().all(|p| p[0].is_finite()));
 }
+
+#[test]
+fn sobel_all_matches_sobel() {
+    let (w, h) = (13usize, 9usize);
+    let l: Vec<f32> = (0..w * h).map(|i| ((i * 37) % 17) as f32 / 16.0).collect();
+    let all = sobel_all(&l, w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let g = sobel(&l, w, h, x, y);
+            let a = all[y * w + x];
+            assert!((g[0] - a[0]).abs() < 1e-6 && (g[1] - a[1]).abs() < 1e-6, "{x},{y}");
+        }
+    }
+}

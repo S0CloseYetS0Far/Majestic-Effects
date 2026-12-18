@@ -3,11 +3,11 @@
 # Double-click "Install Majestic VFX.cmd" for a menu, or run it from PowerShell:
 #
 #   .\install.ps1                       menu
-#   .\install.ps1 -Mode Standard        all 78 effects + presets + the M_EaseGraph panel
-#                                       (recommended): WebAssembly plug-ins, and a small helper
+#   .\install.ps1 -Mode Standard        all 78 effects + presets + the M_EaseGraph panel:
+#                                       WebAssembly plug-ins, and a small helper
 #                                       for the 4 helper-only effects
 #   .\install.ps1 -Mode Fast            all 78 effects in the native helper + presets + panel
-#                                       (about 8x faster renders)
+#                                       (recommended: about 8x faster renders or more)
 #   .\install.ps1 -Uninstall            remove everything Majestic VFX installed
 #   .\install.ps1 -List                 the table of effects and what each is closest to
 #   .\install.ps1 -Update -Launch       update in the mode already installed (no questions),
@@ -76,7 +76,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Version = '1.20.0'
+$Version = '1.20.1'
 $HelperExe = 'effectcraft-helper-majestic.exe'
 $TimeExe = 'effectcraft-helper-majestic-time.exe'
 # What 1.5.0 installed that this version does differently: the retime-only helper (now the time
@@ -407,9 +407,9 @@ if (-not $Mode -and -not $Uninstall) {
     Write-Host ''
     Write-Host "  Majestic VFX $Version for EffectCraft"
     Write-Host '  ------------------------------'
-    Write-Host '  1  Standard  all 78 effects (recommended): WebAssembly plug-ins, plus a small'
+    Write-Host '  1  Standard  all 78 effects: WebAssembly plug-ins (slower), plus a small'
     Write-Host "               helper program for $TimeEffects"
-    Write-Host '  2  Fast      all 78 effects in the native helper, 8x faster or more'
+    Write-Host '  2  Fast      all 78 effects in the native helper, 8x faster or more (recommended)'
     Write-Host '               (both also install the presets, the M_Looks looks and the'
     Write-Host '               M_EaseGraph curve panel)'
     Write-Host '  3  Uninstall Majestic VFX'

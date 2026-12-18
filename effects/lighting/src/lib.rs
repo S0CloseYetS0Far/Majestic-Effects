@@ -21,7 +21,7 @@
 
 use majestic_core::color::LUMA_709;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, point, popup, slider};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const PARAMS: &[ParamDef] = &[
     popup("mode", "Light", &["Spot Light", "Light 3D"], 0),
@@ -98,16 +98,15 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         return Ok(());
     }
     // Light 3D: brightness as height.
-    let mut hmap = Image::new(w, h);
-    for (o, q) in hmap.data.iter_mut().zip(frame.pixels.iter()) {
-        let l = if q[3] > 1e-6 { (LUMA_709[0] * q[0] + LUMA_709[1] * q[1] + LUMA_709[2] * q[2]) / q[3] } else { 0.0 };
-        *o = [l, 0.0, 0.0, 0.0];
-    }
+    let mut hv: Vec<f32> = frame
+        .pixels
+        .iter()
+        .map(|q| if q[3] > 1e-6 { (LUMA_709[0] * q[0] + LUMA_709[1] * q[1] + LUMA_709[2] * q[2]) / q[3] } else { 0.0 })
+        .collect();
     let bump = fin(p.f("bump"), 1.5).max(0.0) * s;
     if bump > 0.05 {
-        majestic_core::blur::gaussian(&mut hmap, bump, bump);
+        majestic_core::blur::gaussian1(&mut hv, w, h, bump, bump);
     }
-    let hv: Vec<f32> = hmap.data.iter().map(|q| q[0]).collect();
     let depth = fin(p.f("depth"), 5.0).max(0.0) as f32;
     let az = (fin(p.f("azimuth"), 315.0) as f32).to_radians();
     let el = (fin(p.f("elevation"), 40.0).clamp(1.0, 90.0) as f32).to_radians();
@@ -120,20 +119,30 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     };
     let shine = (fin(p.f("shine"), 40.0).max(0.0) / 100.0) as f32;
     let shininess = fin(p.f("shininess"), 30.0).clamp(1.0, 200.0) as f32;
-    let at = |x: isize, y: isize| hv.get(y.clamp(0, h as isize - 1) as usize * w + x.clamp(0, w as isize - 1) as usize).copied().unwrap_or(0.0);
+    // The highlight `(n·h)^shininess` from a table: `powf` per pixel is the costliest call in
+    // EffectCraft's plug-in interpreter.
+    const SPEC_N: usize = 1024;
+    let spec_lut: Vec<f32> = (0..=SPEC_N).map(|i| (i as f32 / SPEC_N as f32).powf(shininess) * shine).collect();
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
-        for (i, px) in band.iter_mut().enumerate() {
-            let (x, y) = ((i % w) as isize, (y0 + i / w) as isize);
-            let gx = (at(x + 1, y) - at(x - 1, y)) * 0.5 * depth;
-            let gy = (at(x, y + 1) - at(x, y - 1)) * 0.5 * depth;
-            let n = [-gx, -gy, 1.0];
-            let nl = (n[0] * n[0] + n[1] * n[1] + 1.0).sqrt();
-            let n = n.map(|v| v / nl);
-            let diffuse = (n[0] * ld[0] + n[1] * ld[1] + n[2] * ld[2]).max(0.0);
-            let spec = (n[0] * half[0] + n[1] * half[1] + n[2] * half[2]).max(0.0).powf(shininess) * shine;
-            let a = px[3];
-            for c in 0..3 {
-                px[c] = (px[c] * (ambient + (1.0 - ambient) * diffuse * intensity * col[c]) + spec * col[c] * a).max(0.0);
+        for (r, row) in band.chunks_exact_mut(w).enumerate() {
+            let y = y0 + r;
+            // The rows above and below (edges repeat).
+            let (ya, yb) = (y.saturating_sub(1), (y + 1).min(h - 1));
+            let (up, mid, down) = (&hv[ya * w..ya * w + w], &hv[y * w..y * w + w], &hv[yb * w..yb * w + w]);
+            for (x, px) in row.iter_mut().enumerate() {
+                let (xa, xb) = (x.saturating_sub(1), (x + 1).min(w - 1));
+                let gx = (mid[xb] - mid[xa]) * 0.5 * depth;
+                let gy = (down[x] - up[x]) * 0.5 * depth;
+                let inv = 1.0 / (gx * gx + gy * gy + 1.0).sqrt();
+                let n = [-gx * inv, -gy * inv, inv];
+                let diffuse = (n[0] * ld[0] + n[1] * ld[1] + n[2] * ld[2]).max(0.0);
+                let nh = (n[0] * half[0] + n[1] * half[1] + n[2] * half[2]).clamp(0.0, 1.0) * SPEC_N as f32;
+                let i0 = (nh as usize).min(SPEC_N - 1);
+                let spec = spec_lut[i0] + (spec_lut[i0 + 1] - spec_lut[i0]) * (nh - i0 as f32);
+                let a = px[3];
+                for c in 0..3 {
+                    px[c] = (px[c] * (ambient + (1.0 - ambient) * diffuse * intensity * col[c]) + spec * col[c] * a).max(0.0);
+                }
             }
         }
     });

@@ -138,8 +138,9 @@ it) or straight from this repository after `.\build.ps1`. It offers two modes:
 Both register the same effects (same ids and parameters), so a project made with one opens with
 the other, and the installer removes the other kind when you switch. Both modes copy the 52
 presets and the 10 looks to `Documents\EffectCraft\Presets` and the M_EaseGraph panel to `%APPDATA%\EffectCraft\Scripts\ScriptUI
-Panels\Majestic VFX` (the Window menu) and `%APPDATA%\EffectCraft\Scripts\Majestic VFX` (File ▸ Scripts). **Standard** is the safe choice. **Fast** is for
-when you render a lot: the still-frame effects get about 40× faster.
+Panels\Majestic VFX` (the Window menu) and `%APPDATA%\EffectCraft\Scripts\Majestic VFX` (File ▸ Scripts). **Fast** is the recommended choice: the still-frame
+effects get about 40× faster. **Standard** keeps everything inside EffectCraft's sandbox, at
+the sandbox's speed.
 
 **Fourteen effects run in a helper in either mode.** M_FlowMotionBlur, M_FlowRetime,
 M_GlitchJitter, M_TimeTools, M_Deflicker, M_Feedback, M_EditTools, M_MoCurves, M_CleanPlate and M_TrackedWhip read frames or parameters at any time (the Flow effects, on adjustment layers, M_LayerMix and M_DepthFX read another
