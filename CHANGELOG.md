@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.20.2 — 2026-12-18
+
+* **M_GlitchJitter** twitches on every frame: new **Twitch Every Frame** (on by default) gives
+  each frame its own random jolt (slide always 20–100 % of Distance; scale, blur, colour and
+  light mostly small with an occasional big one), and the motion blur trails back an eighth
+  of the jump (at 180°) instead of smearing across it. Turn it off for the earlier timed,
+  eased twitches.
+
 ## 1.20.1 — 2026-12-18
 
 * **M_Lighting** Light 3D no longer stalls EffectCraft: 3× faster (3.6 s → 1.2 s a 1080p frame

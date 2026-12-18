@@ -82,7 +82,7 @@ Majestic VFX is a free pack of 78 light, colour, blur, distortion, film, generat
 | **M_DepthFX** | Depth-map blur, defocus, fog, glow and compositing. | Sapphire S_ZBlur / S_ZDefocus / S_ZFogLinear / S_ZFogExponential / S_ZGlow / S_ZComp (Boris FX) |
 | **M_FlowMotionBlur** | Automatic optical-flow motion blur. | ReelSmart Motion Blur (RSMB) (RE:Vision Effects) |
 | **M_FlowRetime** | Optical-flow slow motion and speed ramps. | Twixtor (RE:Vision Effects) |
-| **M_GlitchJitter** | Random glitch twitches: slides, RGB split, punches, flashes, time jumps. | Twitch (Video Copilot) |
+| **M_GlitchJitter** | Glitch twitches on every frame: slides, RGB split, punches, flashes, time jumps. | Twitch (Video Copilot) |
 | **M_Looks** | A whole film look from 22 grading and lens tools, with 10 starting looks. | Magic Bullet Looks (Maxon / Red Giant) |
 | **M_EaseGraph** | A curve-editor panel for keyframe easing. | Flow (aescripts) |
 
@@ -92,7 +92,7 @@ Product names are trademarks of their owners and are named only for comparison. 
 
 You need Windows and EffectCraft 0.24 or newer.
 
-1. Download `MajesticVFX-1.20.1-Windows.zip` from [Releases](../../releases) and unzip it.
+1. Download `MajesticVFX-1.20.2-Windows.zip` from [Releases](../../releases) and unzip it.
 2. Close EffectCraft.
 3. Double-click **Install Majestic VFX.cmd** and pick a mode:
    * **1 Standard**: the effects run inside EffectCraft's plug-in sandbox (slower).
@@ -104,7 +104,7 @@ To update, run the installer of the new version the same way. To remove everythi
 **Uninstall Majestic VFX.cmd**.
 
 **Build from source** (needs [Rust](https://rustup.rs)): run `.\build.ps1 -Package` in PowerShell;
-the installer is then in `dist\MajesticVFX-1.20.1-Windows`.
+the installer is then in `dist\MajesticVFX-1.20.2-Windows`.
 
 Every effect's settings are described in [docs/GUIDE.md](docs/GUIDE.md).
 

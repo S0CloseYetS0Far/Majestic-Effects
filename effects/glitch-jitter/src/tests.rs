@@ -38,8 +38,12 @@ impl TimeHost for Clip {
     }
 }
 
+/// The timed mode (twitches at random moments, eased): these tests are about its timing, so
+/// Twitch Every Frame is off unless a test sets it.
 fn params(set: &[(&str, &[f64])]) -> Vec<f64> {
-    with(PARAMS, [W as f64, H as f64], set)
+    let mut all: Vec<(&str, &[f64])> = vec![("everyFrame", &[0.0])];
+    all.extend_from_slice(set);
+    with(PARAMS, [W as f64, H as f64], &all)
 }
 
 fn run_at(t: f64, set: &[(&str, &[f64])]) -> (Image, Vec<f64>) {
@@ -448,4 +452,76 @@ fn by_default_it_twitches_all_the_time() {
         .collect();
     assert!(ids.len() > 70, "{} twitches in 20 s", ids.len());
     assert!(e.iter().all(|v| *v > 0.0) || e.iter().filter(|v| **v == 0.0).count() <= 6);
+}
+
+#[test]
+fn every_frame_twitches_on_every_frame() {
+    let flat = with(PARAMS, [W as f64, H as f64], &[]);
+    let p = Params::new(PARAMS, &flat);
+    assert!(p.b("everyFrame"), "on by default");
+    // 25 fps: every frame has a slide twitch of at least 20 % of Distance, and they differ.
+    let vals: Vec<f32> = (0..50).map(|k| twitch(&p, Op::Slide, k as f64 / 25.0, 25.0).unwrap().value).collect();
+    assert!(vals.iter().all(|v| v.abs() >= 0.2 - 1e-6 && v.abs() <= 1.0), "{vals:?}");
+    // Light: mostly small jolts.
+    let light: Vec<f32> = (0..200).map(|k| twitch(&p, Op::Light, k as f64 / 25.0, 25.0).unwrap().value.abs()).collect();
+    let small = light.iter().filter(|v| **v < 0.3).count();
+    assert!(small > 100, "{small} of 200 small");
+    assert!(vals.windows(2).any(|w| w[0] != w[1]));
+    // Within one frame the value holds; the next frame has its own.
+    let a = twitch(&p, Op::Slide, 2.0 / 25.0, 25.0).unwrap();
+    let b = twitch(&p, Op::Slide, 2.0 / 25.0 + 0.3 / 25.0, 25.0).unwrap();
+    assert_eq!(a, b);
+    // Chance still skips frames.
+    let flat = with(PARAMS, [W as f64, H as f64], &[("chance", &[50.0])]);
+    let p = Params::new(PARAMS, &flat);
+    let hits = (0..200).filter(|k| twitch(&p, Op::Slide, *k as f64 / 25.0, 25.0).is_some()).count();
+    assert!((60..140).contains(&hits), "{hits}");
+}
+
+/// `MAJESTIC_DUMP=<folder>`: six consecutive frames (30 fps) of the default effect, side by side.
+#[test]
+fn dump_every_frame_strip() {
+    let Ok(dir) = std::env::var("MAJESTIC_DUMP") else { return };
+    let (w, h) = (960usize, 540usize);
+    let mut strip = vec![0u8; w * 6 * h * 3];
+    for k in 0..6 {
+        let t = 1.0 + k as f64 / 30.0;
+        let mut img = Image::new(w, h);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let (x, y) = (i % w, i / w);
+            let bar = (x / 120 + y / 90) % 2 == 0;
+            let v = if bar { 0.85 } else { 0.15 };
+            *p = [v, v * 0.9, 1.0 - v * 0.7, 1.0];
+        }
+        let flat = with(PARAMS, [w as f64, h as f64], &[]);
+        struct Still(Image);
+        impl TimeHost for Still {
+            fn frame_at(&mut self, _: f64) -> Option<Vec<Px>> {
+                Some(self.0.data.clone())
+            }
+            fn params_at(&mut self, _: f64) -> Option<Vec<f64>> {
+                None
+            }
+            fn frame_rate(&self) -> f64 {
+                30.0
+            }
+            fn frame_range(&self) -> Option<(f64, f64)> {
+                None
+            }
+        }
+        let mut host = Still(img.clone());
+        let mut frame = Frame { width: w, height: h, pixels: &mut img.data, scale: 1.0 };
+        render(&mut frame, &Params::new(PARAMS, &flat), t, &mut host).unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let p = img.data[y * w + x];
+                for c in 0..3 {
+                    strip[(y * w * 6 + k * w + x) * 3 + c] = (p[c].clamp(0.0, 1.0) * 255.0) as u8;
+                }
+            }
+        }
+    }
+    let mut out = format!("P6 {} {h} 255\n", w * 6).into_bytes();
+    out.extend_from_slice(&strip);
+    std::fs::write(format!("{dir}/glitch_strip.ppm"), out).unwrap();
 }

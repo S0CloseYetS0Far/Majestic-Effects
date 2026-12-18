@@ -991,7 +991,9 @@ or linear); **Clamp** keeps the input in the LUT's range.
 
 ### M_GlitchJitter
 
-Twitches: at random moments the picture jolts for a few frames and settles back. It slides
+Twitches: with **Twitch Every Frame** (on by default) the picture jolts on every single frame,
+each frame its own random twitch with a short motion-blur trail; turn it off for twitches at
+random moments that jolt for a few frames and settle back. It slides
 with its colour channels split and motion-blurred, punches in or out from a random point,
 blurs or glows, flashes, changes colour, or jumps to another frame. Each kind is an operator
 with its own on/off, **Amount %**, **Speed %** and **Seed** under the master **Amount** and

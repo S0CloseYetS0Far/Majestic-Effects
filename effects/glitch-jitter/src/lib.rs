@@ -20,6 +20,14 @@
 //!    draws are hashes of `(cell, operator, seeds)`: the same time always gives the same
 //!    twitches, and frames can be rendered in any order. *Operators Together* uses one timing
 //!    for every operator (they twitch at once, each with its own value).
+//!
+//!    **Twitch Every Frame** (on by default): every frame is its own cell instead, with its own
+//!    random value (no easing), so the picture jolts on every single frame: the slide always
+//!    (20–100 % of Distance), the scale up to its full punch, and blur, colour and light mostly
+//!    small with an occasional big one (`u³`), so the picture stays readable;
+//!    *Chance* still skips some, *Speed* no longer matters. With Motion Blur the picture streaks
+//!    back `Shutter / 360 × ¼` of the way towards the previous frame's position (an eighth of
+//!    the jump at 180°): a short trail, not a smear across the whole jump.
 //! 2. **Shape.** A twitch lasts *Twitch Length* frames (*Auto*, the default: 1.5 cells, so
 //!    the next twitch always comes before this one has settled and it never rests): `x = (t − t₀)/length` in `[0, 1)`, with
 //!    a fast attack and a slower release, `e = smoothstep(x/0.25)` for `x < 0.25` and
@@ -181,7 +189,7 @@ const TIME: [ParamDef; 6] = cat::<4, 2, 6>(
     ],
 );
 
-const N_PARAMS: usize = 10 + 8 + 8 + 7 + 6 + 6 + 6 + 1;
+const N_PARAMS: usize = 10 + 8 + 8 + 7 + 6 + 6 + 6 + 2;
 
 pub const PARAMS: &[ParamDef] = &{
     // Slide first (the operator people reach for), then the master controls, then the rest.
@@ -191,7 +199,13 @@ pub const PARAMS: &[ParamDef] = &{
     let d = cat::<33, 6, 39>(c, LIGHT);
     let e = cat::<39, 6, 45>(d, SCALE);
     let f = cat::<45, 6, 51>(e, TIME);
-    cat::<51, 1, N_PARAMS>(f, [popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels"], 1)])
+    cat::<51, 2, N_PARAMS>(
+        f,
+        [
+            popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels"], 1),
+            checkbox("everyFrame", "Twitch Every Frame", true),
+        ],
+    )
 };
 
 pub const DEF: EffectDef = EffectDef {
@@ -269,16 +283,36 @@ pub fn twitch(p: &Params, op: Op, t: f64, fps: f64) -> Option<Twitch> {
         return None;
     }
     let fps = if fps.is_finite() && fps > 0.0 { fps } else { 30.0 };
+    let chance = (finite_or(p.f("chance"), 100.0).clamp(0.0, 100.0) / 100.0) as f32;
+    let seed = (finite_or(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32)
+        ^ hash32(finite_or(p.f(sd), 0.0).clamp(0.0, 1e9) as u32).wrapping_mul(u32::from(!together));
+    let stream = if together { 0 } else { op as u32 + 1 };
+    if p.b("everyFrame") {
+        // One full-strength twitch per frame (the frame time can land a hair under k / fps).
+        let n = (t * fps + 1e-6).floor().clamp(-1e15, 1e15) as i64;
+        let slot = (n as u64 as u32) ^ hash32((n as u64 >> 32) as u32);
+        let h = hash2(slot, stream, seed);
+        if unit(h) >= chance {
+            return None;
+        }
+        let hv = hash2(h, op as u32 + 101, seed);
+        // Every frame jolts, but not every jolt is huge: the slide always moves (20–100 % of
+        // Distance), the scale anywhere up to its full punch, and blur, colour and light are
+        // mostly small with now and then a big one (u³), so the picture stays readable.
+        let u = unit(hv);
+        let mag = match op {
+            Op::Slide => 0.2 + 0.8 * u,
+            Op::Scale | Op::Time => u * u,
+            _ => u * u * u,
+        };
+        let sign = if unit(hash32(hv ^ 0x2c1b_3c6d)) < 0.5 { -1.0 } else { 1.0 };
+        return Some(Twitch { value: sign * mag, envelope: 1.0, id: hv });
+    }
     let cell = 1.0 / speed;
     // Auto (0): a twitch and a half of a cell, so the next one always arrives before this one
     // has settled (starts are at most half a cell later than a cell apart): it never rests.
     let frames = finite_or(p.f("length"), 0.0);
     let length = if frames < 0.5 { (1.5 * cell).max(1.0 / fps) } else { frames.clamp(1.0, 60.0) / fps };
-    let chance = (finite_or(p.f("chance"), 100.0).clamp(0.0, 100.0) / 100.0) as f32;
-    let seed = (finite_or(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32)
-        ^ hash32(finite_or(p.f(sd), 0.0).clamp(0.0, 1e9) as u32).wrapping_mul(u32::from(!together));
-    // Timing stream: shared when together.
-    let stream = if together { 0 } else { op as u32 + 1 };
     let c = (t * speed).floor();
     // Cells far enough back for their twitch to still be up now.
     let back = ((length / cell).ceil() as i64).clamp(0, 64);
@@ -814,7 +848,24 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     let moving = |x: &Xf| x.0 != 1.0 || x.2 != [0.0, 0.0];
     let shutter = if p.b("motionBlur") { f("shutter", 180.0, 0.0, 720.0) / 360.0 } else { 0.0 };
     let (t0, t1) = (time - f64::from(shutter) / (2.0 * fps), time + f64::from(shutter) / (2.0 * fps));
-    let at = |u: f64| transform(p, t0 + (t1 - t0) * u, fps, wf, hf, px_scale);
+    // Every frame: the jolt is a jump from the previous frame's position, so the streak trails
+    // back only `Shutter / 360 × ¼` of the way towards it (an eighth at 180°), not the whole jump,
+    // which would smear every frame.
+    let every = p.b("everyFrame");
+    let (now_x, prev_x) = if every && shutter > 0.0 {
+        (transform(p, time, fps, wf, hf, px_scale), transform(p, time - 1.0 / fps, fps, wf, hf, px_scale))
+    } else {
+        ((1.0, [0.0, 0.0], [0.0, 0.0], 0.0), (1.0, [0.0, 0.0], [0.0, 0.0], 0.0))
+    };
+    let trail = f64::from(shutter) * 0.25;
+    let at = |u: f64| -> Xf {
+        if every {
+            let k = (trail * u) as f32;
+            (now_x.0 + (prev_x.0 - now_x.0) * k, now_x.1, [now_x.2[0] + (prev_x.2[0] - now_x.2[0]) * k, now_x.2[1] + (prev_x.2[1] - now_x.2[1]) * k], now_x.3)
+        } else {
+            transform(p, t0 + (t1 - t0) * u, fps, wf, hf, px_scale)
+        }
+    };
     let probes: Vec<Xf> = if shutter > 0.0 {
         (0..=PROBES).map(|i| at(i as f64 / PROBES as f64)).collect()
     } else {

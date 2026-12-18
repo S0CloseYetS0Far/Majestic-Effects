@@ -76,7 +76,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Version = '1.20.1'
+$Version = '1.20.2'
 $HelperExe = 'effectcraft-helper-majestic.exe'
 $TimeExe = 'effectcraft-helper-majestic-time.exe'
 # What 1.5.0 installed that this version does differently: the retime-only helper (now the time
