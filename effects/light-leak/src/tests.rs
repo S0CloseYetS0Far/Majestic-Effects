@@ -19,7 +19,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_LightLeak");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 5 + 3 * 4 + 4);
+    assert_eq!(flat_len(PARAMS), (9 + 18 + 11) + 4 * (3 + 1 + 1) + 2);
 }
 
 #[test]
@@ -42,4 +42,52 @@ fn light_is_smooth_and_finite() {
     let w = 160;
     let worst = (1..w).map(|x| (o.data[45 * w + x][0] - o.data[45 * w + x - 1][0]).abs()).fold(0.0f32, f32::max);
     assert!(worst < 0.05, "no steps: {worst}");
+}
+
+fn light(set: &[(&str, &[f64])], t: f64) -> Image {
+    let mut v = set.to_vec();
+    v.push(("output", &[1.0]));
+    let black = Image { width: 160, height: 90, data: vec![[0.0, 0.0, 0.0, 1.0]; 160 * 90] };
+    run(&black, &v, t)
+}
+
+fn sum(i: &Image, c: usize) -> f32 {
+    i.data.iter().map(|p| p[c]).sum()
+}
+
+#[test]
+fn each_later_control_changes_the_light() {
+    let base = light(&[], 1.3);
+    let sets: [(&str, &[f64]); 13] = [
+        ("leakColor", &[0.0, 1.0, 1.0, 1.0]),
+        ("leakGamma", &[2.0]),
+        ("leakGain", &[50.0]),
+        ("leakLift", &[20.0]),
+        ("coloring", &[1.0]),
+        ("softness", &[30.0]),
+        ("blobHeight", &[30.0]),
+        ("blobAngle", &[90.0]),
+        ("noiseAmp", &[100.0]),
+        ("flickerRate", &[3.0]),
+        ("jitter", &[20.0]),
+        ("shift", &[120.0, 45.0]),
+        ("glow", &[200.0]),
+    ];
+    for (id, v) in sets {
+        let out = light(&[(id, v)], 1.3);
+        assert!(out.data.iter().zip(&base.data).any(|(a, b)| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() > 0.01), "{id} did nothing");
+    }
+    assert_eq!(sum(&light(&[("leakColor", &[0.0, 1.0, 1.0, 1.0])], 1.3), 0), 0.0);
+    assert!(sum(&light(&[("glow", &[200.0])], 1.3), 0) > sum(&base, 0));
+    assert!(sum(&light(&[("leakGamma", &[2.0])], 1.3), 2) > sum(&base, 2));
+    assert!(sum(&light(&[("blobHeight", &[30.0])], 1.3), 0) < sum(&base, 0));
+}
+
+#[test]
+fn noise_boils_on_its_own_and_tiny_frames_are_fine() {
+    let still: [(&str, &[f64]); 4] = [("speed", &[0.0]), ("flicker", &[0.0]), ("noiseAmp", &[100.0]), ("noiseBoil", &[1.0])];
+    assert_ne!(light(&still, 0.0), light(&still, 2.0));
+    for (w, h) in [(0, 0), (1, 1), (1, 9)] {
+        run(&Image::new(w, h), &[("noiseAmp", &[100.0]), ("glow", &[100.0]), ("softness", &[5.0])], 1.0);
+    }
 }

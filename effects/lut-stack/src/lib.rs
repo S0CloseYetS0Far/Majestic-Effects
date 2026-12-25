@@ -3,7 +3,8 @@
 //! Up to three `.cube` LUTs applied in a row, each at its own *Strength* (0 % skips it, 100 %
 //! is the LUT's full look, in between a blend). A path left empty is skipped. The colours are
 //! converted from the *Footage* space into the space the LUTs expect (*LUT Input*), through the
-//! LUTs, and back (sRGB transfer curve both ways). *Clamp* keeps the input inside the LUT's
+//! LUTs, and back. Spaces are transfer curves only (no change of primaries): sRGB, linear,
+//! gamma 2.4 (Rec.709 / BT.1886), gamma 2.2, S-Log3 and LogC3. *Clamp* keeps the input inside the LUT's
 //! range. Native helper only: it reads files. The LUT reader and its cache are M_Looks'.
 
 #![deny(
@@ -21,7 +22,50 @@ use majestic_core::{Error, Frame, MAX_PIXELS, par};
 use majestic_looks::cm::{decode, encode};
 use majestic_looks::cube;
 
-const SPACES: &[&str] = &["Display (sRGB)", "Linear"];
+const SPACES: &[&str] = &["Display (sRGB)", "Linear", "Rec.709 (Gamma 2.4)", "Gamma 2.2", "S-Log3", "ARRI LogC3"];
+
+/// A value of space `i` as linear light, and back (published curves).
+fn to_linear(i: usize, v: f32) -> f32 {
+    match i {
+        0 => decode(v),
+        2 => v.abs().powf(2.4).copysign(v),
+        3 => v.abs().powf(2.2).copysign(v),
+        4 => {
+            if v >= 171.210_3 / 1023.0 {
+                10f32.powf((v * 1023.0 - 420.0) / 261.5) * 0.19 - 0.01
+            } else {
+                (v * 1023.0 - 95.0) * 0.011_25 / (171.210_3 - 95.0)
+            }
+        }
+        5 => {
+            if v > 5.367_655 * 0.010_591 + 0.092_809 {
+                (10f32.powf((v - 0.385_537) / 0.247_19) - 0.052_272) / 5.555_556
+            } else {
+                (v - 0.092_809) / 5.367_655
+            }
+        }
+        _ => v,
+    }
+}
+
+fn from_linear(i: usize, l: f32) -> f32 {
+    match i {
+        0 => encode(l),
+        2 => l.abs().powf(1.0 / 2.4).copysign(l),
+        3 => l.abs().powf(1.0 / 2.2).copysign(l),
+        4 => {
+            if l >= 0.011_25 {
+                (420.0 + ((l + 0.01) / 0.19).log10() * 261.5) / 1023.0
+            } else {
+                (l * (171.210_3 - 95.0) / 0.011_25 + 95.0) / 1023.0
+            }
+        }
+        5 => {
+            if l > 0.010_591 { 0.247_19 * (5.555_556 * l + 0.052_272).log10() + 0.385_537 } else { 5.367_655 * l + 0.092_809 }
+        }
+        _ => l,
+    }
+}
 
 pub const PARAMS: &[ParamDef] = &[
     text("lut1", "LUT 1: .cube File", ""),
@@ -62,18 +106,11 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     if w == 0 || h == 0 || luts.is_empty() {
         return Ok(());
     }
-    let (linear, lut_linear, clamp) = (p.e("footage") == 1, p.e("lutSpace") == 1, p.b("clamp"));
+    let (footage, lut_space, clamp) = (p.e("footage"), p.e("lutSpace"), p.b("clamp"));
     // Footage → LUT space and back.
-    let to: fn(f32) -> f32 = match (linear, lut_linear) {
-        (true, false) => encode,
-        (false, true) => decode,
-        _ => |v| v,
-    };
-    let back: fn(f32) -> f32 = match (linear, lut_linear) {
-        (true, false) => decode,
-        (false, true) => encode,
-        _ => |v| v,
-    };
+    let convert = move |from: usize, to: usize, v: f32| if from == to { v } else { from_linear(to, to_linear(from, v)) };
+    let to = move |v| convert(footage, lut_space, v);
+    let back = move |v| convert(lut_space, footage, v);
     par::rows(frame.pixels, w, |_, band| {
         for px in band.iter_mut() {
             let a = px[3];
@@ -122,6 +159,21 @@ mod tests {
         validate(&DEF).unwrap();
         let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
         assert_eq!(v["name"], "M_LutStack");
+    }
+
+    #[test]
+    fn every_space_round_trips_and_changes_what_the_lut_sees() {
+        for i in 0..SPACES.len() {
+            for l in [0.0, 0.005, 0.18, 1.0] {
+                assert!((to_linear(i, from_linear(i, l)) - l).abs() < 1e-4, "{i} {l}");
+            }
+        }
+        let inv = invert_lut("b");
+        let texts = [inv, String::new(), String::new()];
+        let plain = run(&texts, &[]).unwrap();
+        for space in 1..SPACES.len() {
+            assert_ne!(run(&texts, &[("lutSpace", &[space as f64])]).unwrap(), plain, "{space}");
+        }
     }
 
     #[test]

@@ -50,7 +50,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_EditTools");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 9);
+    assert_eq!(flat_len(PARAMS), 22);
 }
 
 #[test]
@@ -83,4 +83,45 @@ fn cut_to_dissolve_blends_across_the_cut() {
     assert!(o[0][0] > b.min(a) + 0.05 && o[0][0] < b.max(a) - 0.05, "between the shots: {}", o[0][0]);
     let far = run(7.0, &[("mode", &[4.0]), ("frames", &[6.0]), ("threshold", &[20.0])]);
     assert_eq!(far[0][0], value(7.0));
+}
+
+#[test]
+fn manual_edit_controls() {
+    // Segments of 10 frames from frame 5: at 1.2 s the piece 0.5-1.4 shows 0.7.
+    let o = run(1.2, &[("mode", &[1.0]), ("segment", &[10.0]), ("editsStart", &[5.0])]);
+    assert!((o[0][0] - value(0.7)).abs() < 1e-5, "{}", o[0][0]);
+    let all = run(1.0, &[("mode", &[1.0]), ("reverseAll", &[1.0])]);
+    assert!((all[0][0] - value(8.9)).abs() < 1e-5, "{}", all[0][0]);
+    // Frames 30 to 32 repaired between 29 and 33.
+    for (with, frame) in [(0.0, 31), (1.0, 31), (0.0, 34)] {
+        let o = run(frame as f64 / 10.0, &[("mode", &[2.0]), ("badFrame", &[30.0]), ("badCount", &[3.0]), ("repairWith", &[with])]);
+        assert!((o[0][0] - frame as f32 / 100.0).abs() < 2e-3, "{}", o[0][0]);
+    }
+}
+
+#[test]
+fn motion_and_dissolve_options() {
+    let motion = |set: &[(&str, &[f64])]| run(3.0, &[&[("mode", &[3.0][..]), ("gain", &[1000.0])][..], set].concat())[0];
+    assert!((motion(&[("delay", &[3.0])])[0] - 0.3).abs() < 1e-4);
+    assert!((motion(&[("motionKind", &[1.0])])[0] - 0.1).abs() < 1e-4);
+    assert!(motion(&[("motionKind", &[2.0])])[0] == 0.0);
+    assert!((motion(&[("motionOffset", &[20.0])])[0] - 0.3).abs() < 1e-4);
+    assert!((motion(&[("motionOutput", &[3.0])])[0] - 0.4).abs() < 1e-4);
+    let cut = |set: &[(&str, &[f64])]| run(5.0, &[&[("mode", &[4.0][..]), ("frames", &[6.0]), ("threshold", &[20.0])][..], set].concat())[0][0];
+    let found = cut(&[]);
+    assert!((cut(&[("cutFrame", &[50.0])]) - found).abs() < 1e-5);
+    assert_ne!(cut(&[("ease", &[3.0])]), found);
+    assert_ne!(cut(&[("gamma", &[2.2])]), found);
+}
+
+#[test]
+fn both_fields_only_rebuild_combed_lines() {
+    let mut px = vec![[0.5f32, 0.5, 0.5, 1.0]; W * H];
+    for x in 0..W {
+        px[2 * W + x] = [1.0; 4];
+    }
+    let flat = with(PARAMS, [W as f64, H as f64], &[("mode", &[5.0]), ("field", &[2.0])]);
+    let mut frame = Frame { width: W, height: H, pixels: &mut px, scale: 1.0 };
+    render(&mut frame, &Params::new(PARAMS, &flat), 0.0, &mut Clip).unwrap();
+    assert!((px[2 * W][0] - 0.75).abs() < 1e-5 && px[0][0] == 0.5 && px[4 * W][0] == 0.5);
 }

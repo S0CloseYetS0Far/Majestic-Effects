@@ -7,7 +7,9 @@
 //! picture gives the whip's direction, and, with *Match Speed*, its distance scales with how
 //! fast the picture already moves. Then the layer whips off as M_SwishPan does (*Transition
 //! Completion*, *Blur*, *Easing*, *RGB Split*), the direction held from where the transition
-//! starts so it doesn't wander.
+//! starts so it doesn't wander. M_SwishPan's other controls are here too (Transition, Slow In /
+//! Out, Edges, Rotate, Scale, Brightness, Blur Angle), and *Angle Offset* turns the whip away
+//! from the tracked direction.
 //!
 //! Native helper only: it reads the layer at other times. (A planar tracker like Mocha follows
 //! a surface; this follows the whole picture's dominant motion, which is what a whip matches.)
@@ -25,7 +27,8 @@
 use std::borrow::Cow;
 
 use majestic_core::flow::{Pair, Settings};
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, layer, popup, slider, with};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, layer, point, popup, slider, with};
+use majestic_core::sample::WRAPS;
 use majestic_core::stylize::halve;
 use majestic_core::time::TimeHost;
 use majestic_core::transition::PROGRESS;
@@ -40,6 +43,16 @@ pub const PARAMS: &[ParamDef] = &[
     slider("blur", "Blur %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
     popup("easing", "Easing", &["Whip", "Accelerate", "Linear", "Bounce", "Snap"], 3),
     slider("rgbSplit", "RGB Split %", 15.0, 0.0, 100.0, 0.0, 50.0, 0),
+    popup("transition", "Transition", &["Whip Off", "Whip On"], 0),
+    slider("slowIn", "Slow In %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("slowOut", "Slow Out %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    popup("edges", "Edges", WRAPS, 0),
+    point("center", "Center", [0.5, 0.5]),
+    angle("blurAngle", "Blur Angle", 0.0),
+    slider("brightness", "Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    angle("rotate", "Rotate", 0.0),
+    slider("scale", "Scale % (at the end)", 100.0, 10.0, 1000.0, 25.0, 400.0, 0),
+    angle("angleOffset", "Angle Offset", 0.0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -87,7 +100,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     }
     let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
     let pr = fin(p.f("progress"), 0.0).clamp(0.0, 100.0);
-    if pr <= 0.0 {
+    let transition = p.e("transition").min(1);
+    if pr <= 0.0 && transition == 0 {
         return Ok(());
     }
     let fps = fin(host.frame_rate(), 30.0).clamp(1.0, 1000.0);
@@ -111,11 +125,24 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         let rel = f64::from(speed) / (w.max(h) as f64 * 0.02);
         dist *= rel.clamp(0.5, 3.0);
     }
+    let dir = dir + fin(p.f("angleOffset"), 0.0) % 360.0;
+    let size = [w as f64, h as f64];
+    let c = p.point("center", size);
+    let center = [c[0] / size[0], c[1] / size[1]];
     let sp = &majestic_swish_pan::PARAMS;
     let flat = with(
         sp,
-        [w as f64, h as f64],
+        size,
         &[
+            ("transition", &[transition as f64]),
+            ("slowIn", &[fin(p.f("slowIn"), 0.0)]),
+            ("slowOut", &[fin(p.f("slowOut"), 0.0)]),
+            ("edges", &[p.e("edges").min(2) as f64]),
+            ("center", &center),
+            ("blurAngle", &[fin(p.f("blurAngle"), 0.0)]),
+            ("brightness", &[fin(p.f("brightness"), 100.0)]),
+            ("rotate", &[fin(p.f("rotate"), 0.0)]),
+            ("scale", &[fin(p.f("scale"), 100.0)]),
             ("progress", &[pr]),
             ("direction", &[dir]),
             ("distance", &[dist]),
@@ -169,7 +196,7 @@ mod tests {
         validate(&DEF).unwrap();
         let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
         assert_eq!(v["name"], "M_TrackedWhip");
-        assert_eq!(flat_len(PARAMS), 8);
+        assert_eq!(flat_len(PARAMS), 19);
     }
 
     #[test]
@@ -184,5 +211,33 @@ mod tests {
         let left: f32 = (0..H).map(|y| px[y * W + 2][3]).sum::<f32>() / H as f32;
         let right: f32 = (0..H).map(|y| px[y * W + W - 3][3]).sum::<f32>() / H as f32;
         assert!(left < right, "moved right: left {left} right {right}");
+    }
+
+    #[test]
+    fn the_extra_controls_reach_the_whip() {
+        let go = |set: &[(&str, &[f64])]| {
+            let mut all = vec![("progress", &[40.0][..]), ("matchSpeed", &[0.0][..])];
+            all.extend_from_slice(set);
+            let flat = with(PARAMS, [W as f64, H as f64], &all);
+            let mut px = picture(2.0);
+            let mut frame = Frame { width: W, height: H, pixels: &mut px, scale: 1.0 };
+            render(&mut frame, &Params::new(PARAMS, &flat), 2.0, &mut Clip).unwrap();
+            px
+        };
+        let base = go(&[]);
+        for (id, v) in [
+            ("transition", 1.0),
+            ("slowIn", 100.0),
+            ("slowOut", 100.0),
+            ("edges", 1.0),
+            ("blurAngle", 90.0),
+            ("brightness", 200.0),
+            ("rotate", 30.0),
+            ("scale", 200.0),
+            ("angleOffset", 90.0),
+        ] {
+            assert!(go(&[(id, &[v])]) != base, "{id}");
+        }
+        assert!(go(&[("rotate", &[30.0]), ("center", &[0.0, 0.0])]) != go(&[("rotate", &[30.0])]));
     }
 }

@@ -66,7 +66,7 @@
 //!
 //! | id | name | default | |
 //! |---|---|---|---|
-//! | `mode` | Time Mode | Speed | or Source Frame |
+//! | `mode` | Time Mode | Speed | Source Frame, Stretch to Duration or Fit to Length |
 //! | `speed` | Speed % | 50 | playback speed, −1000 to 1000 % (negative plays backwards) |
 //! | `frame` | Source Frame | 0 | the source frame to show in Source Frame mode (fractions in between) |
 //! | `inputRate` | Input Frame Rate | 0 | frames per second of the source; 0 = the composition's |
@@ -77,6 +77,9 @@
 //! | `shutter` | Shutter Angle | 0 | motion blur, degrees of a frame, 0–720 |
 //! | `samples` | Max Samples | 16 | motion blur samples per pixel at most, 2–64 |
 //! | `source` | Source Layer | None | the layer to retime (None = this layer) |
+//! | `startFrame` | Start Frame | 0 | source frame that Speed and Stretch start from |
+//! | `duration` | Duration % | 200 | Stretch: the new length against the old |
+//! | `length` | Output Length | 300 | Fit: frames the whole source is spread over |
 
 use majestic_core::flow::{self, Flow, Settings};
 use majestic_core::flowcache;
@@ -88,7 +91,7 @@ use majestic_core::time::TimeHost;
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px};
 
 pub const PARAMS: &[ParamDef] = &[
-    popup("mode", "Time Mode", &["Speed", "Source Frame"], 0),
+    popup("mode", "Time Mode", &["Speed", "Source Frame", "Stretch to Duration", "Fit to Length"], 0),
     slider("speed", "Speed %", 50.0, -1000.0, 1000.0, 0.0, 200.0, 1),
     slider(
         "frame",
@@ -131,6 +134,9 @@ pub const PARAMS: &[ParamDef] = &[
     slider("shutter", "Shutter Angle", 0.0, 0.0, 720.0, 0.0, 360.0, 0),
     slider("samples", "Max Samples", 16.0, 2.0, 64.0, 4.0, 32.0, 0),
     layer("source", "Source Layer"),
+    slider("startFrame", "Start Frame (source)", 0.0, -1_000_000.0, 1_000_000.0, 0.0, 300.0, 2),
+    slider("duration", "Duration % (Stretch)", 200.0, 1.0, 100_000.0, 25.0, 800.0, 1),
+    slider("length", "Output Length in frames (Fit)", 300.0, 2.0, 1_000_000.0, 2.0, 1000.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -257,10 +263,22 @@ pub fn position(p: &Params, time: f64, host: &mut dyn TimeHost) -> Position {
             .map(|flat| Params::new(PARAMS, &flat).f("frame"))
             .map_or(f, |v| finite_or(v, f));
         (f, later - f)
+    } else if p.e("mode") >= 2 {
+        // A constant rate: a percentage of the original length, or the whole source spread
+        // over a number of frames.
+        let step = if p.e("mode") == 2 {
+            rate / fps * 100.0 / finite_or(p.f("duration"), 200.0).clamp(1.0, 100_000.0)
+        } else {
+            let out = finite_or(p.f("length"), 300.0).clamp(2.0, 1_000_000.0).round();
+            let frames = range.map_or(out, |(a, b)| ((b - a) * rate - 1e-6).ceil());
+            (frames - 1.0).max(0.0) / (out - 1.0)
+        };
+        let start = if p.e("mode") == 2 { finite_or(p.f("startFrame"), 0.0) } else { 0.0 };
+        (start + (time - first) * fps * step, step)
     } else {
         let speed = finite_or(p.f("speed"), 100.0) / 100.0;
         let s = first + played(host, first, time, fps, speed);
-        ((s - first) * rate, speed * rate / fps)
+        ((s - first) * rate + finite_or(p.f("startFrame"), 0.0), speed * rate / fps)
     };
     // Clamp to the source's frames (frame 0 to the last one that starts before the end).
     let u = match range {

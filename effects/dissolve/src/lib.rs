@@ -27,7 +27,14 @@
 //!   and a little flicker rise there (*Amount* scales the grain), as two exposures overlap on
 //!   film stock.
 //!
-//! The ends are exact: nothing changes at 0 %, nothing is left at 100 %.
+//! **Controls for every style**: *Direction* (dissolve the layer off, or on), *Slow In* / *Slow
+//! Out* (ease the start and end), *Fade Speed* (the fade takes a shorter part of the middle).
+//! **For some styles**: *Wrap* (what moved pixels read past the frame), *Height %* (vertical size
+//! of blur, blocks, cells and waves), *Frequency*, *Angle*, *Motion Speed*, and the settings at
+//! the end of the list named for their style. *Pixelate Wipe Width* turns Pixelate into a wipe
+//! along *Angle* with a band of growing blocks.
+//!
+//! The ends are exact: nothing changes at the start, the transition is complete at the end.
 
 #![deny(
     clippy::unwrap_used,
@@ -45,7 +52,7 @@ use majestic_core::fast::sin_turns;
 use majestic_core::noise::{Gradient, hash2, hash32, unit};
 use majestic_core::par;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, point, popup, slider};
-use majestic_core::sample::{Edge, Padded};
+use majestic_core::sample::{Edge, Padded, Wrap};
 use majestic_core::transition::{PROGRESS, keep, progress, threshold};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px};
 
@@ -62,6 +69,24 @@ pub const PARAMS: &[ParamDef] = &[
     popup("lumaOrder", "Luma Order", &["Darks First", "Lights First"], 0),
     slider("softness", "Softness %", 10.0, 0.0, 100.0, 0.0, 100.0, 1),
     slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
+    popup("direction", "Direction", &["Dissolve Off", "Dissolve On"], 0),
+    slider("slowIn", "Slow In %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("slowOut", "Slow Out %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("fadeSpeed", "Fade Speed", 1.0, 1.0, 100.0, 1.0, 10.0, 2),
+    popup("wrap", "Wrap", &["No", "Tile", "Reflect", "Repeat Edge Pixels"], 2),
+    slider("height", "Height %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("frequency", "Frequency", 1.0, 0.05, 20.0, 0.2, 5.0, 2),
+    slider("angle", "Angle", 0.0, -36000.0, 36000.0, -180.0, 180.0, 1),
+    slider("motionSpeed", "Motion Speed", 1.0, 0.0, 50.0, 0.0, 4.0, 2),
+    slider("filmGamma", "Film Gamma", 1.8, 0.1, 10.0, 0.5, 4.0, 2),
+    slider("lumaSmooth", "Luma Smoothing", 0.0, 0.0, 500.0, 0.0, 50.0, 1),
+    slider("damageExtras", "Damage Color Glitches %", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
+    popup("sortShape", "Sort Shape", &["Lines", "Rays", "Circles"], 0),
+    popup("sortBy", "Sort By", &["Brightness", "Hue", "Saturation"], 0),
+    popup("sortOrder", "Sort Order", &["Forward", "Reverse"], 0),
+    slider("shakeBlur", "Shake Motion Blur %", 0.0, 0.0, 400.0, 0.0, 100.0, 0),
+    slider("shakeSplit", "Shake RGB Split %", 0.0, 0.0, 400.0, 0.0, 100.0, 0),
+    slider("pixelWipe", "Pixelate Wipe Width %", 0.0, 0.0, 400.0, 0.0, 150.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -89,12 +114,83 @@ pub fn fade(p: f32) -> f32 {
     1.0 - t * t * (3.0 - 2.0 * t)
 }
 
+/// Speed curve: `t` (0–1) with its start and end slowed by `slow_in` / `slow_out` (0–1), a
+/// cubic with end slopes `1 − slow`. Both 0 is `t` itself.
+pub fn timing(t: f32, slow_in: f32, slow_out: f32) -> f32 {
+    if slow_in <= 0.0 && slow_out <= 0.0 {
+        return t;
+    }
+    let (t2, t3) = (t * t, t * t * t);
+    ((t3 - 2.0 * t2 + t) * (1.0 - slow_in) + (3.0 * t2 - 2.0 * t3) + (t3 - t2) * (1.0 - slow_out)).clamp(0.0, 1.0)
+}
+
+/// Sorts pixels along straight lines at `angle`, along rays from `c` or around circles about it.
+/// Every pixel is on exactly one line.
+fn sort_shaped(o: &mut [Px], w: usize, h: usize, shape: usize, angle: f32, c: (f32, f32), sort: &dyn Fn(&mut [Px])) {
+    let mut line: Vec<Px> = Vec::new();
+    let mut run = |o: &mut [Px], idx: &[usize]| {
+        line.clear();
+        line.extend(idx.iter().filter_map(|&i| o.get(i).copied()));
+        sort(&mut line);
+        for (&i, v) in idx.iter().zip(&line) {
+            if let Some(d) = o.get_mut(i) {
+                *d = *v;
+            }
+        }
+    };
+    let mut idx: Vec<usize> = Vec::new();
+    if shape == 0 {
+        let (sn, cs) = angle.to_radians().sin_cos();
+        // Walk along the longer axis, stepping across it by the slope.
+        let flat = cs.abs() >= sn.abs();
+        let (major, minor) = if flat { (w, h) } else { (h, w) };
+        let slope = if flat { sn / cs } else { cs / sn };
+        let reach = ((major as f32 * slope.abs()).ceil() as isize) + 1;
+        for l in -reach..minor as isize + reach {
+            idx.clear();
+            for m in 0..major {
+                let n = l + (m as f32 * slope).round() as isize;
+                if n >= 0 && (n as usize) < minor {
+                    idx.push(if flat { n as usize * w + m } else { m * w + n as usize });
+                }
+            }
+            if idx.len() > 1 {
+                run(o, &idx);
+            }
+        }
+        return;
+    }
+    let turns = std::f32::consts::PI * (w + h) as f32;
+    let mut keys: Vec<(u32, f32, usize)> = (0..w * h)
+        .map(|i| {
+            let (dx, dy) = ((i % w) as f32 + 0.5 - c.0, (i / w) as f32 + 0.5 - c.1);
+            let r = (dx * dx + dy * dy).sqrt();
+            let a = dy.atan2(dx) / std::f32::consts::TAU + 0.5;
+            if shape == 1 { ((a * turns) as u32, r, i) } else { (r as u32, a, i) }
+        })
+        .collect();
+    keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut start = 0;
+    while let Some(first) = keys.get(start) {
+        idx.clear();
+        idx.extend(keys.iter().skip(start).take_while(|k| k.0 == first.0).map(|k| k.2));
+        start += idx.len();
+        run(o, &idx);
+    }
+}
+
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
     }
-    let pr = progress(p.f("progress"));
+    let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
+    let num = |id: &str, d: f64, lo: f64, hi: f64| fin(p.f(id), d).clamp(lo, hi) as f32;
+    let raw = progress(p.f("progress"));
+    let mut pr = timing(raw, num("slowIn", 0.0, 0.0, 100.0) / 100.0, num("slowOut", 0.0, 0.0, 100.0) / 100.0);
+    if p.e("direction") == 1 {
+        pr = 1.0 - pr;
+    }
     if w == 0 || h == 0 || pr <= 0.0 {
         return Ok(());
     }
@@ -102,21 +198,65 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         frame.pixels.fill([0.0; 4]);
         return Ok(());
     }
-    let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
     let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale as f32 } else { 1.0 };
     let amount = fin(p.f("amount"), 60.0).max(0.0) as f32 * s;
     let seed = fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32;
     let style = p.e("style").min(STYLES.len() - 1);
     let e = pr.powf(0.7);
-    let op = fade(pr);
+    let speed = num("fadeSpeed", 1.0, 1.0, 100.0);
+    let op = fade(((pr - 0.625) * speed + 0.625).clamp(0.0, 1.0));
+    // Repeat Edge Pixels reads unfolded positions from a picture whose edge pixels go on.
+    let smear = p.e("wrap") == 3;
+    let wrap = if smear { Wrap::No } else { Wrap::from_index(p.e("wrap")) };
+    let hr = num("height", 100.0, 0.0, 1000.0) / 100.0;
+    let freq = num("frequency", 1.0, 0.05, 20.0);
+    let angle = num("angle", 0.0, -36000.0, 36000.0);
+    let (asn, acs) = angle.to_radians().sin_cos();
+    let rate = num("motionSpeed", 1.0, 0.0, 50.0);
     let c = p.point("center", [w as f64, h as f64]);
     let (cx, cy) = (c[0] as f32, c[1] as f32);
     let soft = (fin(p.f("softness"), 10.0).clamp(0.0, 100.0) / 100.0) as f32;
-    let fr = (fin(time, 0.0) * 1000.0).round() as i64 as u32;
+    // Noise that changes: every frame at Motion Speed 1, held for longer below it.
+    let fr = if rate == 1.0 {
+        (fin(time, 0.0) * 1000.0).round() as i64 as u32
+    } else {
+        (fin(time, 0.0) * 24.0 * f64::from(rate)).floor() as i64 as u32
+    };
 
     match style {
+        5 if num("pixelWipe", 0.0, 0.0, 400.0) > 0.0 => {
+            // A pixelating wipe: a band travelling along Angle in which the blocks grow, with
+            // nothing left behind it. Whole blocks go at once.
+            let band = num("pixelWipe", 0.0, 0.0, 400.0) / 100.0;
+            let th = pr * (1.0 + band) - band;
+            let src = Padded::of(w, h, frame.pixels, Edge::Repeat);
+            let dir = [asn, -acs];
+            let span = (dir[0].abs() * w as f32 + dir[1].abs() * h as f32).max(1.0);
+            let block = (amount * 0.5).max(2.0);
+            let tall = (block * hr).max(1.0);
+            let (mx, my) = (w as f32 / 2.0, h as f32 / 2.0);
+            let along = |x: f32, y: f32| ((x - mx) * dir[0] + (y - my) * dir[1]) / span + 0.5;
+            par::rows(frame.pixels, w, |y0, rows| {
+                for (i, px) in rows.iter_mut().enumerate() {
+                    let (x, y) = ((i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
+                    let bx = (((x - cx) / block).floor() + 0.5) * block + cx;
+                    let by = (((y - cy) / tall).floor() + 0.5) * tall + cy;
+                    let d = along(bx, by).clamp(0.0, 1.0) - th;
+                    if d <= 0.0 {
+                        *px = [0.0; 4];
+                    } else if d < band {
+                        // Small blocks far from the edge, full size near it.
+                        let near = 1.0 - d / band;
+                        let k = (near * 3.0).ceil() / 3.0;
+                        let (bw, bh) = ((block * k).max(1.0), (tall * k).max(1.0));
+                        *px = src.at((((x - cx) / bw).floor() + 0.5) * bw + cx, (((y - cy) / bh).floor() + 0.5) * bh + cy);
+                    }
+                }
+            });
+        }
         0 => {
-            par::each(frame.pixels, |_, px| *px = px.map(|v| v * (1.0 - pr)));
+            let k = 1.0 - ((pr - 0.5) * speed + 0.5).clamp(0.0, 1.0);
+            par::each(frame.pixels, |_, px| *px = px.map(|v| v * k));
         }
         17 => {
             // Film: exposure falls off in density (gamma), a mid-transition dip, warm cast,
@@ -124,7 +264,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let mid = 1.0 - (2.0 * pr - 1.0).abs();
             let flick = 1.0 + (unit(hash2(fr, 0xf11, seed)) - 0.5) * 0.12 * mid;
             let dip = (1.0 - 0.3 * mid) * flick;
-            let gamma = 1.0 + 0.8 * mid;
+            let gamma = 1.0 + (num("filmGamma", 1.8, 0.1, 10.0) - 1.0) * mid;
             let grain = (amount / 60.0).min(4.0) * 0.12 * mid;
             let warm = [1.0 + 0.06 * mid, 1.0, 1.0 - 0.1 * mid];
             par::rows(frame.pixels, w, |y0, band| {
@@ -151,15 +291,28 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let lights = p.e("lumaOrder") == 1;
             let cell = amount.max(1.0);
             let noise = Gradient::new(seed);
+            let smooth = num("lumaSmooth", 0.0, 0.0, 500.0) * s;
+            let smoothed = if style == 2 && smooth > 0.0 {
+                let mut l = Image::from_pixels(w, h, frame.pixels);
+                par::each(&mut l.data, |_, v| {
+                    let y = luma(v);
+                    *v = [y, y, y, 1.0];
+                });
+                Some(gaussian_edges(&l, f64::from(smooth), f64::from(smooth), Edge::Repeat))
+            } else {
+                None
+            };
+            let cell = (cell / freq).max(1.0);
+            let cell_y = (cell * hr).max(1.0);
             par::each(frame.pixels, |i, px| {
                 let sv = if style == 2 {
-                    let l = luma(px).clamp(0.0, 1.0);
+                    let l = smoothed.as_ref().and_then(|b| b.data.get(i)).map_or_else(|| luma(px), |v| v[0]).clamp(0.0, 1.0);
                     if lights { 1.0 - l } else { l }
                 } else {
                     // Clumpy random order: fine white noise mixed with noise of Amount px.
                     let (x, y) = ((i % w) as f32, (i / w) as f32);
                     let fine = unit(hash2(i as u32 % w as u32, i as u32 / w as u32, seed));
-                    let coarse = (0.5 + noise.fbm(x / cell, y / cell, 0.0, 2.0, 0.5) * 0.9).clamp(0.0, 1.0);
+                    let coarse = (0.5 + noise.fbm(x / cell, y / cell_y, 0.0, 2.0, 0.5) * 0.9).clamp(0.0, 1.0);
                     0.35 * fine + 0.65 * coarse
                 };
                 let k = keep(sv - th, soft);
@@ -174,11 +327,18 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     // Rows sorted by brightness over a range that widens from the middle.
                     let mut o = par::to_vec(&src.data);
                     let (lo, hi) = (0.5 - 0.5 * e, 0.5 + 0.5 * e);
-                    par::rows(&mut o, w, |_, band| {
-                        for row in band.chunks_exact_mut(w) {
-                            majestic_core::stylize::sort_line(row, lo, hi, 0, 0, false);
-                        }
-                    });
+                    let (by, rev) = (p.e("sortBy").min(2), p.e("sortOrder") == 1);
+                    let sort = |line: &mut [Px]| majestic_core::stylize::sort_line(line, lo, hi, by, 0, rev);
+                    let shape = p.e("sortShape").min(2);
+                    if shape == 0 && angle == 0.0 {
+                        par::rows(&mut o, w, |_, band| {
+                            for row in band.chunks_exact_mut(w) {
+                                sort(row);
+                            }
+                        });
+                    } else {
+                        sort_shaped(&mut o, w, h, shape, angle, (cx, cy), &sort);
+                    }
                     o
                 }
                 15 => {
@@ -196,7 +356,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 }
                 1 => {
                     let sg = f64::from(e * amount / 2.0);
-                    gaussian_edges(&src, sg, sg, edge).data
+                    gaussian_edges(&src, sg, sg * f64::from(hr), edge).data
                 }
                 4 => {
                     let mut o = par::to_vec(&src.data);
@@ -213,30 +373,39 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 }
                 5 => {
                     let block = (1.0 + e * amount).max(1.0);
+                    let tall = (1.0 + e * amount * hr).max(1.0);
                     let pad = Padded::new(&src, edge);
                     par::map(w * h, |i| {
                         let (x, y) = ((i % w) as f32, (i / w) as f32);
                         let bx = ((x - cx) / block).floor() * block + cx + block / 2.0;
-                        let by = ((y - cy) / block).floor() * block + cy + block / 2.0;
+                        let by = ((y - cy) / tall).floor() * tall + cy + tall / 2.0;
                         pad.at(bx, by)
                     })
                 }
                 _ => {
-                    let pad = Padded::new(&src, edge);
+                    let pad = Padded::new(&src, if wrap == Wrap::No && !smear { Edge::Transparent } else { Edge::Repeat });
+                    let (wf, hf) = (w as f32, h as f32);
+                    let at = |x: f32, y: f32| pad.at(wrap.fold(x, wf), wrap.fold(y, hf));
                     let noise = Gradient::new(seed);
                     let shake = [
                         (unit(hash2(fr, 1, seed)) - 0.5) * 2.0 * e * amount,
-                        (unit(hash2(fr, 2, seed)) - 0.5) * 2.0 * e * amount,
+                        (unit(hash2(fr, 2, seed)) - 0.5) * 2.0 * e * amount * hr,
                     ];
-                    let wl = (amount * 1.5).max(4.0);
+                    let smear = num("shakeBlur", 0.0, 0.0, 400.0) / 100.0;
+                    let split = num("shakeSplit", 0.0, 0.0, 400.0) / 100.0;
+                    let taps = if smear > 0.0 { ((shake[0].hypot(shake[1]) * smear / 2.0) as usize + 2).min(16) } else { 1 };
+                    let extras = num("damageExtras", 50.0, 0.0, 100.0) / 100.0;
+                    let wl = (amount * 1.5 / freq).max(4.0);
+                    let phase = pr * rate;
                     let diag = ((w * w + h * h) as f32).sqrt();
                     // Distort's noise displacement is smooth (its waves are at least 4 px), so it
                     // is worked out every 4 px and interpolated between.
                     let (gw, gh) = (w / 4 + 2, h / 4 + 2);
                     let field: Vec<[f32; 2]> = if style == 9 {
+                        let tall = (wl * hr).max(4.0);
                         par::map(gw * gh, |k| {
                             let (x, y) = ((k % gw) as f32 * 4.0, (k / gw) as f32 * 4.0);
-                            [noise.fbm(x / wl, y / wl, 0.3, 3.0, 0.5), noise.fbm(x / wl, y / wl, 7.7, 3.0, 0.5)]
+                            [noise.fbm(x / wl, y / tall, 0.3, 3.0, 0.5), noise.fbm(x / wl, y / tall, 7.7, 3.0, 0.5)]
                         })
                     } else {
                         Vec::new()
@@ -249,36 +418,62 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         let (p00, p10, p01, p11) = (g(ix, iy), g(ix + 1, iy), g(ix, iy + 1), g(ix + 1, iy + 1));
                         [0, 1].map(|c| (p00[c] * (1.0 - tx) + p10[c] * tx) * (1.0 - ty) + (p01[c] * (1.0 - tx) + p11[c] * tx) * ty)
                     };
+                    // Cells of the block styles: `across` wide, `across × Height` tall.
+                    let cells = |across: f32| (across.max(1.0), (across * hr).max(1.0));
                     let mut o = vec![[0.0f32; 4]; w * h];
                     par::rows(&mut o, w, |y0, band| {
                         for (i, px) in band.iter_mut().enumerate() {
                             let (x, y) = ((i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
                             let (dx, dy) = (x - cx, y - cy);
                             let q = match style {
-                                6 => [x + e * amount * 0.5 * sin_turns(y / wl + pr), y],
+                                6 => {
+                                    // Displaced along Angle, waving across it.
+                                    let d = e * amount * 0.5 * sin_turns((y * acs - x * asn) / wl + phase);
+                                    [x + d * acs, y + d * asn]
+                                }
                                 7 => {
                                     let r = (dx * dx + dy * dy).sqrt();
-                                    let turn = e * 0.6 * (1.0 - (r / (diag * 0.6)).min(1.0)).powi(2);
+                                    let turn = e * 0.6 * (amount / (60.0 * s)) * (1.0 - (r / (diag * 0.6)).min(1.0)).powi(2);
                                     let (sn, cs) = (sin_turns(turn), sin_turns(turn + 0.25));
                                     [cx + dx * cs - dy * sn, cy + dx * sn + dy * cs]
                                 }
                                 8 => {
-                                    let r = (dx * dx + dy * dy).sqrt().max(1e-3);
-                                    let k = e * amount * 0.3 * sin_turns(r / wl - pr * 2.0) / r;
+                                    let ry = dy / hr.max(0.01);
+                                    let r = (dx * dx + ry * ry).sqrt().max(1e-3);
+                                    let k = e * amount * 0.3 * sin_turns(r / wl - phase * 2.0) / r;
                                     [x + dx * k, y + dy * k]
                                 }
                                 9 => {
                                     let [a, b] = field_at(x, y);
-                                    [x + a * e * amount, y + b * e * amount]
+                                    let (a, b) = (a * e * amount, b * e * amount);
+                                    [x + a * acs - b * asn, y + a * asn + b * acs]
+                                }
+                                10 => {
+                                    let mut acc = [0.0f32; 4];
+                                    for k in 0..taps {
+                                        let back = 1.0 - smear.min(2.0) * k as f32 / taps as f32;
+                                        let (ox, oy) = (shake[0] * back, shake[1] * back);
+                                        let mut v = at(x + ox, y + oy);
+                                        if split > 0.0 {
+                                            let r = at(x + ox * (1.0 + split), y + oy * (1.0 + split));
+                                            let b = at(x + ox * (1.0 - split), y + oy * (1.0 - split));
+                                            v = [r[0], v[1], b[2], v[3].max(r[3]).max(b[3])];
+                                        }
+                                        for c in 0..4 {
+                                            acc[c] += v[c];
+                                        }
+                                    }
+                                    *px = acc.map(|v| v / taps as f32);
+                                    continue;
                                 }
                                 11 => {
                                     // Bubbles: each Amount-size cell swells like a lens.
-                                    let cell = amount.max(4.0);
-                                    let (gx, gy) = ((x / cell).floor(), (y / cell).floor());
+                                    let (cw, ch) = cells((amount / freq).max(4.0));
+                                    let (gx, gy) = ((x / cw).floor(), (y / ch).floor());
                                     let hh = hash2(gx as i32 as u32, gy as i32 as u32, seed);
-                                    let (bx, by) = ((gx + 0.5) * cell, (gy + 0.5) * cell);
-                                    let r = cell * (0.35 + 0.15 * unit(hh));
-                                    let d = ((x - bx).powi(2) + (y - by).powi(2)).sqrt() / r;
+                                    let (bx, by) = ((gx + 0.5) * cw, (gy + 0.5) * ch);
+                                    let r = 0.35 + 0.15 * unit(hh);
+                                    let d = (((x - bx) / cw).powi(2) + ((y - by) / ch).powi(2)).sqrt() / r;
                                     if d < 1.0 {
                                         let k = 1.0 - e * 0.8 * (1.0 - d * d);
                                         [bx + (x - bx) * k, by + (y - by) * k]
@@ -287,36 +482,60 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                                     }
                                 }
                                 13 => {
-                                    // Digital damage: blocks jump and tear, more and more of them.
-                                    let block = (amount * 0.5).max(4.0);
-                                    let (gx, gy) = ((x / (block * 2.0)).floor(), (y / block).floor());
+                                    // Digital damage: blocks jump and tear, more and more of them;
+                                    // some also invert, pixelate, split their colours or flare.
+                                    let (bw, bh) = cells((amount * 0.5 / freq).max(4.0));
+                                    let (gx, gy) = ((x / (bw * 2.0)).floor(), (y / bh).floor());
                                     let hh = hash2(gx as i32 as u32, gy as i32 as u32 ^ fr, seed);
-                                    if unit(hh) < e {
-                                        [x + (unit(hash32(hh)) - 0.5) * 4.0 * block, y + (unit(hash32(hh ^ 7)) - 0.5) * block]
+                                    if unit(hh) >= e {
+                                        *px = at(x, y);
+                                        continue;
+                                    }
+                                    let (mut qx, mut qy) = (x + (unit(hash32(hh)) - 0.5) * 4.0 * bw, y + (unit(hash32(hh ^ 7)) - 0.5) * bh);
+                                    let glitch = hash32(hh ^ 99);
+                                    if unit(glitch) >= extras {
+                                        [qx, qy]
                                     } else {
-                                        [x, y]
+                                        let kind = glitch % 4;
+                                        if kind == 1 {
+                                            let step = (bh / 3.0).max(2.0);
+                                            (qx, qy) = (((qx / step).floor() + 0.5) * step, ((qy / step).floor() + 0.5) * step);
+                                        }
+                                        let mut v = at(qx, qy);
+                                        if kind == 0 {
+                                            v = [(v[3] - v[0]).max(0.0), (v[3] - v[1]).max(0.0), (v[3] - v[2]).max(0.0), v[3]];
+                                        } else if kind == 2 {
+                                            v[0] = at(qx + bw * 0.25, qy)[0];
+                                            v[2] = at(qx - bw * 0.25, qy)[2];
+                                        } else if kind == 3 {
+                                            let n = unit(hash2((i % w) as u32, (y0 + i / w) as u32 ^ fr, seed)) * v[3];
+                                            v = [v[0] * 1.6 + n * 0.3, v[1] * 1.6 + n * 0.3, v[2] * 1.6 + n * 0.3, v[3]];
+                                        }
+                                        *px = v;
+                                        continue;
                                     }
                                 }
                                 14 => {
                                     // Pixel mosh: each block smears along its own direction,
                                     // further as it goes.
-                                    let block = amount.max(8.0);
-                                    let (gx, gy) = ((x / block).floor(), (y / block).floor());
+                                    let (bw, bh) = cells((amount / freq).max(8.0));
+                                    let (gx, gy) = ((x / bw).floor(), (y / bh).floor());
                                     let hh = hash2(gx as i32 as u32, gy as i32 as u32, seed);
                                     let a = unit(hh) * std::f32::consts::TAU;
                                     let len = e * e * amount * 3.0 * (0.3 + unit(hash32(hh)));
-                                    let k = ((x - gx * block) + (y - gy * block)) / (2.0 * block);
+                                    let k = ((x - gx * bw) / bw + (y - gy * bh) / bh) / 2.0;
                                     [x - a.cos() * len * k, y - a.sin() * len * k]
                                 }
                                 16 => {
                                     let hh = hash2((i % w) as u32, (y0 + i / w) as u32, seed ^ 0xd1ff);
                                     let r = e * amount * unit(hash32(hh)).sqrt();
                                     let a = unit(hh);
-                                    [x + r * sin_turns(a + 0.25), y + r * sin_turns(a)]
+                                    let (ox, oy) = (r * sin_turns(a + 0.25), r * sin_turns(a) * hr);
+                                    [x + ox * acs - oy * asn, y + ox * asn + oy * acs]
                                 }
-                                _ => [x + shake[0], y + shake[1]],
+                                _ => [x, y],
                             };
-                            *px = pad.at(q[0], q[1]);
+                            *px = at(q[0], q[1]);
                         }
                     });
                     o

@@ -7,7 +7,8 @@
 //!   sets the width of the new edge, *Edge Noise* moves it in and out by up to that many pixels
 //!   with drifting fractal noise (*Noise Size*, *Noise Speed*), and *Post Blur* blurs the
 //!   result (`majestic_core::matte`).
-//! * *Output*: the layer with the new matte (a grown edge takes the colours spread out from
+//! * *Output* (*Matte as Alpha*: white with the matte as its transparency, a track matte):
+//!   the layer with the new matte (a grown edge takes the colours spread out from
 //!   the nearest solid pixels, so it doesn't fringe black), or the matte alone (white on black).
 
 #![deny(
@@ -35,7 +36,7 @@ pub const PARAMS: &[ParamDef] = &[
     slider("noiseSpeed", "Noise Speed", 1.0, 0.0, 50.0, 0.0, 5.0, 2),
     slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
     slider("postBlur", "Post Blur", 0.0, 0.0, 1000.0, 0.0, 50.0, 1),
-    popup("output", "Output", &["Layer", "Matte"], 0),
+    popup("output", "Output", &["Layer", "Matte", "Matte as Alpha"], 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -76,7 +77,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let lum = p.e("matte") == 1;
     let invert = p.b("invert");
     let r = settings(p, s, time);
-    let matte_only = p.e("output") == 1;
+    let as_alpha = p.e("output") == 2;
+    let matte_only = p.e("output") == 1 || as_alpha;
     let unchanged = r.grow.abs() < 0.01 && r.softness <= 0.01 && r.noise <= 0.01 && r.post_blur <= 0.05;
     if unchanged && !lum && !invert && !matte_only {
         return Ok(());
@@ -97,7 +99,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     par::each(frame.pixels, |i, px| {
         let Some(m) = m.get(i) else { return };
         if matte_only {
-            *px = [*m, *m, *m, 1.0];
+            *px = [*m, *m, *m, if as_alpha { *m } else { 1.0 }];
             return;
         }
         let c = if lum || invert {

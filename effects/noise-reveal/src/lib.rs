@@ -30,6 +30,10 @@
 //!    The edge light is multiplied by the layer's alpha, so it follows the layer's shape (a
 //!    title burns away; the empty space around it doesn't light up).
 //!
+//! *Transition* = Reveal On brings the layer in instead. *Width %* stretches the patches
+//! sideways, *Drift X* / *Drift Y* move the clouds that many patch sizes over the transition,
+//! *Edge Shift* moves the edge light off the cut, and Edge Style *Line* draws a solid border.
+//!
 //! *Evolution* and *Evolution Speed* move through the noise (the third noise dimension), so the
 //! patches can churn while the transition runs.
 
@@ -55,7 +59,7 @@ use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const PARAMS: &[ParamDef] = &[
     PROGRESS,
-    popup("edgeStyle", "Edge Style", &["None", "Glow", "Burn"], 1),
+    popup("edgeStyle", "Edge Style", &["None", "Glow", "Burn", "Line"], 1),
     // Layer pixels.
     slider("size", "Size", 150.0, 2.0, 5000.0, 10.0, 800.0, 1),
     slider("detail", "Detail", 4.0, 1.0, 8.0, 1.0, 8.0, 1),
@@ -92,6 +96,12 @@ pub const PARAMS: &[ParamDef] = &[
     // Turns per second.
     slider("speed", "Evolution Speed", 0.0, -20.0, 20.0, -2.0, 2.0, 2),
     slider("seed", "Seed", 1.0, 0.0, 100_000.0, 0.0, 1000.0, 0),
+    popup("transition", "Transition", &["Reveal Off", "Reveal On"], 0),
+    slider("stretch", "Width %", 100.0, 10.0, 1000.0, 25.0, 400.0, 0),
+    slider("driftX", "Drift X", 0.0, -100.0, 100.0, -10.0, 10.0, 2),
+    slider("driftY", "Drift Y", 0.0, -100.0, 100.0, -10.0, 10.0, 2),
+    // Percent of the reveal range.
+    slider("edgeShift", "Edge Shift", 0.0, -50.0, 50.0, -20.0, 20.0, 1),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -151,6 +161,21 @@ pub enum EdgeStyle {
     None,
     Glow,
     Burn,
+    Line,
+}
+
+/// A solid border of `colour`, `width` wide, where `d` (the distance from the cut) is near 0,
+/// over a layer of alpha `a0`.
+#[inline(never)]
+fn border(mut out: [f32; 4], a0: f32, d: f32, width: f32, colour: [f32; 4]) -> [f32; 4] {
+    let f = keep(0.5 * width - d.abs(), 0.25 * width) * fast::clamp(colour[3], 0.0, 1.0);
+    if f > 0.0 {
+        let line = [colour[0] * a0, colour[1] * a0, colour[2] * a0, a0];
+        for c in 0..4 {
+            out[c] += (line[c] - out[c]) * f;
+        }
+    }
+    out
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
@@ -158,7 +183,10 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
     }
-    let prog = progress(p.f("progress"));
+    let mut prog = progress(p.f("progress"));
+    if p.e("transition") == 1 {
+        prog = 1.0 - prog;
+    }
     if w == 0 || h == 0 || prog <= 0.0 {
         return Ok(());
     }
@@ -169,6 +197,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let style = match p.e("edgeStyle") {
         1 => EdgeStyle::Glow,
         2 => EdgeStyle::Burn,
+        3 => EdgeStyle::Line,
         _ => EdgeStyle::None,
     };
     let soft = (p.f("softness") / 100.0) as f32;
@@ -177,7 +206,15 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     } else {
         fast::max((p.f("edgeWidth") / 100.0) as f32, 1e-3)
     };
-    let th = threshold(prog, 0.5 * soft + ew);
+    let fin = |id: &str, d: f64, lo: f64, hi: f64| {
+        let v = p.f(id);
+        if v.is_finite() { v.clamp(lo, hi) } else { d }
+    };
+    let shift = if style == EdgeStyle::None { 0.0 } else { (fin("edgeShift", 0.0, -50.0, 50.0) / 100.0) as f32 };
+    let stretch = fin("stretch", 100.0, 10.0, 1000.0) / 100.0;
+    // Patches drift as the transition runs.
+    let drift = [fin("driftX", 0.0, -100.0, 100.0) * f64::from(prog), fin("driftY", 0.0, -100.0, 100.0) * f64::from(prog)];
+    let th = threshold(prog, 0.5 * soft + ew + shift.abs());
     let ec = p.color("edgeColor");
     let gain = p.f("edgeIntensity") as f32;
     let edge_rgb = [ec[0] * gain, ec[1] * gain, ec[2] * gain];
@@ -228,9 +265,9 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         {
             let yc = y as f64 + 0.5;
             noise.fbm_row(
-                0.5 / cell,
-                1.0 / cell,
-                yc / cell,
+                0.5 / (cell * stretch) - drift[0],
+                1.0 / (cell * stretch),
+                yc / cell - drift[1],
                 z,
                 octaves,
                 rough,
@@ -262,13 +299,18 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 match style {
                     EdgeStyle::None => {}
                     EdgeStyle::Glow => {
-                        let g = bump(d / ew) * a0;
+                        let g = bump((d - shift) / ew) * a0;
                         if g > 0.0 {
                             let l = [edge_rgb[0] * g, edge_rgb[1] * g, edge_rgb[2] * g];
                             out = blend(out, [l[0], l[1], l[2], light_alpha(l)], Blend::Add);
                         }
                     }
+                    EdgeStyle::Line => {
+                        // A solid border of Edge Color, Edge Width wide, along the cut.
+                        out = border(out, a0, d - shift, ew, ec);
+                    }
                     EdgeStyle::Burn => {
+                        let d = d - shift;
                         if d > 0.0 && d < ew {
                             let t = 1.0 - d / ew;
                             let char = 1.0 - 0.9 * t * t;

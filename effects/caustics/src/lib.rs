@@ -21,10 +21,11 @@
 
 use majestic_core::fast::sin_turns;
 use majestic_core::noise::{hash2, hash32, unit};
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, popup, slider};
+use majestic_core::finish::{BLEND, LIGHT};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, point, popup, slider, join};
 use majestic_core::{Error, Frame, MAX_PIXELS};
 
-pub const PARAMS: &[ParamDef] = &[
+const OWN: &[ParamDef] = &[
     slider("size", "Size", 120.0, 4.0, 5000.0, 20.0, 500.0, 1),
     slider("speed", "Speed", 0.4, 0.0, 20.0, 0.0, 3.0, 2),
     slider("sharpness", "Sharpness", 4.0, 1.0, 20.0, 1.0, 12.0, 1),
@@ -33,6 +34,14 @@ pub const PARAMS: &[ParamDef] = &[
     slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
     popup("output", "Output", &["Over the Layer", "Caustics Only"], 0),
 ];
+// 1.22.0, after the shared controls (their place in saved projects).
+const MORE: &[ParamDef] = &[
+    point("shift", "Shift", [0.5, 0.5]),
+    color("darkColor", "Dark Color", [0.0, 0.0, 0.0, 1.0]),
+    slider("complexity", "Complexity %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("wobble", "Wobble %", 25.0, 0.0, 200.0, 0.0, 100.0, 0),
+];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + LIGHT.len() + 1 + MORE.len() }>(&[OWN, &[BLEND], LIGHT, MORE]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.caustics",
@@ -72,13 +81,27 @@ pub fn walls(u: f32, v: f32, t: f32, seed: u32) -> f32 {
 
 /// Caustic brightness at (`u`, `v`) (cell units), time `t`.
 pub fn caustic(u: f32, v: f32, t: f32, sharp: f32, seed: u32) -> f32 {
-    let (wu, wv) = (u + 0.25 * sin_turns(v * 0.3 + t * 0.1), v + 0.25 * sin_turns(u * 0.3 - t * 0.1));
+    net(u, v, t, sharp, seed, 0.25, 0.0)
+}
+
+/// [`caustic`] with the warp `wobble` cells strong and a third, finer net by `detail` (0–1).
+fn net(u: f32, v: f32, t: f32, sharp: f32, seed: u32, wobble: f32, detail: f32) -> f32 {
+    let (wu, wv) = (u + wobble * sin_turns(v * 0.3 + t * 0.1), v + wobble * sin_turns(u * 0.3 - t * 0.1));
     let a = (1.0 - walls(wu, wv, t, seed).min(1.0)).powf(sharp);
     let b = (1.0 - walls(wu * 1.6 + 7.3, wv * 1.6 - 2.1, t * 1.3, seed ^ 0x77).min(1.0)).powf(sharp);
-    (a * 0.6 + b * 0.4 + a * b * 1.5).min(2.0)
+    let mut sum = a * 0.6 + b * 0.4 + a * b * 1.5;
+    if detail > 0.0 {
+        let c = (1.0 - walls(wu * 2.9 - 3.1, wv * 2.9 + 5.7, t * 1.7, seed ^ 0x3c5).min(1.0)).powf(sharp);
+        sum += detail * c * (0.25 + 0.75 * a.max(b));
+    }
+    sum.min(2.0)
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    majestic_core::finish::light(frame, p, time, PARAMS, draw)
+}
+
+fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
@@ -95,14 +118,23 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let col = p.color("color");
     let seed = fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32;
     let only = p.e("output") == 1;
+    let centre = [w as f64 * 0.5, h as f64 * 0.5];
+    let moved = p.point("shift", [w as f64, h as f64]);
+    let off = [0, 1].map(|i| if moved[i].is_finite() { (moved[i] - centre[i]) as f32 } else { 0.0 });
+    let wobble = (fin(p.f("wobble"), 25.0).clamp(0.0, 200.0) / 100.0) as f32;
+    let detail = (fin(p.f("complexity"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
+    let dark = p.color("darkColor");
+    let dark = [dark[0].max(0.0), dark[1].max(0.0), dark[2].max(0.0)];
     // The net is smooth at the pixel scale: worked out every few pixels and interpolated.
     let field = majestic_core::fill::coarse_field(w, h, majestic_core::fill::grid_step(size / (4.0 * sharp.sqrt())), |x, y| {
-        [caustic(x / size, y / size, t, sharp, seed), 0.0, 0.0, 0.0]
+        [net((x - off[0]) / size, (y - off[1]) / size, t, sharp, seed, wobble, detail), 0.0, 0.0, 0.0]
     });
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (i, px) in band.iter_mut().enumerate() {
             let v = field.get(y0 * w + i).map_or(0.0, |f| f[0]) * k;
-            let l = [v * col[0], v * col[1], v * col[2]];
+            // Dark Color fills where the net is dim.
+            let under = (1.0 - field.get(y0 * w + i).map_or(0.0, |f| f[0])).max(0.0) * k;
+            let l = [0, 1, 2].map(|c| v * col[c] + under * dark[c]);
             let a = l[0].max(l[1]).max(l[2]).clamp(0.0, 1.0);
             if only {
                 *px = [l[0], l[1], l[2], a];

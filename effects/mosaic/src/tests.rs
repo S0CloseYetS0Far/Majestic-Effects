@@ -26,7 +26,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Mosaic");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 1 + 1 + 2 + 1 + 1 + 4 + 1 + 6);
+    assert_eq!(flat_len(PARAMS), 1 + 1 + 2 + 1 + 1 + 4 + 1 + 6 + 8 + 4);
 }
 
 #[test]
@@ -89,4 +89,33 @@ fn roman_tiles_have_grout_lines_and_lit_bevels() {
     assert!(grout > 300 && grout < 5000, "{grout}");
     // Lit and shaded bevels: some tile pixels brighter, some darker than the picture.
     assert!(o.data.iter().any(|p| p[0] > 0.65) && o.data.iter().any(|p| p[0] > 0.1 && p[0] < 0.55));
+}
+
+#[test]
+fn turned_stretched_soft_and_lens_controls() {
+    let img = gradient(64, 48);
+    let size: (&str, &[f64]) = ("size", &[12.0]);
+    let base = run(&img, &[size]);
+    for extra in [("relHeight", 200.0), ("gridAngle", 30.0), ("softness", 80.0)] {
+        for mode in 0..5 {
+            let m: &[f64] = &[mode as f64];
+            let o = run(&img, &[size, ("mode", m), (extra.0, &[extra.1])]);
+            assert_ne!(o, run(&img, &[size, ("mode", m)]), "{extra:?} {mode}");
+            assert!(o.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
+        }
+    }
+    // Twice as tall: a column is flat for 24 px.
+    let tall = run(&img, &[size, ("relHeight", &[200.0]), ("origin", &[0.0, 0.0])]);
+    assert!((1..24).all(|y| (tall.data[y * 64 + 3][1] - tall.data[3][1]).abs() < 1e-5));
+    assert_ne!(run(&img, &[size, ("smooth", &[20.0])]), base);
+    let fly: (&str, &[f64]) = ("mode", &[2.0]);
+    for extra in [("lensTurn", 90.0), ("distance", 2.0), ("wrap", 1.0), ("wrap", 2.0)] {
+        assert_ne!(run(&img, &[size, fly, (extra.0, &[extra.1])]), run(&img, &[size, fly]), "{extra:?}");
+    }
+    let circles: (&str, &[f64]) = ("mode", &[4.0]);
+    let none = run(&img, &[size, circles, ("circle", &[0.0])]);
+    assert!(none.data[20 * 64 + 20][0] < 0.05);
+    for (w, h) in [(1, 1), (1, 40)] {
+        run(&gradient(w, h), &[("gridAngle", &[45.0]), ("relHeight", &[5.0]), ("size", &[2.0]), ("origin", &[1e30, -1e30])]);
+    }
 }

@@ -18,6 +18,10 @@
 //!   outward from the centre (top row at the centre, bottom row at *Cell Size* px), the look of
 //!   a picture seen in a cylindrical mirror. *Source* shifts what is wrapped, *Rotation* spins it.
 //!
+//! *Rotate Mirrors* turns the mirrors alone, *Rotation* and *Inside Spin* what is inside them;
+//! *Picture Zoom*, *Inside Shift* and *Stretch* place it, *Kaleidoscope Amount* goes from the
+//! untouched picture (0 %) to the full fold, and *Edges* can tile or reflect the picture.
+//!
 //! The folded point `f` (in cell units) reads the picture at `Source + R(Rotation)·f·Size`:
 //! move *Source* to choose what is reflected, animate *Rotation* to spin it.
 
@@ -33,7 +37,7 @@
 
 use majestic_core::fast::{atan2_turns, sin_turns};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider};
-use majestic_core::sample::{Edge, Padded};
+use majestic_core::sample::{Edge, Padded, Wrap};
 use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const MODES: &[&str] = &["Radial", "Triangles", "Squares", "Diamonds", "Octagons", "Polar Wrap"];
@@ -45,7 +49,15 @@ pub const PARAMS: &[ParamDef] = &[
     slider("segments", "Segments (Radial)", 6.0, 2.0, 64.0, 2.0, 24.0, 0),
     slider("size", "Cell Size", 200.0, 2.0, 20_000.0, 10.0, 1000.0, 1),
     angle("rotation", "Rotation", 0.0),
-    popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels"], 1),
+    popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels", "Tile", "Reflect"], 3),
+    angle("mirrorRotation", "Rotate Mirrors", 0.0),
+    slider("spin", "Inside Spin (degrees/s)", 0.0, -3600.0, 3600.0, -180.0, 180.0, 1),
+    slider("zoom", "Picture Zoom %", 100.0, 1.0, 10_000.0, 25.0, 400.0, 1),
+    slider("shiftX", "Inside Shift X", 0.0, -100_000.0, 100_000.0, -1000.0, 1000.0, 1),
+    slider("shiftY", "Inside Shift Y", 0.0, -100_000.0, 100_000.0, -1000.0, 1000.0, 1),
+    slider("stretchX", "Stretch X %", 100.0, 10.0, 1000.0, 25.0, 400.0, 0),
+    slider("stretchY", "Stretch Y %", 100.0, 10.0, 1000.0, 25.0, 400.0, 0),
+    slider("amount", "Kaleidoscope Amount %", 100.0, 0.0, 400.0, 0.0, 200.0, 1),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -100,6 +112,7 @@ pub fn fold_triangle(p: [f32; 2]) -> [f32; 2] {
 }
 
 /// The folded position, in cell units, of offset `d` (buffer pixels from Center).
+#[inline(always)]
 pub fn folded(mode: usize, d: [f32; 2], size: f32, segments: f32) -> [f32; 2] {
     let u = [d[0] / size, d[1] / size];
     match mode {
@@ -133,7 +146,7 @@ pub fn folded(mode: usize, d: [f32; 2], size: f32, segments: f32) -> [f32; 2] {
     }
 }
 
-pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
+pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
@@ -148,27 +161,46 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let mode = p.e("mode");
     let c = p.point("center", [w as f64, h as f64]);
     let src_pt = p.point("source", [w as f64, h as f64]);
-    let rot = (fin(p.f("rotation"), 0.0) / 360.0) as f32;
+    let t = fin(time, 0.0);
+    let spin = fin(p.f("spin"), 0.0).clamp(-3600.0, 3600.0) * t;
+    let rot = ((fin(p.f("rotation"), 0.0) + spin) / 360.0).rem_euclid(1.0) as f32;
     let (sn, cs) = (sin_turns(rot), sin_turns(rot + 0.25));
-    let (cx, cy, sx, sy) = (c[0] as f32, c[1] as f32, src_pt[0] as f32, src_pt[1] as f32);
+    let (cx, cy, mut sx, mut sy) = (c[0] as f32, c[1] as f32, src_pt[0] as f32, src_pt[1] as f32);
+    let shift = |id: &str| (fin(p.f(id), 0.0).clamp(-1e5, 1e5) * s) as f32;
+    sx += shift("shiftX");
+    sy += shift("shiftY");
+    let pct = |id: &str, lo: f64, hi: f64| (fin(p.f(id), 100.0).clamp(lo, hi) / 100.0) as f32;
+    let zoom = pct("zoom", 1.0, 10_000.0);
+    let stretch = [pct("stretchX", 10.0, 1000.0), pct("stretchY", 10.0, 1000.0)];
+    let amount = pct("amount", 0.0, 400.0);
+    let turn = (fin(p.f("mirrorRotation"), 0.0) / 360.0).rem_euclid(1.0) as f32;
+    let (ms, mc) = (sin_turns(turn), sin_turns(turn + 0.25));
     // Radial works in pixels (cell = 1 px), the tilings in cells.
     let unit = if mode == 0 { 1.0 } else { size };
-    let edge = if p.e("edges") == 1 { Edge::Repeat } else { Edge::Transparent };
+    let edges = p.e("edges");
+    let edge = if edges == 0 { Edge::Transparent } else { Edge::Repeat };
+    let wrap = match edges {
+        2 => Wrap::Tile,
+        3 => Wrap::Reflect,
+        _ => Wrap::No,
+    };
     let src = Padded::of(w, h, frame.pixels, edge);
-    if mode == 5 {
-        let (wf, hf) = (w as f32, h as f32);
-        let seg = 1.0 / segments;
+    let (wf, hf) = (w as f32, h as f32);
+    let seg = 1.0 / segments;
+    let shaped = turn != 0.0 || stretch != [1.0, 1.0];
+    let inside = |q: f32, n: f32| if wrap == Wrap::No || (q >= 0.0 && q <= n) { q } else { wrap.fold(q, n) };
+    // The plain folds on their own: nothing but the kaleidoscope (and the wrap) per pixel.
+    if mode != 5 && !shaped && zoom == 1.0 && amount == 1.0 {
         majestic_core::par::rows(frame.pixels, w, |y0, band| {
             for (i, px) in band.iter_mut().enumerate() {
-                let (dx, dy) = ((i % w) as f32 + 0.5 - cx, (y0 + i / w) as f32 + 0.5 - cy);
-                let ang = (atan2_turns(dy, dx) - rot).rem_euclid(1.0);
-                let k = (ang / seg).floor();
-                let mut a = (ang - k * seg) / seg;
-                if (k as i64) % 2 == 1 {
-                    a = 1.0 - a;
+                let (x, y) = ((i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
+                let f = folded(mode, [x - cx, y - cy], unit, segments);
+                let (fx, fy) = (f[0] * unit, f[1] * unit);
+                let (mut qx, mut qy) = (sx + fx * cs - fy * sn, sy + fx * sn + fy * cs);
+                if wrap != Wrap::No && !(qx >= 0.0 && qx <= wf && qy >= 0.0 && qy <= hf) {
+                    (qx, qy) = (wrap.fold(qx, wf), wrap.fold(qy, hf));
                 }
-                let r = (dx * dx + dy * dy).sqrt();
-                *px = src.at(sx - wf / 2.0 + a * wf, sy - hf / 2.0 + r / size * hf);
+                *px = src.at(qx, qy);
             }
         });
         return Ok(());
@@ -176,9 +208,35 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (i, px) in band.iter_mut().enumerate() {
             let (x, y) = ((i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
-            let f = folded(mode, [x - cx, y - cy], unit, segments);
-            let (fx, fy) = (f[0] * unit, f[1] * unit);
-            *px = src.at(sx + fx * cs - fy * sn, sy + fx * sn + fy * cs);
+            let (mut dx, mut dy) = (x - cx, y - cy);
+            if shaped {
+                (dx, dy) = ((dx * mc + dy * ms) / stretch[0], (-dx * ms + dy * mc) / stretch[1]);
+            }
+            // The read point, relative to the source point.
+            let (mut ox, mut oy) = if mode == 5 {
+                let ang = (atan2_turns(dy, dx) - rot).rem_euclid(1.0);
+                let k = (ang / seg).floor();
+                let mut a = (ang - k * seg) / seg;
+                if (k as i64) % 2 == 1 {
+                    a = 1.0 - a;
+                }
+                let r = (dx * dx + dy * dy).sqrt();
+                (a * wf - wf / 2.0, r / size * hf - hf / 2.0)
+            } else {
+                let f = folded(mode, [dx, dy], unit, segments);
+                let (mut fx, mut fy) = (f[0] * unit, f[1] * unit);
+                if shaped {
+                    let (ax, ay) = (fx * stretch[0], fy * stretch[1]);
+                    (fx, fy) = (ax * mc - ay * ms, ax * ms + ay * mc);
+                }
+                (fx * cs - fy * sn, fx * sn + fy * cs)
+            };
+            (ox, oy) = (ox / zoom, oy / zoom);
+            let (mut qx, mut qy) = (sx + ox, sy + oy);
+            if amount != 1.0 {
+                (qx, qy) = (x + (qx - x) * amount, y + (qy - y) * amount);
+            }
+            *px = src.at(inside(qx, wf), inside(qy, hf));
         }
     });
     Ok(())

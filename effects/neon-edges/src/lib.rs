@@ -40,16 +40,15 @@
 // Tests may unwrap and panic: a failing test is supposed to stop.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::finish::{ADD_FIRST, LIGHT};
 use majestic_core::color::{Blend, LUMA_709, blend, light_alpha, unpremultiply};
 use majestic_core::fast;
-use majestic_core::glow::{glow, layer_sigmas, layer_weights, levels};
-use majestic_core::params::{
-    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, popup, slider,
-};
+use majestic_core::glow::{Plan, WIDTHS, layer_sigmas, layer_weights};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, join, popup, slider};
 use majestic_core::pyramid::{down2, up2_row};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS};
 
-pub const PARAMS: &[ParamDef] = &[
+const OWN: &[ParamDef] = &[
     popup("from", "Edges From", &["Luminance", "Alpha (Shape)"], 0),
     slider(
         "threshold",
@@ -70,8 +69,11 @@ pub const PARAMS: &[ParamDef] = &[
     slider("radius", "Glow Radius", 40.0, 0.0, 1000.0, 0.0, 300.0, 1),
     slider("glow", "Glow Intensity", 1.5, 0.0, 20.0, 0.0, 5.0, 2),
     slider("background", "Background", 100.0, 0.0, 100.0, 0.0, 100.0, 1),
-    popup("blend", "Blend Mode", &["Add", "Screen"], 0),
+    popup("blend", "Blend Mode", ADD_FIRST, 0),
+    popup("output", "Output", &["Composite", "Edges and Glow Only", "Edges Only"], 0),
+    slider("smooth", "Edges Smooth", 0.0, 0.0, 500.0, 0.0, 50.0, 1),
 ];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + WIDTHS.len() + LIGHT.len() }>(&[OWN, WIDTHS, LIGHT]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.neonedges",
@@ -209,7 +211,19 @@ pub fn edge_light(
     out
 }
 
-pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
+pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    // The Background control is the shared Source Brightness by its older name.
+    let mut flat = p.flat_with("sourceBright", p.f("sourceBright") * p.f("background") / 100.0);
+    // "Edges Only" is "Edges and Glow Only" without the glow (the shared controls know the
+    // latter as the light alone, and would otherwise bring the glow back).
+    if p.e("output") == 2 {
+        flat = p.with_flat(&flat).flat_with("glow", 0.0);
+        flat = p.with_flat(&flat).flat_with("output", 1.0);
+    }
+    majestic_core::finish::light(frame, &p.with_flat(&flat), time, PARAMS, draw)
+}
+
+fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
@@ -218,8 +232,8 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         return Ok(());
     }
     let core = p.f("core") as f32;
+    let only = p.e("output") > 0;
     let glow_k = p.f("glow") as f32;
-    let bg = (p.f("background") / 100.0) as f32;
     let neon = if p.e("colorFrom") == 1 {
         None
     } else {
@@ -227,8 +241,14 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         Some([c[0], c[1], c[2]])
     };
     let step = (p.f("width") * 0.5 * frame.scale) as f32;
+    let soft = p.f("smooth") * frame.scale / 3.0;
+    let smooth = (soft > 0.1).then(|| {
+        let mut img = Image::from_pixels(w, h, frame.pixels);
+        majestic_core::blur::gaussian(&mut img, soft, soft);
+        img
+    });
     let lines = edge_light(
-        frame.pixels,
+        smooth.as_ref().map_or(&*frame.pixels, |s| &s.data),
         w,
         h,
         p.e("from") == 1,
@@ -240,16 +260,16 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     // The glow of the lines, on the pyramid (see M_BloomGlow).
     let sigmas = layer_sigmas(p.f("radius") * frame.scale, GLOW_LAYERS);
     let weights = layer_weights(GLOW_LAYERS, 1.0);
-    let lv = levels(&sigmas, w, h);
+    let plan = Plan::with_widths(&sigmas, &weights, p, w, h);
     let with_glow = glow_k > 0.0 && sigmas.iter().any(|s| *s > 0.0);
-    let base_level = u32::from(lv.iter().all(|l| *l >= 1));
+    let base_level = plan.base_level();
     let halo = if with_glow {
         let base = if base_level == 1 {
             down2(&lines)
         } else {
             Image { width: w, height: h, data: majestic_core::par::to_vec(&lines.data) }
         };
-        Some(glow(base, base_level, &sigmas, &weights, &lv))
+        Some(plan.glow(base, base_level))
     } else {
         None
     };
@@ -286,8 +306,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                     e[2] * core + g[2] * glow_k,
                 ];
                 let light = [rgb[0], rgb[1], rgb[2], light_alpha(rgb)];
-                let under = [o[0] * bg, o[1] * bg, o[2] * bg, o[3]];
-                *o = blend(under, light, mode);
+                *o = if only { light } else { blend(*o, light, mode) };
             }
         }
     });

@@ -30,6 +30,7 @@ pub const PARAMS: &[ParamDef] = &[
     slider("softness", "Softness", 12.0, 0.0, 1000.0, 0.0, 100.0, 1),
     slider("spread", "Spread %", 0.0, 0.0, 1000.0, 0.0, 300.0, 0),
     checkbox("only", "Shadow Only", false),
+    slider("layerOpacity", "Layer Opacity %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -53,7 +54,8 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let c = p.color("color");
     let opacity = (fin(p.f("opacity"), 60.0).clamp(0.0, 100.0) / 100.0) as f32 * c[3];
     let only = p.b("only");
-    if w == 0 || h == 0 || (opacity <= 0.0 && !only) {
+    let layer = (fin(p.f("layerOpacity"), 100.0).clamp(0.0, 100.0) / 100.0) as f32;
+    if w == 0 || h == 0 || (opacity <= 0.0 && !only && layer >= 1.0) {
         return Ok(());
     }
     let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale } else { 1.0 };
@@ -84,9 +86,10 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         if only {
             *px = shadow_px;
         } else {
+            // The shadow stays under the layer's full shape as the layer fades.
             let k = 1.0 - px[3];
             for j in 0..4 {
-                px[j] += shadow_px[j] * k;
+                px[j] = px[j] * layer + shadow_px[j] * (1.0 - (1.0 - k) * layer);
             }
         }
     });

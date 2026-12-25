@@ -30,6 +30,13 @@
 //!    `c' = c·(1 + |a|·v)` (an exposure lift that keeps over-range values in 32 bpc). Alpha
 //!    is unchanged, so transparent areas stay transparent.
 //!
+//! ## Shape and other uses
+//!
+//! *Width* and *Height* stretch the ellipse, *Rotate* turns it and *Squareness* bends it towards
+//! a rectangle. *Edge Blur* softens the picture where the vignette falls, *Source Brightness*
+//! scales the picture first, and *Combine* lays the vignette's colour over it in other ways or
+//! shows the vignette itself (white where the picture is untouched, or the reverse).
+//!
 //! ## Bounds
 //!
 //! The vignette only changes existing pixels. Apply it to footage, or to an **adjustment
@@ -49,9 +56,9 @@
 use majestic_core::color::unpremultiply;
 use majestic_core::fast;
 use majestic_core::params::{
-    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, point, popup, slider,
+    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, point, popup, slider,
 };
-use majestic_core::{Error, Frame, MAX_PIXELS};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS, pyramid};
 
 pub const PARAMS: &[ParamDef] = &[
     slider("amount", "Amount", 50.0, -100.0, 100.0, -100.0, 100.0, 1),
@@ -62,6 +69,13 @@ pub const PARAMS: &[ParamDef] = &[
     point("center", "Center", [0.5, 0.5]),
     popup("falloff", "Falloff", &["Smooth", "Natural Lens"], 0),
     color("color", "Color", [0.0, 0.0, 0.0, 1.0]),
+    slider("width", "Width %", 100.0, 5.0, 1000.0, 20.0, 300.0, 1),
+    slider("height", "Height %", 100.0, 5.0, 1000.0, 20.0, 300.0, 1),
+    angle("rotate", "Rotate", 0.0),
+    slider("squareness", "Squareness %", 0.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("edgeBlur", "Edge Blur", 0.0, 0.0, 500.0, 0.0, 40.0, 1),
+    slider("sourceBright", "Source Brightness %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    popup("combine", "Combine", &["Composite", "Vignette Only", "Vignette Only Inverted", "Add", "Screen", "Multiply"], 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -128,13 +142,40 @@ impl Falloff {
     }
 }
 
+/// `pixels` blurred by `sigma` px, on a half or quarter size copy when the blur is wide.
+fn blurred(pixels: &[majestic_core::Px], w: usize, h: usize, sigma: f32) -> Image {
+    // Edge pixels repeat, so the frame's border doesn't turn transparent.
+    let gauss = |img: Image, s: f32| majestic_core::blur::gaussian_edges(&img, f64::from(s), f64::from(s), majestic_core::sample::Edge::Repeat);
+    if sigma <= 2.0 || w < 4 || h < 4 {
+        return gauss(Image::from_pixels(w, h, pixels), sigma);
+    }
+    let half = pyramid::down2_map(pixels, w, h, |p| p);
+    if sigma <= 8.0 {
+        return pyramid::up2(&gauss(half, sigma / 2.0), w, h);
+    }
+    let quarter = gauss(pyramid::down2_smooth(&half), sigma / 4.0);
+    pyramid::up2(&pyramid::up2(&quarter, half.width, half.height), w, h)
+}
+
 pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
     }
     let amount = (p.f("amount") / 100.0) as f32;
-    if amount == 0.0 || w == 0 || h == 0 {
+    let num = |id: &str, fb: f64, lo: f64, hi: f64| {
+        let v = p.f(id);
+        (if v.is_finite() { v.clamp(lo, hi) } else { fb }) as f32
+    };
+    let (sw, sh) = (num("width", 100.0, 5.0, 1000.0) / 100.0, num("height", 100.0, 5.0, 1000.0) / 100.0);
+    let turn = num("rotate", 0.0, -1e6, 1e6);
+    let square = num("squareness", 0.0, 0.0, 100.0) / 100.0;
+    let scale = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale as f32 } else { 1.0 };
+    let blur = num("edgeBlur", 0.0, 0.0, 500.0) * scale;
+    let bright = num("sourceBright", 100.0, 0.0, 1000.0) / 100.0;
+    let combine = p.e("combine");
+    let idle = amount == 0.0 && blur <= 0.05 && bright == 1.0 && combine == 0;
+    if idle || w == 0 || h == 0 {
         return Ok(());
     }
     let (wf, hf) = (w as f64, h as f64);
@@ -150,6 +191,46 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     );
     let tint = p.color("color");
     let (inv_x, inv_y) = ((1.0 / sx) as f32, (1.0 / sy) as f32);
+    if sw != 1.0 || sh != 1.0 || turn % 360.0 != 0.0 || square != 0.0 || blur > 0.05 || bright != 1.0 || combine != 0 {
+        let (sn, cs) = turn.to_radians().sin_cos();
+        let soft = (blur > 0.05).then(|| blurred(frame.pixels, w, h, blur));
+        let (ix, iy) = (inv_x / sw, inv_y / sh);
+        majestic_core::par::each(frame.pixels, |i, o| {
+            let dx = ((i % w) as f64 + 0.5 - c[0]) as f32;
+            let dy = ((i / w) as f64 + 0.5 - c[1]) as f32;
+            let (x, y) = ((dx * cs + dy * sn) * ix, (dy * cs - dx * sn) * iy);
+            let mut e = (x * x + y * y).sqrt();
+            if square > 0.0 {
+                // The rectangle through the same corners.
+                e += (x.abs().max(y.abs()) * std::f32::consts::SQRT_2 - e) * square;
+            }
+            let v = curve.at(e);
+            let mut q = *o;
+            if let Some(b) = soft.as_ref().and_then(|b| b.data.get(i)) {
+                for k in 0..4 {
+                    q[k] += (b[k] - q[k]) * v;
+                }
+            }
+            let a = q[3];
+            if a <= 0.0 {
+                *o = q;
+                return;
+            }
+            let s = unpremultiply(q).map(|v| v * bright);
+            let t = amount.abs() * v;
+            let out: [f32; 3] = std::array::from_fn(|k| match combine {
+                1 => (1.0 - t).max(0.0),
+                2 => t,
+                3 => s[k] + tint[k] * t,
+                4 => s[k] + tint[k] * t * (1.0 - s[k]).max(0.0),
+                5 => s[k] * (1.0 - t * (1.0 - tint[k])),
+                _ if amount > 0.0 => s[k] + (tint[k] - s[k]) * t,
+                _ => s[k] * (1.0 + t),
+            });
+            *o = [out[0] * a, out[1] * a, out[2] * a, a];
+        });
+        return Ok(());
+    }
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (y, row) in band
             .chunks_exact_mut(w)

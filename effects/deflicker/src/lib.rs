@@ -11,6 +11,10 @@
 //! * **Match Layer**: the frame's brightness follows a *Match Layer* (adds its flicker): the gain
 //!   is the Match Layer's average brightness over *Match Level* (at that level, unchanged).
 //!
+//! * **Hold Level**: every frame is brought to *Match Level* (with *Per Channel*, to *Hold
+//!   Color*), without looking at other frames: flat brightness even over a slow fade.
+//!
+//! *Area Top Left* and *Area Bottom Right* are the rectangle the averages are measured in.
 //! *Measure Matte* (optional, a layer: its alpha or luminance, *Invert Matte*) limits where the
 //! averages are measured: the flickering wall, not the actor walking past it. In Match Layer mode
 //! it limits the Match Layer's area.
@@ -30,12 +34,12 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use majestic_core::color::LUMA_709;
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, layer, popup, slider};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, color, layer, point, popup, slider};
 use majestic_core::time::TimeHost;
 use majestic_core::{Error, Frame, MAX_PIXELS, Px, par};
 
 pub const PARAMS: &[ParamDef] = &[
-    popup("mode", "Mode", &["Remove", "Match", "Match Layer"], 0),
+    popup("mode", "Mode", &["Remove", "Match", "Match Layer", "Hold Level"], 0),
     slider("frames", "Frames (each side)", 3.0, 1.0, 15.0, 1.0, 15.0, 0),
     slider("matchTo", "Match To (seconds)", 0.0, -100_000.0, 100_000.0, 0.0, 60.0, 3),
     checkbox("perChannel", "Per Channel", false),
@@ -46,6 +50,9 @@ pub const PARAMS: &[ParamDef] = &[
     checkbox("invertMatte", "Invert Matte", false),
     layer("matchLayer", "Match Layer"),
     slider("matchLevel", "Match Level %", 50.0, 0.1, 100.0, 1.0, 100.0, 1),
+    point("areaMin", "Area Top Left", [0.0, 0.0]),
+    point("areaMax", "Area Bottom Right", [1.0, 1.0]),
+    color("holdColor", "Hold Color", [0.5, 0.5, 0.5, 1.0]),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -109,18 +116,28 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     let use_luma = p.e("matteUse") == 1;
     let invert = p.b("invertMatte");
     let has_matte = p.layer("matte").is_some();
+    // The measured rectangle, when it isn't the whole frame.
+    let (lo, hi) = (p.point("areaMin", [w as f64, h as f64]), p.point("areaMax", [w as f64, h as f64]));
+    let (x0, x1) = (lo[0].min(hi[0]), lo[0].max(hi[0]));
+    let (y0, y1) = (lo[1].min(hi[1]), lo[1].max(hi[1]));
+    let whole = !(x0 > 0.0 || y0 > 0.0 || x1 < w as f64 || y1 < h as f64);
+    let inside = move |i: usize| {
+        let (x, y) = ((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
+        x >= x0 && x <= x1 && y >= y0 && y <= y1
+    };
     let matte_at = |host: &mut dyn TimeHost, t: f64| -> Option<Vec<f32>> {
         if !has_matte {
-            return None;
+            return (!whole).then(|| par::map(n, |i| if inside(i) { 1.0 } else { 0.0 }));
         }
         let m = host.layer_at("matte", t).filter(|v| v.len() == n)?;
         Some(par::map(m.len(), |i| {
             let q = m[i];
             let v = if use_luma { (LUMA_709[0] * q[0] + LUMA_709[1] * q[1] + LUMA_709[2] * q[2]).clamp(0.0, 1.0) } else { q[3].clamp(0.0, 1.0) };
-            if invert { 1.0 - v } else { v }
+            let v = if invert { 1.0 - v } else { v };
+            if whole || inside(i) { v } else { 0.0 }
         }))
     };
-    let mode = p.e("mode").min(2);
+    let mode = p.e("mode").min(3);
     if mode == 2 {
         if p.layer("matchLayer").is_none() {
             return Err(Error::Message("pick a Match Layer (Match Layer mode copies its flicker)"));
@@ -137,7 +154,15 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     }
     let mt = matte_at(host, time);
     let here = weighted_means(frame.pixels, w, mt.as_deref());
-    let target = if mode == 1 {
+    let target = if mode == 3 {
+        if p.b("perChannel") {
+            let c = p.color("holdColor").map(f64::from);
+            [c[0], c[1], c[2], here[3]]
+        } else {
+            let level = fin(p.f("matchLevel"), 50.0).clamp(0.1, 100.0) / 100.0;
+            [level; 4]
+        }
+    } else if mode == 1 {
         let t = fin(p.f("matchTo"), 0.0);
         match host.frame_at(t).filter(|v| v.len() == n) {
             Some(f) => {

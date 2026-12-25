@@ -37,8 +37,8 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_BlowoutFade");
     assert_eq!(v["category"], "Majestic VFX");
-    // 9 one-value parameters and a colour.
-    assert_eq!(flat_len(PARAMS), 12 + 4);
+    // 12 one-value parameters and a colour; then 10 more and a second colour.
+    assert_eq!(flat_len(PARAMS), 12 + 4 + 10 + 4);
 }
 
 #[test]
@@ -367,4 +367,35 @@ fn iris_defocus_blooms_a_point_into_a_disc_and_ends_exact() {
     let mid = go(50.0);
     assert!(mid.data[32 * w + 35][0] > 0.0, "spread into a disc");
     assert!(go(100.0).data.iter().all(|p| *p == [0.0; 4]));
+}
+
+#[test]
+fn each_later_control_changes_the_transition() {
+    let card = test_card(true);
+    let go = |style: f64, set: &[(&str, &[f64])]| {
+        let mut v = vec![("style", leak(style)), ("progress", leak(55.0))];
+        v.extend_from_slice(set);
+        run(&card, &v)
+    };
+    let sets: [(f64, &str, &[f64]); 11] = [
+        (0.0, "glowThreshold", &[30.0]),
+        (0.0, "glowColor", &[0.0, 0.0, 1.0, 1.0]),
+        (0.0, "widthX", &[300.0]),
+        (0.0, "widthY", &[20.0]),
+        (0.0, "widthRed", &[300.0]),
+        (0.0, "widthGreen", &[10.0]),
+        (0.0, "widthBlue", &[300.0]),
+        (1.0, "blurHeight", &[10.0]),
+        (1.0, "defocusBright", &[200.0]),
+        (3.0, "irisThreshold", &[10.0]),
+        (0.0, "direction", &[1.0]),
+    ];
+    for (style, id, v) in sets {
+        assert_ne!(go(style, &[(id, v)]), go(style, &[]), "{id} did nothing");
+    }
+    assert_eq!(run(&card, &[("direction", &[1.0]), ("progress", &[100.0])]), card);
+    assert!(run(&card, &[("direction", &[1.0]), ("progress", &[0.0])]).data.iter().all(|p| *p == [0.0; 4]));
+    for (w, h) in [(0, 0), (1, 1), (1, 9)] {
+        run(&Image::new(w, h), &[("progress", &[60.0]), ("style", &[2.0]), ("widthX", &[0.0]), ("blurHeight", &[1000.0])]);
+    }
 }

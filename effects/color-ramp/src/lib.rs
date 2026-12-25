@@ -47,9 +47,10 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use majestic_core::fast;
-use majestic_core::fill::{COMPOSITE_OPTIONS, Composite, LSB_8, composite, tpdf};
+use majestic_core::fill::{Composite, LSB_8, MODES, combine, composite, tpdf};
+use majestic_core::finish::hue_sat;
 use majestic_core::params::{
-    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, color, point, popup, slider,
+    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, point, popup, slider,
 };
 use majestic_core::{Error, Frame, MAX_PIXELS};
 
@@ -75,8 +76,17 @@ pub const PARAMS: &[ParamDef] = &[
     ),
     // Percent of one 8-bit step.
     slider("dither", "Dither", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
-    popup("composite", "Composite", COMPOSITE_OPTIONS, 0),
+    popup("composite", "Composite", MODES, 0),
     slider("opacity", "Opacity", 100.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("inner", "Inner Radius %", 0.0, 0.0, 99.0, 0.0, 99.0, 1),
+    slider("relWidth", "Relative Width %", 100.0, 1.0, 1000.0, 10.0, 400.0, 0),
+    checkbox("swapColors", "Swap Colors", false),
+    slider("brightness", "Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("darks", "Offset Darks %", 0.0, -800.0, 200.0, -100.0, 100.0, 1),
+    slider("saturation", "Saturation %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
+    angle("hue", "Hue Shift", 0.0),
+    slider("noise", "Grain %", 0.0, 0.0, 400.0, 0.0, 100.0, 1),
+    slider("bgBrightness", "Background Brightness %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -231,15 +241,68 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     } else {
         None
     };
+    let fin = |id: &str, fb: f64, lo: f64, hi: f64| {
+        let v = p.f(id);
+        if v.is_finite() { v.clamp(lo, hi) as f32 } else { fb as f32 }
+    };
+    let gain = fin("brightness", 100.0, 0.0, 1000.0) / 100.0;
+    let lift = fin("darks", 0.0, -800.0, 200.0) / 100.0;
+    let sat = fin("saturation", 100.0, 0.0, 800.0) / 100.0;
+    let hue = fin("hue", 0.0, -1e6, 1e6);
+    let turned = (sat != 1.0 || hue != 0.0).then(|| hue_sat(f64::from(hue), sat));
+    // Grading the stops grades the whole ramp.
+    let graded = |mut c: [f32; 4]| {
+        if let Some(m) = &turned {
+            let v = [c[0], c[1], c[2]];
+            for i in 0..3 {
+                c[i] = (m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2]).max(0.0);
+            }
+        }
+        if gain != 1.0 || lift != 0.0 {
+            for v in c.iter_mut().take(3) {
+                *v = (*v * gain + lift * (1.0 - *v).max(0.0)).max(0.0);
+            }
+        }
+        c
+    };
+    let (mut first, mut last) = (graded(p.color("startColor")), graded(p.color("endColor")));
+    if p.b("swapColors") {
+        std::mem::swap(&mut first, &mut last);
+    }
+    let middle = middle.map(|(c, at)| (graded(c), at));
+    let inner = fin("inner", 0.0, 0.0, 99.0) / 100.0;
+    let rel = fin("relWidth", 100.0, 1.0, 1000.0) / 100.0;
+    let noise = fin("noise", 0.0, 0.0, 400.0) / 100.0;
+    let under = fin("bgBrightness", 100.0, 0.0, 1000.0) / 100.0;
     let ramp = Ramp::new(
-        p.color("startColor"),
+        first,
         middle,
-        p.color("endColor"),
+        last,
         p.e("interpolation") == 1,
     );
     let dither = (p.f("dither") / 100.0) as f32 * LSB_8;
-    let mode = Composite::from_index(p.e("composite"));
+    let mode = p.e("composite").min(MODES.len() - 1);
 
+    // None of inner radius, relative width, noise or the new modes: the short loop.
+    if inner == 0.0 && rel == 1.0 && noise == 0.0 && mode < 5 && under == 1.0 {
+        let mode = Composite::from_index(mode);
+        majestic_core::par::rows(frame.pixels, w, |y0, band| {
+            for (y, row) in band.chunks_exact_mut(w).enumerate().map(|(i, r)| (y0 + i, r)) {
+                let dy = (y as f64 + 0.5 - a[1]) as f32;
+                for (x, o) in row.iter_mut().enumerate() {
+                    let dx = (x as f64 + 0.5 - a[0]) as f32;
+                    let t = wrap(position(shape, [dx, dy], e, inv, e_turns) - offset, repeat);
+                    let c = ramp.at(t);
+                    // Back to straight colour for compositing, plus dither.
+                    let ia = if c[3] > 0.0 { 1.0 / c[3] } else { 0.0 };
+                    let n = if dither > 0.0 { tpdf(x as u32, y as u32, 0x2545_f491) * dither } else { 0.0 };
+                    let g = [c[0] * ia + n, c[1] * ia + n, c[2] * ia + n, c[3]];
+                    *o = composite(*o, g, mode, opacity);
+                }
+            }
+        });
+        return Ok(());
+    }
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (y, row) in band
             .chunks_exact_mut(w)
@@ -249,7 +312,17 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             let dy = (y as f64 + 0.5 - a[1]) as f32;
             for (x, o) in row.iter_mut().enumerate() {
                 let dx = (x as f64 + 0.5 - a[0]) as f32;
-                let t = wrap(position(shape, [dx, dy], e, inv, e_turns) - offset, repeat);
+                let mut d = [dx, dy];
+                // Relative Width stretches Radial and Diamond across the start-to-end line.
+                if rel != 1.0 && matches!(shape, Shape::Radial | Shape::Diamond) {
+                    let along = (d[0] * e[0] + d[1] * e[1]) * inv;
+                    d = [e[0] * along + (d[0] - e[0] * along) / rel, e[1] * along + (d[1] - e[1] * along) / rel];
+                }
+                let mut at = position(shape, d, e, inv, e_turns);
+                if inner != 0.0 {
+                    at = (at - inner) / (1.0 - inner);
+                }
+                let t = wrap(at - offset, repeat);
                 let c = ramp.at(t);
                 // Back to straight colour for compositing, plus dither.
                 let ia = if c[3] > 0.0 { 1.0 / c[3] } else { 0.0 };
@@ -258,8 +331,12 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 } else {
                     0.0
                 };
-                let g = [c[0] * ia + n, c[1] * ia + n, c[2] * ia + n, c[3]];
-                *o = composite(*o, g, mode, opacity);
+                let mut g = [c[0] * ia + n, c[1] * ia + n, c[2] * ia + n, c[3]];
+                if noise > 0.0 {
+                    let grain = tpdf(x as u32, y as u32, 0x7a3c_11d9) * noise * 0.25;
+                    g = [g[0] + grain, g[1] + grain, g[2] + grain, g[3]];
+                }
+                *o = combine(*o, g, mode, opacity, under);
             }
         }
     });

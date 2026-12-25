@@ -51,7 +51,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_SpeedBlur");
     assert_eq!(v["category"], "Majestic VFX");
     // 8 one-value parameters and one point.
-    assert_eq!(flat_len(PARAMS), 10);
+    assert_eq!(flat_len(PARAMS), 35);
 }
 
 #[test]
@@ -524,3 +524,94 @@ const GOLDEN: &[(&str, &str)] = &[
         "090716a50e091dd6170f23e0261b2eea1c0d23f31d0a21fb200a21fa22091fed23091de023081bce0f030b54000000010d0923e1140d2aff9b96a2ffa9a3adff3e3048ff1e0a28ff2b0b26ff82111bff7b101cff2c0a27fe1806148a010001070d0a2bf13f3957ffeae9edfff7f7f8ff564a64ff1e0a2eff2a0b2cffe41811fff1190fff3e0c2bff1906198e000000020e0a34fc221c44ff918da2ff918aa0ff1f0f39ff1e0a34ff230a33ff971220ffa0131fff360b32ff19061c8c000000000e0a3afc141b3cff1f2043ff1c133eff1b0b3bff1e0a3bff210a3aff250a3aff2c0b39ff2b0a3aff18051f87000000000d093ae4183e40f4216f44f9257c45fd288546ff298146ff2a7545ff283f43ff270a40ff2a0a40fd1605207d000000000a0734b8111c3acc18473ac8194438c11a3f37be1c4237c01f4938c41e1d38c71f0837c9220838cb11041b5f01000103080529890b0732a50e0835af12083abe16083fcd1a0942d81c0941d61d083ecb1e083ac11e0736b30d03174a00000001",
     ),
 ];
+
+/// The centroid and light of a dot blurred From - To.
+fn moved(set: &[(&str, &[f64])]) -> ([f64; 2], f64) {
+    let mut all: Vec<(&str, &[f64])> = vec![("type", &[3.0]), ("toDist", &[1.0])];
+    all.extend_from_slice(set);
+    let out = run(&dot(101, 101, 70, 50, 2), 1.0, &all);
+    (centroid(&out, 0), total(&out, 0))
+}
+
+#[test]
+fn from_to_moves_the_picture_between_its_two_poses() {
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1.0 && (a[1] - b[1]).abs() < 1.0;
+    let still = moved(&[]);
+    // Half way along a shift, at the end of it (both poses the same), and nearer the To end.
+    assert!(near(moved(&[("toX", &[20.0])]).0, [still.0[0] + 10.0, still.0[1]]));
+    assert!(near(moved(&[("toX", &[20.0]), ("fromX", &[20.0])]).0, [still.0[0] + 20.0, still.0[1]]));
+    assert!(moved(&[("toX", &[20.0]), ("bias", &[90.0])]).0[0] > still.0[0] + 12.0);
+    // A quarter turn clockwise: right to bottom, on average between them.
+    let c = moved(&[("toRotate", &[90.0])]).0;
+    let r = 20.0 * std::f64::consts::FRAC_PI_4.sin() / std::f64::consts::FRAC_PI_4;
+    let d = r * std::f64::consts::FRAC_PI_4.cos();
+    assert!(near(c, [50.0 + d, 50.0 + d]), "{c:?}");
+    // Nearer is larger: from the centre outwards, and more light.
+    let (c, light) = moved(&[("fromDist", &[0.8]), ("toDist", &[0.8])]);
+    assert!(near(c, [50.0 + 20.0 / 0.8, 50.0]) && light > still.1 * 1.4, "{c:?}");
+}
+
+#[test]
+fn reflect_and_tile_bring_the_other_side_in() {
+    // A dot at the right edge, blurred sideways: tiling brings it in on the left.
+    let img = dot(64, 32, 62, 16, 1);
+    let left = |e: f64| {
+        let o = run(&img, 1.0, &[("length", &[20.0]), ("edges", &[e])]);
+        o.data[16 * 64 + 3][0]
+    };
+    assert!(left(2.0) > 0.01 && left(3.0) < 1e-4 && left(0.0) < 1e-4);
+}
+
+#[test]
+fn from_to_keeps_the_picture_that_comes_in_from_outside_the_from_pose() {
+    let solid = Image { width: 64, height: 48, data: vec![[1.0; 4]; 64 * 48] };
+    // From shifted 20 px right, to in place: the left edge is covered for part of the way.
+    let o = run(&solid, 1.0, &[("type", &[3.0]), ("toDist", &[1.0]), ("fromX", &[20.0])]);
+    let a = o.data[24 * 64 + 5][3];
+    assert!((a - 0.275).abs() < 0.05, "covered for 5.5 of the 20 px: {a}");
+    // Reflected edges fill it.
+    let o = run(&solid, 1.0, &[("type", &[3.0]), ("toDist", &[1.0]), ("fromX", &[20.0]), ("edges", &[3.0])]);
+    assert!((o.data[24 * 64 + 5][3] - 1.0).abs() < 1e-3);
+    // A long, barely zooming path stays where a plain shift would put it.
+    let near = moved(&[("toX", &[20.0]), ("toDist", &[1.000001])]);
+    assert!((near.0[0] - moved(&[("toX", &[20.0])]).0[0]).abs() < 0.5, "{near:?}");
+    // Very long and many turns: finite.
+    let o = run(&solid, 1.0, &[("type", &[3.0]), ("toRotate", &[36000.0]), ("toX", &[30000.0]), ("toDist", &[0.01]), ("bias", &[90.0])]);
+    assert!(o.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
+}
+
+#[test]
+fn highlight_streaks_add_light_only_from_bright_things() {
+    let mut img = Image { width: 64, height: 32, data: vec![[0.3, 0.3, 0.3, 1.0]; 64 * 32] };
+    img.data[16 * 64 + 32] = [1.0; 4];
+    let at = |o: &Image, x: usize| o.data[16 * 64 + x][0];
+    let base: &[(&str, &[f64])] = &[("length", &[20.0]), ("direction", &[90.0])];
+    let plain = run(&img, 1.0, base);
+    let added = run(&img, 1.0, &[base, &[("streaks", &[400.0])]].concat());
+    assert!(at(&added, 38) > at(&plain, 38) + 0.01 && (at(&added, 5) - at(&plain, 5)).abs() < 1e-4);
+    let screen = run(&img, 1.0, &[base, &[("streaks", &[400.0]), ("streakMode", &[1.0])]].concat());
+    assert!(at(&screen, 38) > at(&plain, 38) && at(&screen, 38) < at(&added, 38));
+    let sharp = run(&img, 1.0, &[base, &[("streaks", &[100.0]), ("streakOver", &[1.0])]].concat());
+    assert!(at(&sharp, 32) > 0.99 && at(&sharp, 38) > 0.31);
+    let none = run(&img, 1.0, &[base, &[("streaks", &[400.0]), ("streakThreshold", &[100.0])]].concat());
+    assert!(max_diff(&none, &plain) < 1e-5);
+}
+
+#[test]
+fn shift_per_colour_length_and_shape() {
+    let img = dot(64, 32, 32, 16, 1);
+    let go = |set: &[(&str, &[f64])]| run(&img, 1.0, &[&[("direction", &[90.0][..]), ("length", &[10.0])], set].concat());
+    let cx = |o: &Image, c: usize| centroid(o, c)[0];
+    let plain = go(&[]);
+    assert!((cx(&go(&[("shift", &[8.0])]), 0) - cx(&plain, 0) - 8.0).abs() < 0.5);
+    let red = go(&[("redShift", &[6.0])]);
+    assert!((cx(&red, 0) - cx(&red, 1) - 6.0).abs() < 0.5);
+    let long = go(&[("blueLength", &[300.0])]);
+    assert!(long.data[16 * 64 + 45][2] > 0.0 && long.data[16 * 64 + 45][0] == 0.0);
+    // Triangle and Gauss fall off from the middle.
+    let tri = go(&[("shape", &[1.0])]);
+    assert!(tri.data[16 * 64 + 32][0] > tri.data[16 * 64 + 39][0] * 2.0 && tri.data[16 * 64 + 39][0] > 0.0);
+    assert_ne!(go(&[("shape", &[2.0])]), tri);
+    // A shift works without any length.
+    assert!((cx(&go(&[("length", &[0.0]), ("shift", &[5.0])]), 0) - cx(&img, 0) - 5.0).abs() < 0.5);
+}

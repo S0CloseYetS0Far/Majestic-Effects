@@ -26,6 +26,32 @@ use crate::color::unpremultiply;
 use crate::fast;
 use crate::noise::{hash2, unit};
 
+/// The options of a *Composite* popup drawn with [`combine`]: [`COMPOSITE_OPTIONS`], then Add
+/// and Difference.
+pub const MODES: &[&str] = &["Replace", "Fill Layer Shape", "Multiply", "Screen", "Overlay", "Add", "Difference"];
+
+/// The generated colour `g` over the layer's pixel `o` by option `mode` of [`MODES`]. `under`
+/// dims (or brightens) the layer in the modes that show it.
+#[inline(always)]
+pub fn combine(o: Px, g: Px, mode: usize, opacity: f32, under: f32) -> Px {
+    let o = if under != 1.0 && mode >= 2 { [o[0] * under, o[1] * under, o[2] * under, o[3]] } else { o };
+    if mode < 5 {
+        return composite(o, g, Composite::from_index(mode), opacity);
+    }
+    let a = o[3];
+    if a <= 0.0 {
+        return o;
+    }
+    let s = crate::color::unpremultiply(o);
+    let k = crate::fast::clamp(g[3], 0.0, 1.0) * crate::fast::clamp(opacity, 0.0, 1.0);
+    let mut out = o;
+    for c in 0..3 {
+        let r = if mode == 5 { s[c] + g[c] } else { (s[c] - g[c]).abs() };
+        out[c] = (s[c] + (r - s[c]) * k) * a;
+    }
+    out
+}
+
 /// The *Composite* popup's options, in [`Composite`] order.
 pub const COMPOSITE_OPTIONS: &[&str] = &[
     "Replace",

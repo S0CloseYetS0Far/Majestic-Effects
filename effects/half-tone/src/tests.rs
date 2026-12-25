@@ -25,7 +25,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_HalfTone");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 7 + 2 * 4 + 1);
+    assert_eq!(flat_len(PARAMS), 7 + 2 * 4 + 1 + 13 + 4);
 }
 
 #[test]
@@ -69,4 +69,28 @@ fn mix_zero_and_alpha() {
     assert_eq!(run(&card, &[("mix", &[0.0])]), card);
     let out = run(&card, &[]);
     assert!(out.data.iter().zip(&card.data).all(|(a, b)| a[3] == b[3]));
+}
+
+#[test]
+fn marks_width_lighten_shift_and_rgb() {
+    let card = test_card(false);
+    let mean = |o: &Image| o.data.iter().map(|p| p[0] + p[1] + p[2]).sum::<f32>() / o.data.len() as f32;
+    let dim = Image { width: 48, height: 48, data: vec![[0.2, 0.2, 0.2, 1.0]; 2304] };
+    let ink = run(&dim, &[]);
+    let paper = run(&dim, &[("dots", &[1.0])]);
+    assert!(mean(&paper) < mean(&ink) + 0.6 && mean(&paper) < 1.0, "{} {}", mean(&paper), mean(&ink));
+    assert_ne!(paper, ink);
+    assert!(mean(&run(&dim, &[("lighten", &[50.0])])) > mean(&ink) + 0.5);
+    for extra in [("width", 250.0), ("smooth", 10.0), ("shiftX", 5.0)] {
+        assert_ne!(run(&card, &[(extra.0, &[extra.1])]), run(&card, &[]), "{extra:?}");
+    }
+    for ink in [1.0, 3.0] {
+        assert_ne!(run(&card, &[("ink", &[ink]), ("redShiftX", &[0.5])]), run(&card, &[("ink", &[ink])]), "{ink}");
+    }
+    assert_ne!(run(&card, &[("pattern", &[2.0]), ("ringPhase", &[0.5])]), run(&card, &[("pattern", &[2.0])]));
+    let black = Image { width: 30, height: 30, data: vec![[0.0, 0.0, 0.0, 1.0]; 900] };
+    assert!(mean(&run(&black, &[("ink", &[3.0])])) < 1e-6);
+    let red = Image { width: 30, height: 30, data: vec![[1.0, 0.0, 0.0, 1.0]; 900] };
+    let o = run(&red, &[("ink", &[3.0])]);
+    assert!(o.data.iter().all(|p| (p[0] - 1.0).abs() < 1e-5 && p[1] < 1e-5));
 }

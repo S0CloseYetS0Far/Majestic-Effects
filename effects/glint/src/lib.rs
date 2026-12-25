@@ -7,8 +7,12 @@
 //!    soft_threshold`, on the brightest channel, so coloured lights glint too).
 //! 2. **Spikes**: every output point gathers the light lying behind it along each of the
 //!    *Spikes* directions (*Angle* + k · 360° / Spikes), weighted `(1 − d / Length)^Falloff`:
-//!    a light then throws a line that fades out at *Length*. Two spikes at 0° and 180° is a
-//!    horizontal anamorphic **streak**. *Rainbow* colours each spike by distance (a spectrum
+//!    a light then throws a line that fades out at *Length*. Two spikes at *Angle* 90° make a
+//!    horizontal anamorphic **streak**. The default is eight spikes: horizontal, vertical and
+//!    two diagonals at 75 % size. *Size* and *Brightness* X / Y / Diagonal 1 / Diagonal 2 set
+//!    each direction (other spike counts interpolate by angle), *Red / Green / Blue Length*
+//!    stretch each colour (50 / 100 / 150 %: white at the core, blue at the tips).
+//!    *Threshold Blur* softens what glints, *Glint Blur* softens the spikes. *Rainbow* colours each spike by distance (a spectrum
 //!    from the centre out), otherwise *Tint* colours it.
 //!    Where few pixels are lit (the usual case) the lights instead spread their light along the
 //!    spikes (the same sums, worked from the lights' side), so the cost follows the number of
@@ -37,25 +41,42 @@
 
 use majestic_core::color::{Brightness, soft_threshold};
 use majestic_core::fast::sin_turns;
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, popup, slider};
+use majestic_core::finish::{LIGHT, SCREEN_FIRST};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, popup, slider, join};
 use majestic_core::sample::{Edge, Padded};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px, par};
 
-pub const PARAMS: &[ParamDef] = &[
+const OWN: &[ParamDef] = &[
     slider("threshold", "Threshold %", 75.0, 0.0, 100.0, 0.0, 100.0, 1),
-    slider("spikes", "Spikes", 4.0, 1.0, 16.0, 1.0, 16.0, 0),
-    angle("angle", "Angle", 45.0),
+    slider("spikes", "Spikes", 8.0, 1.0, 16.0, 1.0, 16.0, 0),
+    angle("angle", "Angle", 0.0),
     slider("length", "Length", 150.0, 1.0, 5000.0, 5.0, 800.0, 1),
     slider("falloff", "Falloff", 2.0, 0.25, 8.0, 0.5, 6.0, 2),
     slider("strength", "Strength %", 100.0, 0.0, 2000.0, 0.0, 400.0, 0),
     color("tint", "Tint", [1.0, 0.95, 0.85, 1.0]),
     checkbox("rainbow", "Rainbow", false),
-    popup("blend", "Blend Mode", &["Screen", "Add"], 0),
+    popup("blend", "Blend Mode", SCREEN_FIRST, 0),
     popup("output", "Output", &["Composite", "Glints Only"], 0),
     // 1.20.0
     slider("halo", "Halo %", 0.0, 0.0, 1000.0, 0.0, 300.0, 0),
     slider("haloSize", "Halo Size %", 40.0, 5.0, 200.0, 10.0, 100.0, 0),
+    // 1.22.0: size and brightness by direction (at Angle 0: X horizontal, Y vertical),
+    // length by colour, and two blurs.
+    slider("sizeX", "Size X %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("sizeY", "Size Y %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("sizeDiag1", "Size Diagonal 1 %", 75.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("sizeDiag2", "Size Diagonal 2 %", 75.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("brightX", "Brightness X %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("brightY", "Brightness Y %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("brightDiag1", "Brightness Diagonal 1 %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("brightDiag2", "Brightness Diagonal 2 %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("sizeRed", "Red Length %", 50.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("sizeGreen", "Green Length %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("sizeBlue", "Blue Length %", 150.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("thresholdBlur", "Threshold Blur", 0.0, 0.0, 500.0, 0.0, 50.0, 1),
+    slider("glintBlur", "Glint Blur", 0.0, 0.0, 500.0, 0.0, 50.0, 1),
 ];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + LIGHT.len() }>(&[OWN, LIGHT]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.glint",
@@ -85,6 +106,21 @@ pub fn spectrum(t: f32) -> [f32; 3] {
 /// How much light a spike carries in all: its weights add up to this.
 pub const SPIKE_GAIN: f32 = 2.0;
 
+/// The value for a spike `turn` turns clockwise from the first one, from the four directions'
+/// values `[Y, Diagonal 1, X, Diagonal 2]` (0°, 45°, 90°, 135°), interpolating between them.
+pub fn by_direction(v: [f32; 4], turn: f32) -> f32 {
+    let u = turn.rem_euclid(0.5) * 8.0;
+    let (i, f) = (u as usize % 4, u.fract());
+    v[i] * (1.0 - f) + v[(i + 1) % 4] * f
+}
+
+/// One spike: its direction, the distance between samples and each sample's colour weight.
+struct Spike {
+    dir: [f32; 2],
+    step: f32,
+    taps: Vec<[f32; 3]>,
+}
+
 /// The pyramid level the spikes are gathered on: about 48 samples per spike at most.
 pub fn level_for(length_px: f32, w: usize, h: usize) -> u32 {
     let mut l = 0u32;
@@ -94,7 +130,11 @@ pub fn level_for(length_px: f32, w: usize, h: usize) -> u32 {
     l
 }
 
-pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
+pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    majestic_core::finish::light(frame, p, time, PARAMS, draw)
+}
+
+fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
@@ -156,34 +196,55 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         });
         out
     });
+    let pct = |id: &str, d: f64, hi: f64| (fin(p.f(id), d).clamp(0.0, hi) / 100.0) as f32;
+    let dir4 = |ids: [&str; 4], d: [f64; 4]| [0, 1, 2, 3].map(|i| pct(ids[i], d[i], 1000.0));
+    let sizes = dir4(["sizeY", "sizeDiag1", "sizeX", "sizeDiag2"], [100.0, 75.0, 100.0, 75.0]);
+    let brights = dir4(["brightY", "brightDiag1", "brightX", "brightDiag2"], [100.0; 4]);
+    // A rainbow already colours by distance, so it has one length for all colours.
+    let rgb_len = if rainbow { [1.0; 3] } else { [pct("sizeRed", 50.0, 400.0), pct("sizeGreen", 100.0, 400.0), pct("sizeBlue", 150.0, 400.0)] };
+    let cmax = rgb_len[0].max(rgb_len[1]).max(rgb_len[2]);
+    // (turn, size, brightness) of each spike that shows at all.
+    let arms: Vec<(f32, f32, f32)> = (0..spikes)
+        .map(|k| {
+            let rel = k as f32 / spikes as f32;
+            (turn0 + rel, by_direction(sizes, rel), by_direction(brights, rel))
+        })
+        .filter(|a| a.1 * cmax > 0.0 && a.2 > 0.0)
+        .collect();
+    let longest = arms.iter().fold(0.0f32, |m, a| m.max(a.1)) * cmax * length;
     // 2. Down to the gathering level.
-    let level = level_for(length, w, h);
+    let level = level_for(longest, w, h);
     let mut small = light;
     for l in 1..=level {
         small = majestic_core::pyramid::down_to(&small, l);
     }
-    let len_l = length / (1u32 << level) as f32;
-    let n = len_l.ceil().clamp(1.0, 64.0) as usize;
-    let step = len_l / n as f32;
-    let dirs: Vec<[f32; 2]> = (0..spikes)
-        .map(|k| {
-            let t = turn0 + k as f32 / spikes as f32;
-            // 0° points up, angles turn clockwise.
-            [sin_turns(t), -sin_turns(t + 0.25)]
-        })
-        .collect();
-    // Weight and colour of each sample along a spike.
-    // The weights add up to SPIKE_GAIN per spike: a large bright area adds at most that many
-    // times its light along each spike, however long the spike or small the copy.
-    let shape: Vec<f32> = (1..=n).map(|i| (1.0 - i as f32 / n as f32).max(0.0).powf(falloff)).collect();
-    let norm = SPIKE_GAIN / shape.iter().sum::<f32>().max(1e-6);
-    let taps: Vec<(f32, [f32; 3])> = shape
+    let shrink = 1.0 / (1u32 << level) as f32;
+    let blur_px = |id: &str| f64::from(s * shrink) * fin(p.f(id), 0.0).clamp(0.0, 500.0);
+    let soften = blur_px("thresholdBlur");
+    if soften > 0.0 {
+        majestic_core::blur::gaussian(&mut small, soften, soften);
+    }
+    // Weight and colour of each sample along each spike. At equal brightness every spike is as
+    // bright near the light as any other: a spike's weights add up to SPIKE_GAIN at 100 % size.
+    let shape = |t: f32| (1.0 - t).max(0.0).powf(falloff);
+    let lines: Vec<Spike> = arms
         .iter()
-        .enumerate()
-        .map(|(i, sh)| {
-            let t = (i + 1) as f32 / n as f32;
-            let c = if rainbow { spectrum(t) } else { [tint[0], tint[1], tint[2]] };
-            (sh * norm, c)
+        .map(|&(turn, size, bright)| {
+            let len = length * shrink * size;
+            let reach = len * cmax;
+            let n = reach.ceil().clamp(1.0, 128.0) as usize;
+            let step = reach / n as f32;
+            let m = len / step;
+            let sum: f32 = (1..=n).map(|i| shape(i as f32 / m)).sum();
+            let norm = SPIKE_GAIN * size * bright / sum.max(0.5 * m / (falloff + 1.0)).max(0.5);
+            let taps = (1..=n)
+                .map(|i| {
+                    let c = if rainbow { spectrum(i as f32 / n as f32) } else { [tint[0], tint[1], tint[2]] };
+                    [0, 1, 2].map(|k| if rgb_len[k] > 0.0 { shape(i as f32 / (m * rgb_len[k])) * norm * c[k] } else { 0.0 })
+                })
+                .collect();
+            // 0° points up, angles turn clockwise.
+            Spike { dir: [sin_turns(turn), -sin_turns(turn + 0.25)], step, taps }
         })
         .collect();
     let (sw, sh) = (small.width, small.height);
@@ -195,7 +256,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         // bilinear reads. Cost follows the number of lights, not the frame size.
         // Each band of rows draws its own rows of every splat, in the same order.
         let lights: Vec<usize> = (0..sw * sh).filter(|&i| small.data[i][0].max(small.data[i][1]).max(small.data[i][2]) > 1e-6).collect();
-        let reach = len_l + 2.0;
+        let reach = longest * shrink + 2.0;
         par::rows(&mut streak.data, sw, |b0, band| {
             let b1 = b0 + band.len() / sw;
             for &i in &lights {
@@ -204,9 +265,10 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 if sy + reach < b0 as f32 || sy - reach > b1 as f32 {
                     continue;
                 }
-                for d in &dirs {
-                    for (j, (wt, c)) in taps.iter().enumerate() {
-                        let dist = (j + 1) as f32 * step;
+                for l in &lines {
+                    let d = l.dir;
+                    for (j, c) in l.taps.iter().enumerate() {
+                        let dist = (j + 1) as f32 * l.step;
                         let ty = sy + d[1] * dist;
                         let y0 = ty.floor();
                         let yi = y0 as isize;
@@ -216,7 +278,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                         let tx = sx + d[0] * dist;
                         let x0 = tx.floor();
                         let (fx, fy) = (tx - x0, ty - y0);
-                        let add = [q[0] * wt * c[0], q[1] * wt * c[1], q[2] * wt * c[2]];
+                        let add = [q[0] * c[0], q[1] * c[1], q[2] * c[2]];
                         for (ox, oy, k) in [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)] {
                             let (xx, yy) = (x0 as isize + ox, yi + oy);
                             if xx < 0 || yy < b0 as isize || xx as usize >= sw || yy as usize >= b1 || k <= 0.0 {
@@ -238,18 +300,23 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             for (i, o) in band.iter_mut().enumerate() {
                 let (x, y) = ((i % sw) as f32 + 0.5, (y0 + i / sw) as f32 + 0.5);
                 let mut acc = [0.0f32; 3];
-                for d in &dirs {
-                    for (j, (wt, c)) in taps.iter().enumerate() {
-                        let dist = (j + 1) as f32 * step;
+                for l in &lines {
+                    let d = l.dir;
+                    for (j, c) in l.taps.iter().enumerate() {
+                        let dist = (j + 1) as f32 * l.step;
                         let q = src.at(x - d[0] * dist, y - d[1] * dist);
                         for k in 0..3 {
-                            acc[k] += q[k] * wt * c[k];
+                            acc[k] += q[k] * c[k];
                         }
                     }
                 }
                 *o = [acc[0], acc[1], acc[2], 0.0];
             }
         });
+    }
+    let soft = blur_px("glintBlur");
+    if soft > 0.0 {
+        majestic_core::blur::gaussian(&mut streak, soft, soft);
     }
     // 3. Back up to full size.
     let mut big = streak;

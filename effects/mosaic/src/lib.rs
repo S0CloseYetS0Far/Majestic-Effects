@@ -11,6 +11,11 @@
 //!   one; negative values turn the image upside down, as a real lens does). Circles leave the
 //!   corners as gap.
 //!
+//! *Tile Height %* (*Rel Height*) stretches the cells and *Grid Angle* turns the grid (not Roman
+//! Tile). *Edge Softness* blurs the grout edge, *Smooth Colors* softens the picture the cells
+//! read. The lenses can turn their view (*Lens Turn*), and the whole view can be drawn nearer or
+//! farther (*View Distance*), *Wrap* filling past the frame. *Circle Size* sets the circles.
+//!
 //! *Gap* draws grout lines between cells in *Gap Color*. *Grid Origin* moves the grid.
 
 #![deny(
@@ -23,13 +28,15 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, point, popup, slider};
-use majestic_core::sample::{Edge, Padded};
+use majestic_core::finish::FILTER;
+use majestic_core::blur::gaussian_edges;
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, join, point, popup, slider};
+use majestic_core::sample::{Edge, Padded, Wrap};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px};
 
 pub const MODES: &[&str] = &["Squares", "Hexagons", "Fly's Eye: Squares", "Fly's Eye: Hexagons", "Fly's Eye: Circles", "Roman Tile"];
 
-pub const PARAMS: &[ParamDef] = &[
+const OWN: &[ParamDef] = &[
     popup("mode", "Cells", MODES, 0),
     slider("size", "Size", 40.0, 2.0, 5000.0, 4.0, 300.0, 1),
     point("origin", "Grid Origin", [0.5, 0.5]),
@@ -44,7 +51,16 @@ pub const PARAMS: &[ParamDef] = &[
     slider("roughness", "Roughness %", 40.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("cracks", "Cracked Tiles %", 10.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
+    slider("relHeight", "Cell Rel Height %", 100.0, 5.0, 2000.0, 25.0, 400.0, 0),
+    angle("gridAngle", "Grid Angle", 0.0),
+    slider("softness", "Edge Softness %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("smooth", "Smooth Colors", 0.0, 0.0, 1000.0, 0.0, 60.0, 1),
+    angle("lensTurn", "Lens Turn", 0.0),
+    slider("distance", "View Distance", 1.0, 0.01, 100.0, 0.25, 4.0, 2),
+    popup("wrap", "Wrap", &["Repeat", "Tile", "Reflect"], 0),
+    slider("circle", "Circle Size %", 100.0, 0.0, 200.0, 0.0, 150.0, 0),
 ];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.mosaic",
@@ -84,7 +100,16 @@ pub fn hex_cell(p: [f32; 2], size: f32) -> ([f32; 2], f32) {
     (c, apothem - proj[0].max(proj[1]).max(proj[2]))
 }
 
-pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
+/// The most cells a turned grid sums (about one a pixel).
+fn cells_limit(w: usize, h: usize) -> usize {
+    w.saturating_mul(h).saturating_mul(2).saturating_add(4096)
+}
+
+pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    majestic_core::finish::filter(frame, p, time, draw)
+}
+
+fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
@@ -108,6 +133,37 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         return Ok(());
     }
     let orig = Image::from_pixels(w, h, frame.pixels);
+    let turn = fin(p.f("gridAngle"), 0.0).rem_euclid(360.0) as f32;
+    let (gs, gc_) = turn.to_radians().sin_cos();
+    let tall = (fin(p.f("relHeight"), 100.0).clamp(5.0, 2000.0) / 100.0) as f32;
+    // Picture to grid (about Grid Origin, unturned and unstretched) and back.
+    let plain = turn == 0.0 && tall == 1.0;
+    let to_grid = move |x: f32, y: f32| -> (f32, f32) {
+        if plain {
+            return (x, y);
+        }
+        let (dx, dy) = (x - ox, y - oy);
+        (ox + dx * gc_ + dy * gs, oy + (dy * gc_ - dx * gs) / tall)
+    };
+    let from_grid = move |x: f32, y: f32| -> (f32, f32) {
+        if plain {
+            return (x, y);
+        }
+        let (dx, dy) = (x - ox, (y - oy) * tall);
+        (ox + dx * gc_ - dy * gs, oy + dx * gs + dy * gc_)
+    };
+    let soft = (fin(p.f("softness"), 0.0).clamp(0.0, 100.0) / 100.0) as f32 * size / 2.0;
+    let blur = fin(p.f("smooth"), 0.0).clamp(0.0, 1000.0) * s / 2.0;
+    let softened = (blur > 0.0).then(|| gaussian_edges(&orig, blur, blur, Edge::Repeat));
+    let seen = softened.as_ref().unwrap_or(&orig);
+    let (ls, lc_) = (fin(p.f("lensTurn"), 0.0) as f32).to_radians().sin_cos();
+    let far = fin(p.f("distance"), 1.0).clamp(0.01, 100.0) as f32;
+    let wrap = match p.e("wrap") {
+        1 => Wrap::Tile,
+        2 => Wrap::Reflect,
+        _ => Wrap::No,
+    };
+    let circle = (fin(p.f("circle"), 100.0).clamp(0.0, 200.0) / 100.0) as f32;
 
     // Squares: the exact average of each cell, summed once.
     let (cols, rows, x0, y0) = {
@@ -115,18 +171,41 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         let y0 = oy - ((oy / size).ceil()) * size;
         (((w as f32 - x0) / size).ceil() as usize + 1, ((h as f32 - y0) / size).ceil() as usize + 1, x0, y0)
     };
-    let cell_of = |x: f32, y: f32| -> (usize, usize) {
+    let mut avg: Vec<Px> = Vec::new();
+    // Turned or stretched squares: the cells of the grid that covers the frame's corners.
+    let (mut x0, mut y0, mut cols, mut rows) = (x0, y0, cols, rows);
+    if mode == 0 && !plain {
+        let corners = [(0.0, 0.0), (w as f32, 0.0), (0.0, h as f32), (w as f32, h as f32)].map(|(x, y)| to_grid(x, y));
+        let low = corners.iter().fold((f32::MAX, f32::MAX), |a, c| (a.0.min(c.0), a.1.min(c.1)));
+        let high = corners.iter().fold((f32::MIN, f32::MIN), |a, c| (a.0.max(c.0), a.1.max(c.1)));
+        x0 = ox - ((ox - low.0) / size).ceil() * size;
+        y0 = oy - ((oy - low.1) / size).ceil() * size;
+        cols = (((high.0 - x0) / size).ceil().max(0.0) as usize).saturating_add(1).min(w + h + 2);
+        rows = (((high.1 - y0) / size).ceil().max(0.0) as usize).saturating_add(1).min(crate::cells_limit(w, h) / cols.max(1) + 1);
+        let mut sum = vec![[0.0f64; 5]; cols.saturating_mul(rows)];
+        for (i, px) in seen.data.iter().enumerate() {
+            let (x, y) = to_grid((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+            let (cx, cy) = (((x - x0) / size).floor().max(0.0) as usize, ((y - y0) / size).floor().max(0.0) as usize);
+            if let Some(s) = sum.get_mut(cy.saturating_mul(cols).saturating_add(cx)) {
+                for k in 0..4 {
+                    s[k] += f64::from(px[k]);
+                }
+                s[4] += 1.0;
+            }
+        }
+        avg = sum.iter().map(|s| if s[4] > 0.0 { [0, 1, 2, 3].map(|k| (s[k] / s[4]) as f32) } else { [0.0; 4] }).collect();
+    }
+    let cell_of = move |x: f32, y: f32| -> (usize, usize) {
         (((x - x0) / size).floor().max(0.0) as usize, ((y - y0) / size).floor().max(0.0) as usize)
     };
-    let mut avg: Vec<Px> = Vec::new();
-    if mode == 0 {
+    if mode == 0 && plain {
         // A row of cells per job: each cell's sum keeps its row-major order of additions.
         avg = majestic_core::par::jobs(rows, |row| {
             let mut sum = vec![[0.0f64; 5]; cols];
             for y in (0..h).filter(|&y| cell_of(0.0, y as f32 + 0.5).1 == row) {
                 for x in 0..w {
                     let (cx, _) = cell_of(x as f32 + 0.5, y as f32 + 0.5);
-                    if let (Some(s), Some(px)) = (sum.get_mut(cx), orig.data.get(y * w + x)) {
+                    if let (Some(s), Some(px)) = (sum.get_mut(cx), seen.data.get(y * w + x)) {
                         for k in 0..4 {
                             s[k] += f64::from(px[k]);
                         }
@@ -138,12 +217,35 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         })
         .concat();
     }
+    // Plain squares with no grout: just the averages.
+    if mode == 0 && plain && gap <= 0.0 && soft <= 0.0 {
+        majestic_core::par::rows(frame.pixels, w, |yb, band| {
+            for (i, px) in band.iter_mut().enumerate() {
+                let (cx, cy) = cell_of((i % w) as f32 + 0.5, (yb + i / w) as f32 + 0.5);
+                let v = avg.get(cy * cols + cx).copied().unwrap_or(*px);
+                for k in 0..4 {
+                    px[k] += (v[k] - px[k]) * mix;
+                }
+            }
+        });
+        return Ok(());
+    }
     // Squares only read the cell averages.
-    let src = (mode != 0).then(|| Padded::new(&orig, Edge::Repeat));
-    let at = |x: f32, y: f32| src.as_ref().map_or([0.0; 4], |s| s.at(x, y));
+    let src = (mode != 0).then(|| Padded::new(seen, Edge::Repeat));
+    let (mw, mh) = (w as f32 / 2.0, h as f32 / 2.0);
+    // The picture at a point of the grid, seen from View Distance, wrapped past the frame.
+    let at = |x: f32, y: f32| {
+        let (mut x, mut y) = from_grid(x, y);
+        if far != 1.0 {
+            (x, y) = (mw + (x - mw) * far, mh + (y - mh) * far);
+        }
+        src.as_ref().map_or([0.0; 4], |s| s.at(wrap.fold(x, w as f32), wrap.fold(y, h as f32)))
+    };
+    // A lens's view: the offset from the cell's centre, magnified and turned.
+    let view = move |dx: f32, dy: f32| ((dx * lc_ - dy * ls) * lens, (dx * ls + dy * lc_) * lens);
     majestic_core::par::rows(frame.pixels, w, |yb, band| {
         for (i, px) in band.iter_mut().enumerate() {
-            let (x, y) = ((i % w) as f32 + 0.5, (yb + i / w) as f32 + 0.5);
+            let (x, y) = to_grid((i % w) as f32 + 0.5, (yb + i / w) as f32 + 0.5);
             let (val, edge_dist): (Px, f32) = match mode {
                 0 => {
                     let (cx, cy) = cell_of(x, y);
@@ -156,7 +258,8 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                     let (c, d) = hex_cell([x - ox, y - oy], size);
                     let (cx, cy) = (c[0] + ox, c[1] + oy);
                     if mode == 3 {
-                        (at(cx + (x - cx) * lens, cy + (y - cy) * lens), d)
+                        let v = view(x - cx, y - cy);
+                        (at(cx + v.0, cy + v.1), d)
                     } else {
                         let r = size * 0.3;
                         let mut acc = at(cx, cy);
@@ -176,18 +279,19 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                     let ccy = y0 + (cy as f32 + 0.5) * size;
                     let (dx, dy) = (x - ccx, y - ccy);
                     let d = if mode == 4 {
-                        size / 2.0 - (dx * dx + dy * dy).sqrt()
+                        size / 2.0 * circle - (dx * dx + dy * dy).sqrt()
                     } else {
                         size / 2.0 - dx.abs().max(dy.abs())
                     };
-                    (at(ccx + dx * lens, ccy + dy * lens), d)
+                    let v = view(dx, dy);
+                    (at(ccx + v.0, ccy + v.1), d)
                 }
             };
             // Grout (and the corners of circles).
             let solid = if mode == 4 { gap.max(0.0) } else { gap };
             let mut v = val;
-            if solid > 0.0 || mode == 4 {
-                let t = ((edge_dist - solid) + 0.5).clamp(0.0, 1.0);
+            if solid > 0.0 || mode == 4 || soft > 0.0 {
+                let t = ((edge_dist - solid) / (1.0 + soft) + 0.5).clamp(0.0, 1.0);
                 for k in 0..4 {
                     v[k] = gap_px[k] + (v[k] - gap_px[k]) * t;
                 }

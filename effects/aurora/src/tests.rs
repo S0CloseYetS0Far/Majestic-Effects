@@ -20,7 +20,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Aurora");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 7 + 2 * 4 + 3);
+    assert_eq!((OWN.len(), flat_len(PARAMS)), (22, flat_len(OWN) + flat_len(LIGHT)));
 }
 
 #[test]
@@ -50,4 +50,26 @@ fn rays_vary_across_and_it_drifts() {
     assert!(mx - mn > 0.05, "rays");
     assert_ne!(a, run(&night(), &[], 3.0));
     assert_eq!(run(&night(), &[("intensity", &[0.0])], 0.0), night());
+}
+
+#[test]
+fn ends_swirl_softness_colour_shift_and_light_patch() {
+    let plain = run(&night(), &[], 0.0);
+    let sum = |i: &Image, x0: usize, x1: usize, ch: usize| (0..100).map(|y| (x0..x1).map(|x| i.data[y * 200 + x][ch]).sum::<f32>()).sum::<f32>();
+    // Curtains stop past the Start and End points.
+    let short = run(&night(), &[("start", &[100.0, 50.0]), ("end", &[140.0, 50.0])], 0.0);
+    assert!(sum(&short, 0, 50, 1) < 0.01 && sum(&short, 100, 140, 1) > 1.0);
+    // A lower End Point lowers the curtains on that side.
+    let slanted = run(&night(), &[("end", &[200.0, 80.0])], 0.0);
+    assert_ne!(slanted, plain);
+    for set in [("swirl", 80.0), ("softness", 800.0), ("colorShift", 100.0)] {
+        assert_ne!(run(&night(), &[(set.0, &[set.1])], 0.0), plain, "{}", set.0);
+    }
+    let lit = run(&night(), &[("lightBright", &[200.0]), ("lightPos", &[50.0, 60.0])], 0.0);
+    assert!(sum(&lit, 30, 70, 1) > 1.5 * sum(&plain, 30, 70, 1));
+    for (w, h) in [(0, 0), (1, 1)] {
+        let img = Image { width: w, height: h, data: vec![[0.0; 4]; w * h] };
+        run(&img, &[("swirl", &[f64::NAN]), ("start", &[f64::NAN, 1e30])], 0.0);
+        run(&img, &[("swirl", &[50.0]), ("lightBright", &[1e30])], 0.0);
+    }
 }

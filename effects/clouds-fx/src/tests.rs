@@ -29,7 +29,8 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_CloudsFX");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 1 + 1 + 2 + 6 + 4 * 4 + 3);
+    // The original 28 values, then 19 newer controls.
+    assert_eq!(flat_len(PARAMS), 28 + 19);
 }
 
 #[test]
@@ -69,4 +70,63 @@ fn perspective_is_flat_below_the_horizon_and_clouds_evolve() {
         ramp(&[[0.0; 4], [0.0; 4], [0.0; 4], [1.0; 4]], 1.0),
         [1.0; 4]
     );
+}
+
+#[test]
+fn the_new_controls_work() {
+    let go = |style: f64, set: &[(&str, &[f64])], t: f64| {
+        let st = [style];
+        let mut all: Vec<(&str, &[f64])> = vec![("style", &st), ("size", &[40.0])];
+        all.extend_from_slice(set);
+        run(&blank(), &all, t)
+    };
+    let each: [(f64, &str, f64); 16] = [
+        (0.0, "freqY", 3.0),
+        (0.0, "rotate", 30.0),
+        (0.0, "phase", 0.3),
+        (0.0, "colorNoise", 100.0),
+        (2.0, "bandFreq", 200.0),
+        (2.0, "freqRed", 200.0),
+        (2.0, "freqGreen", 200.0),
+        (2.0, "freqBlue", 200.0),
+        (3.0, "innerRadius", 60.0),
+        (1.0, "distance", 250.0),
+        (1.0, "rotate", 20.0),
+        (0.0, "brightness", 50.0),
+        (0.0, "offset", 50.0),
+        (0.0, "saturation", 0.0),
+        (0.0, "hue", 90.0),
+        (2.0, "phase", 0.3),
+    ];
+    for (style, id, v) in each {
+        assert_ne!(go(style, &[(id, &[v])], 0.0), go(style, &[], 0.0), "{id} in style {style}");
+    }
+    for (style, id) in [(0.0, "driftY"), (0.0, "phaseSpeed"), (3.0, "spin")] {
+        let still: &[(&str, &[f64])] = &[("speed", &[0.0])];
+        let moving = [still, &[(id, &[30.0][..])]].concat();
+        assert_eq!(go(style, still, 0.0), go(style, still, 0.33), "{id}");
+        assert_ne!(go(style, &moving, 0.0), go(style, &moving, 0.33), "{id}");
+    }
+}
+
+#[test]
+fn add_and_difference_modes() {
+    let grey = Image { width: 160, height: 90, data: vec![[0.25, 0.25, 0.25, 1.0]; 160 * 90] };
+    let white = [1.0, 1.0, 1.0, 1.0];
+    let set: &[(&str, &[f64])] = &[("color1", &white), ("color2", &white), ("color3", &white), ("color4", &white)];
+    let px = |m: f64| run(&grey, &[set, &[("composite", &[m][..])]].concat(), 0.0).data[0][0];
+    assert!((px(5.0) - 1.25).abs() < 1e-5 && (px(6.0) - 0.75).abs() < 1e-5);
+}
+
+#[test]
+fn hostile_values_do_not_panic() {
+    for d in PARAMS {
+        for v in [f64::NAN, 1e300, -1e300] {
+            let n = majestic_core::params::flat_len(std::slice::from_ref(d));
+            for st in [0.0, 1.0, 2.0, 3.0] {
+                let small = Image { width: 9, height: 5, data: vec![[0.0; 4]; 45] };
+                run(&small, &[("style", &[st]), (d.id, &[v, v, v, v][..n])], 1.0);
+            }
+        }
+    }
 }

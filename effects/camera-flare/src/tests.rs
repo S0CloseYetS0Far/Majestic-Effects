@@ -57,8 +57,9 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_CameraFlare");
     assert_eq!(v["category"], "Majestic VFX");
-    // 19 one-value parameters, 2 points and 2 colours.
-    assert_eq!(flat_len(PARAMS), 21 + 4 + 8);
+    // 21 one-value parameters, 2 points and 2 colours; the later ones add 21 and 2 colours;
+    // the shared light controls 11 and 1.
+    assert_eq!(flat_len(PARAMS), (21 + 21 + 11) + 4 + 4 * (2 + 2 + 1));
 }
 
 #[test]
@@ -432,4 +433,115 @@ fn track_follows_the_brightest_spot_and_fades_without_one() {
     let mut frame = Frame { width: w, height: h, pixels: &mut dull.data, scale: 1.0 };
     render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
     assert!(dull.data.iter().all(|p| p[3] == 0.0));
+}
+
+/// The flare alone over a 200 × 100 frame.
+fn alone(set: &[(&'static str, &'static [f64])]) -> Image {
+    let mut v = set.to_vec();
+    v.push(("output", &[1.0]));
+    run(&black(200, 100), &v)
+}
+
+fn total(img: &Image) -> f32 {
+    img.data.iter().map(|p| lum(*p)).sum()
+}
+
+#[test]
+fn later_controls_are_neutral_at_their_defaults_and_each_acts() {
+    let base = alone(&[("source", &[60.0, 30.0])]);
+    let sets: [(&str, &[f64]); 8] = [
+        ("hotspotColor", &[0.0, 0.0, 1.0, 1.0]),
+        ("hotspotSize", &[300.0]),
+        ("rayThickness", &[400.0]),
+        ("otherBright", &[300.0]),
+        ("otherColor", &[0.0, 1.0, 0.0, 1.0]),
+        ("otherWidth", &[250.0]),
+        ("relHeight", &[40.0]),
+        ("gamma", &[2.0]),
+    ];
+    for (id, v) in sets {
+        let out = alone(&[("source", &[60.0, 30.0]), (id, v)]);
+        assert!(out.data.iter().zip(&base.data).any(|(a, b)| (lum(*a) - lum(*b)).abs() > 0.02), "{id} did nothing");
+    }
+    for id in ["rayThickness", "otherBright", "hotspotSize", "gamma"] {
+        let v: &[f64] = if id == "gamma" { &[2.0] } else { &[300.0] };
+        assert!(total(&alone(&[(id, v)])) > total(&alone(&[])), "{id} should add light");
+    }
+}
+
+#[test]
+fn relative_height_squashes_the_glow() {
+    let set = only(&[("glow", &[300.0]), ("source", &[100.0, 50.0]), ("output", &[1.0])]);
+    let round = run(&black(200, 100), &set);
+    let mut flat = set.clone();
+    flat.push(("relHeight", &[30.0]));
+    let squashed = run(&black(200, 100), &flat);
+    let at = |i: &Image, x: usize, y: usize| lum(i.data[y * 200 + x]);
+    assert!(at(&squashed, 100, 62) < 0.6 * at(&round, 100, 62));
+    assert!((at(&squashed, 112, 49) - at(&round, 112, 49)).abs() < 0.02);
+}
+
+#[test]
+fn blur_spreads_the_flare_without_adding_much_light() {
+    let set = only(&[("rays", &[4.0]), ("source", &[100.0, 50.0]), ("output", &[1.0])]);
+    let sharp = run(&black(200, 100), &set);
+    let mut v = set.clone();
+    v.push(("blurFlare", &[3.0]));
+    let soft = run(&black(200, 100), &v);
+    let peak = |i: &Image| i.data.iter().map(|p| lum(*p)).fold(0.0, f32::max);
+    assert!(peak(&soft) < 0.7 * peak(&sharp), "{} {}", peak(&soft), peak(&sharp));
+    assert!((total(&soft) / total(&sharp) - 1.0).abs() < 0.25, "{} {}", total(&soft), total(&sharp));
+}
+
+#[test]
+fn edge_and_centre_triggers_brighten_and_grow() {
+    let p = |set: &[(&str, &[f64])], s: [f64; 2]| {
+        let flat = with(PARAMS, [200.0, 100.0], set);
+        triggers(&Params::new(PARAMS, &flat), s, [100.0, 50.0], 200.0, 100.0)
+    };
+    assert_eq!(p(&[], [0.0, 0.0]), (1.0, 1.0));
+    let edge: [(&str, &[f64]); 3] = [("edgeBright", &[300.0]), ("edgeScale", &[200.0]), ("edgeZone", &[10.0])];
+    assert_eq!(p(&edge, [0.0, 50.0]), (3.0, 2.0));
+    // Fades with the distance on both sides of the edge.
+    let near = p(&edge, [10.0, 50.0]).0;
+    assert!(near > 1.0 && near < 3.0);
+    assert_eq!(p(&edge, [-10.0, 50.0]).0, near);
+    assert_eq!(p(&edge, [-60.0, 50.0]), (1.0, 1.0));
+    let mut stays = edge.to_vec();
+    stays.push(("edgeOneWay", &[1.0]));
+    assert_eq!(p(&stays, [-60.0, 50.0]), (3.0, 2.0));
+    let centre: [(&str, &[f64]); 1] = [("centerBright", &[200.0])];
+    assert_eq!(p(&centre, [100.0, 50.0]).0, 2.0);
+    assert_eq!(p(&centre, [0.0, 0.0]).0, 1.0);
+}
+
+#[test]
+fn flicker_randomness_turns_noise_into_a_regular_beat() {
+    let at = |time: f64, random: f64| {
+        let flat = with(PARAMS, [64.0, 36.0], &[("flicker", &[100.0]), ("flickerSpeed", &[1.0]), ("flickerRandom", &[random])]);
+        Flare::new(&Params::new(PARAMS, &flat), 64, 36, time).map_or(0.0, |f| f.at(19.5, 11.5)[0])
+    };
+    assert!((at(0.25, 0.0) - at(3.25, 0.0)).abs() < 1e-3, "regular beat repeats");
+    assert!((at(0.25, 100.0) - at(3.25, 100.0)).abs() > 1e-3, "noise does not");
+}
+
+#[test]
+fn tracked_flare_can_take_the_spot_colour_and_shift() {
+    let (w, h) = (160usize, 90usize);
+    let mut img = black(w, h);
+    for y in 40..50 {
+        for x in 40..50 {
+            img.data[y * w + x] = [1.0, 0.2, 0.2, 1.0];
+        }
+    }
+    let go = |set: &[(&str, &[f64])]| {
+        let mut v = vec![("track", &[1.0][..]), ("output", &[1.0]), ("color", &[1.0, 1.0, 1.0, 1.0])];
+        v.extend_from_slice(set);
+        run(&img, &v)
+    };
+    let (plain, tinted) = (go(&[]), go(&[("trackColor", &[1.0])]));
+    let i = 45 * w + 46;
+    assert!(tinted.data[i][1] < 0.5 * plain.data[i][1]);
+    let moved = go(&[("trackShiftX", &[50.0])]);
+    assert!(moved.data[45 * w + 125][0] > plain.data[45 * w + 125][0]);
 }

@@ -47,6 +47,11 @@
 //! Pixels*). The blur is done on premultiplied colour, so transparent areas don't darken the
 //! streaks.
 //!
+//! *From - To* moves the picture from one place, size and turn to another while the shutter is
+//! open. Directional streaks can be shifted, given their own length and shift per colour, and a
+//! softer *Streak Shape*. *Highlight Streaks* streaks only what is brighter than *Streak
+//! Threshold* and adds it over the blurred or the sharp picture.
+//!
 //! ## Bounds
 //!
 //! Streaks stay inside the layer's buffer. On text and shape layers it is the whole
@@ -64,15 +69,16 @@
 // Tests may unwrap and panic: a failing test is supposed to stop.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-use majestic_core::color::mix;
+use majestic_core::color::{light_alpha, mix};
+use majestic_core::finish::FILTER;
 use majestic_core::params::{
-    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider,
+    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, join, point, popup, slider,
 };
-use majestic_core::sample::{Edge, Padded};
+use majestic_core::sample::{Edge, Padded, Wrap, extended};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, par};
 
-pub const PARAMS: &[ParamDef] = &[
-    popup("type", "Blur Type", &["Directional", "Zoom", "Spin"], 0),
+const OWN: &[ParamDef] = &[
+    popup("type", "Blur Type", &["Directional", "Zoom", "Spin", "From - To"], 0),
     // Directional: layer pixels the picture moves while the shutter is open.
     slider("length", "Length", 40.0, 0.0, 4000.0, 0.0, 400.0, 1),
     angle("direction", "Direction", 90.0),
@@ -81,9 +87,33 @@ pub const PARAMS: &[ParamDef] = &[
     slider("zoom", "Zoom Amount", 20.0, 0.0, 95.0, 0.0, 80.0, 1),
     slider("spin", "Spin Angle", 10.0, 0.0, 360.0, 0.0, 90.0, 1),
     popup("smear", "Smear", &["Centered", "Trailing"], 0),
-    popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels"], 0),
+    popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels", "Tile", "Reflect"], 0),
     slider("mix", "Mix", 100.0, 0.0, 100.0, 0.0, 100.0, 1),
+    // From - To: the picture moves from one place to the other while the shutter is open.
+    slider("fromDist", "From Distance", 1.0, 0.01, 100.0, 0.1, 3.0, 3),
+    angle("fromRotate", "From Rotate", 0.0),
+    slider("fromX", "From Shift X", 0.0, -30000.0, 30000.0, -500.0, 500.0, 1),
+    slider("fromY", "From Shift Y", 0.0, -30000.0, 30000.0, -500.0, 500.0, 1),
+    slider("toDist", "To Distance", 0.8, 0.01, 100.0, 0.1, 3.0, 3),
+    angle("toRotate", "To Rotate", 0.0),
+    slider("toX", "To Shift X", 0.0, -30000.0, 30000.0, -500.0, 500.0, 1),
+    slider("toY", "To Shift Y", 0.0, -30000.0, 30000.0, -500.0, 500.0, 1),
+    slider("bias", "Exposure Bias %", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("streaks", "Highlight Streaks %", 0.0, 0.0, 2000.0, 0.0, 400.0, 0),
+    slider("streakThreshold", "Streak Threshold %", 75.0, 0.0, 1000.0, 0.0, 100.0, 1),
+    popup("streakMode", "Streak Blend", &["Add", "Screen"], 0),
+    popup("streakOver", "Streaks Over", &["Blurred Picture", "Sharp Picture"], 0),
+    // Directional only.
+    slider("shift", "Shift", 0.0, -4000.0, 4000.0, -200.0, 200.0, 1),
+    slider("redLength", "Red Length %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("greenLength", "Green Length %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("blueLength", "Blue Length %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("redShift", "Red Shift", 0.0, -4000.0, 4000.0, -100.0, 100.0, 1),
+    slider("greenShift", "Green Shift", 0.0, -4000.0, 4000.0, -100.0, 100.0, 1),
+    slider("blueShift", "Blue Shift", 0.0, -4000.0, 4000.0, -100.0, 100.0, 1),
+    popup("shape", "Streak Shape", &["Box", "Triangle", "Gauss"], 0),
 ];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.speedblur",
@@ -113,6 +143,8 @@ pub enum Motion {
     Zoom([f64; 2]),
     /// Centre; `t` in radians (positive = clockwise on screen).
     Spin([f64; 2]),
+    /// A zoom and turn at once about a fixed point: centre, log scale and radians for `t` = 1.
+    Spiral([f64; 2], f64, f64),
 }
 
 /// One sample's transform `s = c + M (p − c) + o`, as `[m00, m01, m10, m11, ox, oy]` with the
@@ -134,13 +166,18 @@ impl Motion {
                 let (sin, cos) = (t.sin() as f32, t.cos() as f32);
                 [cos, -sin, sin, cos, 0.0, 0.0]
             }
+            Motion::Spiral(_, grow, turn) => {
+                let s = (t * grow).exp();
+                let (sin, cos) = ((s * (t * turn).sin()) as f32, (s * (t * turn).cos()) as f32);
+                [cos, -sin, sin, cos, 0.0, 0.0]
+            }
         }
     }
 
     fn center(self) -> [f64; 2] {
         match self {
             Motion::Directional(_) => [0.0, 0.0],
-            Motion::Zoom(c) | Motion::Spin(c) => c,
+            Motion::Zoom(c) | Motion::Spin(c) | Motion::Spiral(c, ..) => c,
         }
     }
 }
@@ -177,7 +214,7 @@ pub fn passes_for(px: f64) -> usize {
 /// four sample points move linearly along a row (`s = base + step · x`), so each costs one
 /// multiply-add per coordinate instead of a full matrix product, and rows whose samples all
 /// fall inside the padded frame skip the clamping.
-fn gather_pass(img: &Padded, w: usize, h: usize, c: [f64; 2], taps: &[Affine; TAPS]) -> Image {
+fn gather_pass(img: &Padded, w: usize, h: usize, c: [f64; 2], taps: &[Affine; TAPS], share: &[f32; TAPS]) -> Image {
     let mut out = Image::new(w, h);
     if w == 0 {
         return out;
@@ -203,9 +240,9 @@ fn gather_pass(img: &Padded, w: usize, h: usize, c: [f64; 2], taps: &[Affine; TA
                 img.inside(bx[k], by[k]) && img.inside(bx[k] + sx[k] * last, by[k] + sy[k] * last)
             });
             if inside {
-                gather_row::<true>(img, row, &bx, &by, &sx, &sy);
+                gather_row::<true>(img, row, &bx, &by, &sx, &sy, share);
             } else {
-                gather_row::<false>(img, row, &bx, &by, &sx, &sy);
+                gather_row::<false>(img, row, &bx, &by, &sx, &sy, share);
             }
         }
     });
@@ -220,6 +257,7 @@ fn gather_row<const INSIDE: bool>(
     by: &[f32; TAPS],
     sx: &[f32; TAPS],
     sy: &[f32; TAPS],
+    g: &[f32; TAPS],
 ) {
     let at = |x: f32, y: f32| {
         if INSIDE {
@@ -235,10 +273,10 @@ fn gather_row<const INSIDE: bool>(
         let c = at(bx[2] + sx[2] * xf, by[2] + sy[2] * xf);
         let d = at(bx[3] + sx[3] * xf, by[3] + sy[3] * xf);
         *o = [
-            (a[0] + b[0] + c[0] + d[0]) * 0.25,
-            (a[1] + b[1] + c[1] + d[1]) * 0.25,
-            (a[2] + b[2] + c[2] + d[2]) * 0.25,
-            (a[3] + b[3] + c[3] + d[3]) * 0.25,
+            a[0] * g[0] + b[0] * g[1] + c[0] * g[2] + d[0] * g[3],
+            a[1] * g[0] + b[1] * g[1] + c[1] * g[2] + d[1] * g[3],
+            a[2] * g[0] + b[2] * g[1] + c[2] * g[2] + d[2] * g[3],
+            a[3] * g[0] + b[3] * g[1] + c[3] * g[2] + d[3] * g[3],
         ];
         xf += 1.0;
     }
@@ -260,6 +298,12 @@ pub fn speed_blur(
     passes: usize,
     edge: Edge,
 ) -> Image {
+    biased_blur(img, motion, lo, hi, passes, edge, 0.0)
+}
+
+/// [`speed_blur`] with more light (`bias` over 0) or less at the end of the path: the exposure
+/// changes `e^bias` times over it. An exponential splits over the passes as the path does.
+pub fn biased_blur(img: &Image, motion: Motion, lo: f64, hi: f64, passes: usize, edge: Edge, bias: f64) -> Image {
     let (w, h) = (img.width, img.height);
     let passes = passes.clamp(1, MAX_PASSES);
     let n = (TAPS as f64).powi(passes as i32);
@@ -273,7 +317,9 @@ pub fn speed_blur(
     for j in 0..passes {
         let start = lead * 3.0 * step;
         let taps: [Affine; TAPS] = std::array::from_fn(|k| motion.affine(start + k as f64 * step));
-        out = gather_pass(&cur, w, h, c, &taps);
+        let light: [f64; TAPS] = std::array::from_fn(|k| (bias * k as f64 * step / span.max(1e-12)).exp());
+        let all: f64 = light.iter().sum();
+        out = gather_pass(&cur, w, h, c, &taps, &light.map(|v| (v / all) as f32));
         step *= TAPS as f64;
         if j + 1 < passes {
             cur = Padded::new(&out, edge);
@@ -553,42 +599,310 @@ pub fn path_length(motion: Motion, lo: f64, hi: f64, w: usize, h: usize) -> f64 
         Motion::Directional(_) => hi - lo,
         Motion::Spin(c) => farthest_corner(c, w as f64, h as f64) * (hi - lo),
         Motion::Zoom(c) => farthest_corner(c, w as f64, h as f64) * (hi.exp() - lo.exp()),
+        // At most the longer of its two ends' reach, times how much it turns and grows.
+        Motion::Spiral(c, grow, turn) => {
+            farthest_corner(c, w as f64, h as f64) * (lo * grow).exp().max((hi * grow).exp()) * (grow * grow + turn * turn).sqrt() * (hi - lo)
+        }
     }
 }
 
-pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
+/// A turn, zoom and shift of the picture as complex numbers: `z ↦ a·z + b`, about the centre.
+#[derive(Clone, Copy, Debug)]
+struct Pose {
+    a: [f64; 2],
+    b: [f64; 2],
+}
+
+fn cmul(x: [f64; 2], y: [f64; 2]) -> [f64; 2] {
+    [x[0] * y[0] - x[1] * y[1], x[0] * y[1] + x[1] * y[0]]
+}
+
+fn cdiv(x: [f64; 2], y: [f64; 2]) -> [f64; 2] {
+    let n = y[0] * y[0] + y[1] * y[1];
+    let q = cmul(x, [y[0], -y[1]]);
+    [q[0] / n, q[1] / n]
+}
+
+impl Pose {
+    fn read(p: &Params, which: [&str; 4], scale: f64) -> Pose {
+        let s = 1.0 / p.f(which[0]).max(0.01);
+        let (sin, cos) = p.f(which[1]).to_radians().sin_cos();
+        Pose { a: [s * cos, s * sin], b: [p.f(which[2]) * scale, p.f(which[3]) * scale] }
+    }
+
+    fn is_none(self) -> bool {
+        (self.a[0] - 1.0).abs() + self.a[1].abs() < 1e-9 && self.b[0].abs() + self.b[1].abs() < 1e-6
+    }
+}
+
+/// *From - To*: the average of the picture on its way from one pose to the other.
+///
+/// The way is the spiral that zooms, turns and shifts evenly: with `R = to ∘ from⁻¹`, the
+/// picture's place at time `t` is `Rᵗ ∘ from`. So the picture is first posed at *From*, on a
+/// canvas that reaches as far as the path reads past the frame (at most half the frame more on
+/// each side), and then averaged along `R⁻ᵗ`: `Rᵗ` turns and grows about one fixed point, so
+/// the passes of [`speed_blur`] do it at any length. (A whole number of turns without zoom has
+/// no such point: a shift given with it is left out.)
+fn from_to(img: &Image, p: &Params, scale: f64, wrap: Wrap, edge: Edge) -> Image {
+    let (w, h) = (img.width, img.height);
+    let c = p.point("center", [w as f64, h as f64]);
+    let c = if c[0].is_finite() && c[1].is_finite() { c } else { [w as f64 / 2.0, h as f64 / 2.0] };
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let from = Pose::read(p, ["fromDist", "fromRotate", "fromX", "fromY"], scale);
+    let to = Pose::read(p, ["toDist", "toRotate", "toX", "toY"], scale);
+    // to ∘ from⁻¹; the turn is the set one, however many rounds.
+    let a = cdiv(to.a, from.a);
+    let ab = cmul(a, from.b);
+    let b = [to.b[0] - ab[0], to.b[1] - ab[1]];
+    let grow = (a[0] * a[0] + a[1] * a[1]).sqrt().ln();
+    let turn = (p.f("toRotate") - p.f("fromRotate")).to_radians();
+    let shift = (b[0] * b[0] + b[1] * b[1]).sqrt();
+    let one = [1.0 - a[0], -a[1]];
+    let apart = one[0].abs() + one[1].abs();
+    // Reading the picture at the inverse of its movement. A fixed point a million pixels away
+    // is a plain shift (and too far for f32 to turn about).
+    let still = grow.abs() + turn.abs() < 1e-6 || (shift > 0.0 && apart * 1e6 < shift && turn.abs() < 1.0);
+    let (motion, hi) = if still {
+        let d = if shift > 0.0 { [-b[0] / shift, -b[1] / shift] } else { [1.0, 0.0] };
+        (Motion::Directional(d), shift)
+    } else {
+        let fixed = if apart < 1e-9 { [0.0, 0.0] } else { cdiv(b, one) };
+        (Motion::Spiral([c[0] + fixed[0], c[1] + fixed[1]], -grow, -turn), 1.0)
+    };
+    let share = (p.f("bias") / 100.0).clamp(0.01, 0.99);
+    let bias = 2.0 * (share / (1.0 - share)).ln();
+
+    // How far past the frame the path reads, from its corners.
+    let (wf, hf) = (w as f64, h as f64);
+    let (mut mx, mut my) = (0.0f64, 0.0f64);
+    for k in 1..=8 {
+        let m = motion.affine(hi * f64::from(k) / 8.0);
+        let o = motion.center();
+        for corner in [[0.0, 0.0], [wf, 0.0], [0.0, hf], [wf, hf]] {
+            let (dx, dy) = (corner[0] - o[0], corner[1] - o[1]);
+            let x = o[0] + f64::from(m[0]) * dx + f64::from(m[1]) * dy + f64::from(m[4]);
+            let y = o[1] + f64::from(m[2]) * dx + f64::from(m[3]) * dy + f64::from(m[5]);
+            mx = mx.max(-x).max(x - wf);
+            my = my.max(-y).max(y - hf);
+        }
+    }
+    let pad = |m: f64, n: usize| if m.is_finite() && m > 0.5 { (m.ceil() as usize + 1).min(n / 2) } else { 0 };
+    let (mx, my) = (pad(mx, w), pad(my, h));
+    let (bw, bh) = (w + 2 * mx, h + 2 * my);
+
+    let posed = if from.is_none() && mx == 0 && my == 0 {
+        img.clone()
+    } else {
+        let src = Padded::new(img, edge);
+        let mut posed = Image::new(bw, bh);
+        par::rows(&mut posed.data, bw, |y0, band| {
+            for (i, o) in band.iter_mut().enumerate() {
+                let z = [(i % bw) as f64 + 0.5 - mx as f64 - c[0] - from.b[0], (y0 + i / bw) as f64 + 0.5 - my as f64 - c[1] - from.b[1]];
+                let q = cdiv(z, from.a);
+                let (x, y) = ((q[0] + c[0]) as f32, (q[1] + c[1]) as f32);
+                *o = src.at(wrap.fold(x, w as f32), wrap.fold(y, h as f32));
+            }
+        });
+        posed
+    };
+    // The motion's centre on the canvas.
+    let motion = match motion {
+        Motion::Spiral(o, g, t) => Motion::Spiral([o[0] + mx as f64, o[1] + my as f64], g, t),
+        m => m,
+    };
+    let path = path_length(motion, 0.0, hi, bw, bh);
+    let moved = if !(path.is_finite() && path >= 0.05) {
+        posed
+    } else {
+        match motion {
+            Motion::Directional(d) if bias.abs() < 1e-6 => directional_blur(&posed, d, 0.0, hi, edge),
+            _ => biased_blur(&posed, motion, 0.0, hi, passes_for(path), edge, bias),
+        }
+    };
+    if mx == 0 && my == 0 {
+        return moved;
+    }
+    let mut out = Image::new(w, h);
+    par::rows(&mut out.data, w, |y0, band| {
+        for (j, row) in band.chunks_exact_mut(w).enumerate() {
+            let at = (y0 + j + my) * bw + mx;
+            if let Some(line) = moved.data.get(at..at + w) {
+                row.copy_from_slice(line);
+            }
+        }
+    });
+    out
+}
+
+pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    let (w, h) = (frame.width, frame.height);
+    if w.saturating_mul(h) > MAX_PIXELS {
+        return Err(Error::TooLarge);
+    }
+    let wrap = match p.e("edges") {
+        2 => Wrap::Tile,
+        3 => Wrap::Reflect,
+        _ => Wrap::No,
+    };
+    majestic_core::finish::filter(frame, p, time, |frame, p, _| {
+        if wrap == Wrap::No || p.e("type") == 3 {
+            return draw(frame, p);
+        }
+        // Blur the picture with its wrapped surroundings, as far as the blur reaches.
+        let (motion, lo, hi) = plan(p, w, h, frame.scale);
+        let shifted = ["shift", "redShift", "greenShift", "blueShift"].iter().map(|id| p.f(id).abs()).sum::<f64>() * frame.scale.abs();
+        let longest = ["redLength", "greenLength", "blueLength"].iter().map(|id| p.f(id) / 100.0).fold(1.0, f64::max);
+        let reach = path_length(motion, lo, hi, w, h) * longest + shifted + 2.0;
+        let (mx, my) = (reach.min(w as f64 * 0.5) as usize, reach.min(h as f64 * 0.5) as usize);
+        let mut big = extended(frame.pixels, w, h, mx, my, wrap);
+        let c = p.point("center", [w as f64, h as f64]);
+        let flat = p.flat_with_point("center", [c[0] + mx as f64, c[1] + my as f64]);
+        draw(&mut Frame { width: big.width, height: big.height, pixels: &mut big.data, scale: frame.scale }, &p.with_flat(&flat))?;
+        par::rows(frame.pixels, w, |y0, band| {
+            for (j, row) in band.chunks_exact_mut(w).enumerate() {
+                let at = (y0 + j + my) * big.width + mx;
+                row.copy_from_slice(&big.data[at..at + w]);
+            }
+        });
+        Ok(())
+    })
+}
+
+/// The Directional controls beyond length and direction.
+struct Lines {
+    /// Length of red, green and blue relative to *Length*.
+    length: [f64; 3],
+    /// How far red, green and blue are moved along the direction (buffer pixels).
+    shift: [f64; 3],
+    /// Box passes: 1 Box, 2 Triangle, 3 Gauss.
+    passes: usize,
+}
+
+impl Lines {
+    fn read(p: &Params, scale: f64) -> Lines {
+        let all = p.f("shift");
+        let scale = if scale.is_finite() { scale } else { 1.0 };
+        Lines {
+            length: ["redLength", "greenLength", "blueLength"].map(|id| p.f(id) / 100.0),
+            shift: ["redShift", "greenShift", "blueShift"].map(|id| (all + p.f(id)) * scale),
+            passes: p.e("shape") + 1,
+        }
+    }
+
+    fn plain(&self) -> bool {
+        self.length == [1.0; 3] && self.shift == [0.0; 3] && self.passes == 1
+    }
+}
+
+/// `src` blurred as the parameters say.
+fn blurred(src: &Image, p: &Params, scale: f64, wrap: Wrap, edge: Edge) -> Image {
+    let (w, h) = (src.width, src.height);
+    if p.e("type") == 3 {
+        return from_to(src, p, scale, wrap, edge);
+    }
+    let (motion, lo, hi) = plan(p, w, h, scale);
+    let bias = (p.f("bias") / 100.0).clamp(0.01, 0.99);
+    let bias = 2.0 * (bias / (1.0 - bias)).ln();
+    let one = |lo: f64, hi: f64| {
+        let path = path_length(motion, lo, hi, w, h);
+        match motion {
+            Motion::Directional(d) if hi - lo < 0.05 => {
+                // No length: a shift at most.
+                if lo.abs() < 1e-6 { src.clone() } else { directional_blur(src, d, lo, lo + 1e-3, edge) }
+            }
+            _ if !(path.is_finite() && path >= 0.05) => src.clone(),
+            _ if bias.abs() > 1e-6 => biased_blur(src, motion, lo, hi, passes_for(path), edge, bias),
+            Motion::Directional(d) => directional_blur(src, d, lo, hi, edge),
+            _ if polar::points(motion, w, h) <= polar::MAX_POINTS_PER_PIXEL * (w * h) as f64 => {
+                polar::blur(src, motion, lo, hi, edge)
+            }
+            _ => speed_blur(src, motion, lo, hi, passes_for(path), edge),
+        }
+    };
+    let Motion::Directional(d) = motion else {
+        return one(lo, hi);
+    };
+    let lines = Lines::read(p, scale);
+    if lines.plain() {
+        return one(lo, hi);
+    }
+    // One channel's streak: its own length about the same middle, then moved.
+    let streak = |c: usize| {
+        let (mid, half) = ((lo + hi) / 2.0 * lines.length[c], (hi - lo) / 2.0 * lines.length[c]);
+        let mut out = one(mid - half - lines.shift[c], mid + half - lines.shift[c]);
+        // Softer shapes: more passes about the pixel itself.
+        for _ in 1..lines.passes {
+            if half > 0.025 {
+                out = directional_blur(&out, d, -half, half, edge);
+            }
+        }
+        out
+    };
+    let green = streak(1);
+    let same = |c: usize| lines.length[c] == lines.length[1] && lines.shift[c] == lines.shift[1];
+    let mut out = green.clone();
+    for c in [0, 2] {
+        if !same(c) {
+            let own = streak(c);
+            par::each(&mut out.data, |i, o| {
+                o[c] = own.data[i][c];
+                o[3] = o[3].max(own.data[i][3]);
+            });
+        }
+    }
+    out
+}
+
+fn draw(frame: &mut Frame, p: &Params) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
     }
     let amount = (p.f("mix") / 100.0) as f32;
-    let (motion, lo, hi) = plan(p, w, h, frame.scale);
-    let path_px = path_length(motion, lo, hi, w, h);
-    // Under a twentieth of a pixel of motion is invisible.
-    if amount <= 0.0
-        || !(path_px.is_finite() && lo.is_finite() && hi.is_finite())
-        || path_px < 0.05
-        || w == 0
-        || h == 0
-    {
+    let scale = frame.scale;
+    let (motion, lo, hi) = plan(p, w, h, scale);
+    let moves = match motion {
+        _ if p.e("type") == 3 => true,
+        Motion::Directional(_) if !Lines::read(p, scale).plain() => true,
+        // Under a twentieth of a pixel of motion is invisible.
+        _ => path_length(motion, lo, hi, w, h) >= 0.05,
+    };
+    if amount.is_nan() || amount <= 0.0 || !(lo.is_finite() && hi.is_finite()) || !moves || w == 0 || h == 0 {
         return Ok(());
     }
-    let passes = passes_for(path_px);
-    let edge = if p.e("edges") == 1 {
-        Edge::Repeat
-    } else {
-        Edge::Transparent
+    let wrap = match p.e("edges") {
+        2 => Wrap::Tile,
+        3 => Wrap::Reflect,
+        _ => Wrap::No,
     };
+    // (Tile and Reflect: beyond the wrapped surroundings, their edge again.)
+    let edge = if p.e("edges") == 0 { Edge::Transparent } else { Edge::Repeat };
     let src = Image::from_pixels(w, h, frame.pixels);
-    let blurred = match motion {
-        Motion::Directional(d) => directional_blur(&src, d, lo, hi, edge),
-        _ if polar::points(motion, w, h) <= polar::MAX_POINTS_PER_PIXEL * (w * h) as f64 => {
-            polar::blur(&src, motion, lo, hi, edge)
-        }
-        _ => speed_blur(&src, motion, lo, hi, passes, edge),
-    };
+    let streaks = (p.f("streaks") / 100.0) as f32;
+    let sharp = streaks > 0.0 && p.e("streakOver") == 1;
+    let mut out = if sharp { src.clone() } else { blurred(&src, p, scale, wrap, edge) };
+    if streaks > 0.0 {
+        // Only what is brighter than the threshold, streaked and laid over.
+        let threshold = (p.f("streakThreshold") / 100.0) as f32;
+        let mut bright = src.clone();
+        par::each(&mut bright.data, |_, px| {
+            let a = px[3];
+            let c: [f32; 3] = std::array::from_fn(|k| (px[k] - threshold * a).max(0.0));
+            *px = [c[0], c[1], c[2], light_alpha(c)];
+        });
+        let lit = blurred(&bright, p, scale, wrap, edge);
+        let screen = p.e("streakMode") == 1;
+        par::each(&mut out.data, |i, o| {
+            let g = lit.data[i].map(|v| v * streaks);
+            for k in 0..3 {
+                o[k] += if screen { g[k].clamp(0.0, 1.0) * (1.0 - o[k]).max(0.0) } else { g[k].max(0.0) };
+            }
+            let a = g[3].clamp(0.0, 1.0);
+            o[3] = (o[3] + a - o[3] * a).clamp(0.0, 1.0);
+        });
+    }
     par::rows(frame.pixels, w, |y0, band| {
-        for (o, b) in band.iter_mut().zip(&blurred.data[y0 * w..]) {
+        for (o, b) in band.iter_mut().zip(&out.data[y0 * w..]) {
             *o = if amount >= 1.0 {
                 *b
             } else {

@@ -23,6 +23,13 @@
 //!   its own moment), as a ring-shaped bump `Height · sin(2π(r − R)/Wavelength)` under a
 //!   Gaussian envelope one wavelength wide.
 //!
+//! * **Puff**: bright parts of the picture swell (negative Amount: shrivel), up the slope of its
+//!   brightness smoothed over *Puff Smoothness* px.
+//!
+//! *Shape Height* and *Shape Rotation* make the round warps (Bubble, Vortex, Ripples, Magnify,
+//! Puddle) elliptical. See [`adjust`] for the amounts per axis and colour and the picture's own
+//! zoom, turn and shift; *Edges* can tile or reflect the picture.
+//!
 //! Amount is in % (−100…100 on the slider). Distances are layer pixels; Waves and Ripples move
 //! with time at *Speed* cycles per second.
 
@@ -38,13 +45,17 @@
 
 use majestic_core::fast::{atan2_turns, sin_turns};
 use majestic_core::noise::{hash2, unit};
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider};
-use majestic_core::sample::{Edge, Padded};
-use majestic_core::{Error, Frame, MAX_PIXELS};
+use majestic_core::params::{self, AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider};
+use majestic_core::sample::Padded;
+use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px, par};
 
-pub const MODES: &[&str] = &["Bubble", "Vortex", "Fish-Eye", "Polar", "Waves", "Ripples", "Magnify", "Waves 2", "Puddle"];
+use majestic_core::adjust::{self, Adjust};
 
-pub const PARAMS: &[ParamDef] = &[
+pub const MODES: &[&str] = &["Bubble", "Vortex", "Fish-Eye", "Polar", "Waves", "Ripples", "Magnify", "Waves 2", "Puddle", "Puff"];
+
+pub const PARAMS: &[ParamDef] = &params::join::<{ OWN.len() + adjust::ADJUST.len() + MORE.len() }>(&[OWN, adjust::ADJUST, MORE]);
+
+const OWN: &[ParamDef] = &[
     popup("mode", "Warp", MODES, 0),
     point("center", "Center", [0.5, 0.5]),
     slider("radius", "Radius", 300.0, 0.0, 20_000.0, 0.0, 1500.0, 1),
@@ -53,12 +64,29 @@ pub const PARAMS: &[ParamDef] = &[
     slider("wavelength", "Wavelength", 80.0, 1.0, 10_000.0, 5.0, 500.0, 1),
     slider("speed", "Wave Speed (cycles/s)", 1.0, -100.0, 100.0, -5.0, 5.0, 2),
     angle("direction", "Wave Direction", 0.0),
-    popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels"], 1),
+    popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels", "Tile", "Reflect"], 3),
     // 1.20.0
     angle("direction2", "Direction 2 (Waves 2)", 60.0),
     slider("wave2", "Wave 2 Size %", 70.0, 5.0, 500.0, 10.0, 200.0, 0),
     slider("drops", "Drops (Puddle)", 6.0, 1.0, 64.0, 1.0, 24.0, 0),
     slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
+];
+
+/// Added after [`adjust::ADJUST`].
+const MORE: &[ParamDef] = &[
+    angle("phase", "Wave Phase", 0.0),
+    slider("shapeHeight", "Shape Height %", 100.0, 5.0, 2000.0, 25.0, 400.0, 0),
+    angle("shapeAngle", "Shape Rotation", 0.0),
+    slider("inner", "Inner Radius", 0.0, 0.0, 20_000.0, 0.0, 500.0, 1),
+    slider("vortexSpeed", "Vortex Speed (turns/s)", 0.0, -100.0, 100.0, -2.0, 2.0, 2),
+    slider("lensEdge", "Lens Edge Width % (Magnify)", 15.0, 0.1, 100.0, 0.1, 100.0, 1),
+    angle("polarAngle", "Polar Angle", 0.0),
+    slider("polarRepeats", "Polar Repeats", 1.0, 0.01, 100.0, 0.25, 8.0, 2),
+    slider("polarInner", "Polar Inner Radius %", 0.0, -500.0, 500.0, 0.0, 100.0, 1),
+    slider("polarOuter", "Polar Outer Radius %", 100.0, -500.0, 500.0, 10.0, 200.0, 1),
+    slider("wave2Height", "Wave 2 Height %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("wave2Speed", "Wave 2 Speed %", 130.0, -1000.0, 1000.0, -300.0, 300.0, 0),
+    slider("puffSmooth", "Puff Smoothness", 40.0, 1.0, 1000.0, 2.0, 200.0, 1),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -93,6 +121,17 @@ pub struct Warp {
     pub cycles: f32,
     pub drops: u32,
     pub seed: u32,
+    /// Height of the round warps' shape against its width, and its turn (sine, cosine).
+    pub tall: f32,
+    pub tilt: [f32; 2],
+    pub inner: f32,
+    pub spin: f32,
+    pub edge: f32,
+    /// Polar: turn (in turns), repeats, inner and outer radius (fractions of half the diagonal).
+    pub polar: [f32; 4],
+    pub height2: f32,
+    /// A round warp with an elliptical shape.
+    shaped: bool,
 }
 
 impl Warp {
@@ -105,14 +144,31 @@ impl Warp {
         let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let a = f("direction", 0.0).to_radians();
         let t = if time.is_finite() { time } else { 0.0 };
+        let (ts, tc) = f("shapeAngle", 0.0).to_radians().sin_cos();
+        let shaped = (f("shapeHeight", 100.0) != 100.0 || ts != 0.0) && matches!(p.e("mode"), 0 | 1 | 5 | 6);
+        let pct = |id: &str, fb: f64| (f(id, fb).clamp(-10_000.0, 10_000.0) / 100.0) as f32;
+        let shift = f("phase", 0.0) / 360.0;
         Warp {
+            tall: pct("shapeHeight", 100.0).clamp(0.05, 20.0),
+            tilt: [ts as f32, tc as f32],
+            inner: (f("inner", 0.0).clamp(0.0, 20_000.0) * s) as f32,
+            spin: (f("vortexSpeed", 0.0).clamp(-100.0, 100.0) * t) as f32,
+            edge: pct("lensEdge", 15.0).clamp(0.001, 1.0),
+            polar: [
+                (f("polarAngle", 0.0) / 360.0).rem_euclid(1.0) as f32,
+                f("polarRepeats", 1.0).clamp(0.01, 100.0) as f32,
+                pct("polarInner", 0.0),
+                pct("polarOuter", 100.0),
+            ],
+            height2: pct("wave2Height", 100.0).max(0.0),
+            shaped,
             mode: p.e("mode"),
             c: [c[0] as f32, c[1] as f32],
             radius: (f("radius", 300.0).max(0.0) * s) as f32,
             k: (f("amount", 50.0).clamp(-400.0, 400.0) / 100.0) as f32,
             height: (f("height", 20.0).max(0.0) * s) as f32,
             wavelength: (f("wavelength", 80.0).max(1.0) * s) as f32,
-            phase: (f("speed", 1.0) * t).rem_euclid(1.0) as f32,
+            phase: (f("speed", 1.0) * t + shift).rem_euclid(1.0) as f32,
             dir: [a.sin() as f32, -a.cos() as f32],
             half_diag: ((w * w + h * h) as f32).sqrt() / 2.0,
             size: [w as f32, h as f32],
@@ -121,7 +177,7 @@ impl Warp {
                 [a2.sin() as f32, -a2.cos() as f32]
             },
             wavelength2: (f("wavelength", 80.0).max(1.0) * s * f("wave2", 70.0).clamp(5.0, 500.0) / 100.0) as f32,
-            phase2: (f("speed", 1.0) * t * 1.3).rem_euclid(1.0) as f32,
+            phase2: (f("speed", 1.0) * t * f("wave2Speed", 130.0).clamp(-1000.0, 1000.0) / 100.0 + shift).rem_euclid(1.0) as f32,
             cycles: (f("speed", 1.0) * t) as f32,
             drops: f("drops", 6.0).clamp(1.0, 64.0) as u32,
             seed: f("seed", 0.0).clamp(0.0, 1e9) as u32,
@@ -129,7 +185,28 @@ impl Warp {
     }
 
     /// Where output point `p` reads the picture.
+    #[inline(always)]
     pub fn source(&self, p: [f32; 2]) -> [f32; 2] {
+        // Elliptical shapes: into the shape's own frame (turned, its height made equal to its
+        // width) and back.
+        let at = if self.shaped { self.into_shape(p, self.c) } else { p };
+        let q = self.round(at);
+        if !self.shaped {
+            return q;
+        }
+        let [s, co] = self.tilt;
+        let (x, y) = (q[0] - self.c[0], (q[1] - self.c[1]) * self.tall);
+        [self.c[0] + x * co - y * s, self.c[1] + x * s + y * co]
+    }
+
+    fn into_shape(&self, p: [f32; 2], c: [f32; 2]) -> [f32; 2] {
+        let [s, co] = self.tilt;
+        let (x, y) = (p[0] - c[0], p[1] - c[1]);
+        [c[0] + x * co + y * s, c[1] + (-x * s + y * co) / self.tall]
+    }
+
+    #[inline(always)]
+    fn round(&self, p: [f32; 2]) -> [f32; 2] {
         let d = [p[0] - self.c[0], p[1] - self.c[1]];
         let r = (d[0] * d[0] + d[1] * d[1]).sqrt();
         let t = if self.radius > 0.0 { r / self.radius } else { f32::INFINITY };
@@ -139,7 +216,8 @@ impl Warp {
                 if t >= 1.0 {
                     return p;
                 }
-                let turn = self.k * (1.0 - t) * (1.0 - t);
+                let t = if self.inner > 0.0 { ((r - self.inner) / (self.radius - self.inner).max(1.0)).clamp(0.0, 1.0) } else { t };
+                let turn = (self.k + self.spin) * (1.0 - t) * (1.0 - t);
                 let (s, co) = (sin_turns(turn), sin_turns(turn + 0.25));
                 [self.c[0] + d[0] * co - d[1] * s, self.c[1] + d[0] * s + d[1] * co]
             }
@@ -150,7 +228,10 @@ impl Warp {
             3 => {
                 // Angle (from straight up, clockwise) across the width, radius down the height.
                 let ang = (atan2_turns(d[0], -d[1]) + 0.5).rem_euclid(1.0);
-                let polar = [ang * self.size[0], r / self.half_diag.max(1.0) * self.size[1]];
+                let [turn, repeats, lo, hi] = self.polar;
+                let ang = if turn == 0.0 && repeats == 1.0 { ang } else { ((ang - turn) * repeats).rem_euclid(1.0) };
+                let span = if (hi - lo).abs() < 1e-3 { 1e-3 } else { hi - lo };
+                let polar = [ang * self.size[0], (r / self.half_diag.max(1.0) - lo) / span * self.size[1]];
                 let m = self.k.clamp(0.0, 1.0);
                 [p[0] + (polar[0] - p[0]) * m, p[1] + (polar[1] - p[1]) * m]
             }
@@ -165,15 +246,17 @@ impl Warp {
                     return p;
                 }
                 let fall = (1.0 - t) * (1.0 - t);
-                let nr = r + self.height * sin_turns(r / self.wavelength - self.phase) * fall;
+                // Still inside the inner radius, coming in over half a wavelength.
+                let rise = if self.inner > 0.0 { ((r - self.inner) / (self.wavelength * 0.5)).clamp(0.0, 1.0) } else { 1.0 };
+                let nr = r + self.height * sin_turns(r / self.wavelength - self.phase) * fall * rise;
                 scaled(nr / r)
             }
             7 => {
                 let mut q = p;
-                for (dir, wl, ph) in [(self.dir, self.wavelength, self.phase), (self.dir2, self.wavelength2, self.phase2)] {
+                for (dir, wl, ph, amp) in [(self.dir, self.wavelength, self.phase, 1.0), (self.dir2, self.wavelength2, self.phase2, self.height2)] {
                     let across = [-dir[1], dir[0]];
                     let s = p[0] * across[0] + p[1] * across[1];
-                    let off = self.height * 0.7 * sin_turns(s / wl - ph);
+                    let off = self.height * 0.7 * amp * sin_turns(s / wl - ph);
                     q = [q[0] + dir[0] * off, q[1] + dir[1] * off];
                 }
                 q
@@ -187,10 +270,14 @@ impl Warp {
                     let age = tau - cycle;
                     let hh = hash2(k, cycle as i32 as u32, self.seed);
                     let c = [unit(hh) * self.size[0], unit(hh.rotate_left(13) ^ 0x5bd1) * self.size[1]];
-                    let d = [p[0] - c[0], p[1] - c[1]];
+                    let mut d = [p[0] - c[0], p[1] - c[1]];
+                    if self.tall != 1.0 || self.tilt != [0.0, 1.0] {
+                        let e = self.into_shape(p, c);
+                        d = [e[0] - c[0], e[1] - c[1]];
+                    }
                     let r = (d[0] * d[0] + d[1] * d[1]).sqrt();
                     let ring = age * self.radius.max(1.0);
-                    let x = (r - ring) / self.wavelength;
+                    let x = (r - ring) / self.wavelength - self.phase_shift();
                     if x.abs() > 3.0 || r < 1e-3 {
                         continue;
                     }
@@ -205,7 +292,7 @@ impl Warp {
                 }
                 let zoom = (self.k * 2.0).exp2();
                 let inner = 1.0 / zoom.max(1e-3);
-                let b = ((t - 0.85) / 0.15).clamp(0.0, 1.0);
+                let b = ((t - (1.0 - self.edge)) / self.edge).clamp(0.0, 1.0);
                 let b = b * b * (3.0 - 2.0 * b);
                 scaled(inner + (1.0 - inner) * b)
             }
@@ -219,12 +306,50 @@ impl Warp {
         }
     }
 
+    /// Puddle's rings are born at speed 0 too, so its phase only comes from *Wave Phase*.
+    fn phase_shift(&self) -> f32 {
+        (self.phase - self.cycles.rem_euclid(1.0)).rem_euclid(1.0)
+    }
+
     /// True when the warp moves nothing.
     pub fn is_identity(&self) -> bool {
         match self.mode {
-            0..=3 | 6 => self.k == 0.0 || (self.radius <= 0.0 && matches!(self.mode, 0 | 1 | 6)),
+            0..=3 | 6 | 9 => (self.k == 0.0 && !(self.mode == 1 && self.spin != 0.0)) || (self.radius <= 0.0 && matches!(self.mode, 0 | 1 | 6)),
             _ => self.height == 0.0 || (matches!(self.mode, 5 | 8) && self.radius <= 0.0),
         }
+    }
+}
+
+/// Puff's displacement: up the slope of the picture's own smoothed brightness, so bright parts
+/// swell (or, with a negative Amount, shrivel). Worked out on a smaller copy.
+fn puff(pixels: &[Px], w: usize, h: usize, smooth: f32, k: f32) -> impl Fn(f32, f32) -> [f32; 2] + Sync + use<> {
+    let step = ((smooth / 4.0) as usize).clamp(1, 64);
+    let (gw, gh) = (w.div_ceil(step) + 1, h.div_ceil(step) + 1);
+    let mut small = Image::new(gw, gh);
+    par::each(&mut small.data, |i, o| {
+        let (x0, y0) = ((i % gw) * step, (i / gw) * step);
+        let (mut sum, mut n) = (0.0f32, 0.0f32);
+        for y in (y0.min(h - 1)..(y0 + step).min(h).max(y0.min(h - 1) + 1)).step_by((step / 4).max(1)) {
+            for x in (x0.min(w - 1)..(x0 + step).min(w).max(x0.min(w - 1) + 1)).step_by((step / 4).max(1)) {
+                if let Some(q) = pixels.get(y * w + x) {
+                    let v = 0.2126 * q[0] + 0.7152 * q[1] + 0.0722 * q[2];
+                    sum += if v.is_finite() { v.clamp(0.0, 4.0) } else { 0.0 };
+                    n += 1.0;
+                }
+            }
+        }
+        *o = [sum / n.max(1.0), 0.0, 0.0, 1.0];
+    });
+    let sg = f64::from(smooth / step as f32);
+    majestic_core::blur::gaussian(&mut small, sg, sg);
+    let field = Padded::of(gw, gh, &small.data, majestic_core::sample::Edge::Repeat);
+    let inv = 1.0 / step as f32;
+    let gain = smooth * 2.5 * k;
+    move |x: f32, y: f32| {
+        let (u, v) = (x * inv, y * inv);
+        let dx = field.at(u + 0.5, v)[0] - field.at(u - 0.5, v)[0];
+        let dy = field.at(u, v + 0.5)[0] - field.at(u, v - 0.5)[0];
+        [dx * inv * gain, dy * inv * gain]
     }
 }
 
@@ -237,16 +362,44 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         return Ok(());
     }
     let warp = Warp::new(p, w, h, frame.scale, time);
-    if warp.is_identity() {
+    let edges = p.e("edges");
+    let adj = Adjust::new(p, w, h, frame.scale, edges);
+    if warp.is_identity() && !adj.moves_picture() {
         return Ok(());
     }
-    let edge = if p.e("edges") == 1 { Edge::Repeat } else { Edge::Transparent };
-    let src = Padded::of(w, h, frame.pixels, edge);
-    majestic_core::par::rows(frame.pixels, w, |y0, band| {
+    let puffed = (warp.mode == 9).then(|| {
+        let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale } else { 1.0 };
+        let v = p.f("puffSmooth");
+        let smooth = (if v.is_finite() { v.clamp(1.0, 1000.0) } else { 40.0 } * s) as f32;
+        puff(frame.pixels, w, h, smooth.max(0.5), warp.k)
+    });
+    let src = Padded::of(w, h, frame.pixels, Adjust::edge(edges));
+    let plain = adj.plain();
+    let wraps = edges >= 2;
+    // The plain loop on its own: nothing but the warp (and the wrap) per pixel.
+    if plain && puffed.is_none() && !warp.shaped {
+        par::rows(frame.pixels, w, |y0, band| {
+            for (i, px) in band.iter_mut().enumerate() {
+                let mut q = warp.round([(i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5]);
+                if wraps {
+                    q = adj.fold(q);
+                }
+                *px = src.at(q[0], q[1]);
+            }
+        });
+        return Ok(());
+    }
+    par::rows(frame.pixels, w, |y0, band| {
         for (i, px) in band.iter_mut().enumerate() {
-            let (x, y) = ((i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
-            let q = warp.source([x, y]);
-            *px = src.at(q[0], q[1]);
+            let at = [(i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5];
+            let q = match &puffed {
+                Some(f) => {
+                    let d = f(at[0], at[1]);
+                    [at[0] + d[0], at[1] + d[1]]
+                }
+                None => warp.source(at),
+            };
+            *px = adj.sample(&src, at, [q[0] - at[0], q[1] - at[1]], [1.0; 3]);
         }
     });
     Ok(())

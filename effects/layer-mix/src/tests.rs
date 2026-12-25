@@ -52,7 +52,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_LayerMix");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 29);
+    assert_eq!(flat_len(PARAMS), 29 + 14);
 }
 
 #[test]
@@ -142,4 +142,62 @@ fn lens_warp_with_chroma_splits_the_channels() {
     let a: Vec<Px> = (0..W * H).map(|i| if i % 4 < 2 { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] }).collect();
     let o = run(&a, Some(&boxed()), &[("mode", &[3.0]), ("lensBlur", &[0.0]), ("lensWarp", &[3.0]), ("lensSmooth", &[2.0]), ("lensChroma", &[80.0])]).unwrap();
     assert!(o.iter().any(|p| (p[0] - p[2]).abs() > 0.2), "red and blue land apart");
+}
+
+fn flat(v: f32, a: f32) -> Vec<Px> {
+    vec![[v * a, v * a, v * a, a]; W * H]
+}
+
+#[test]
+fn the_added_blend_modes_and_operations() {
+    let (a, b) = (flat(0.25, 1.0), flat(0.5, 1.0));
+    let blend = |m: f64| run(&a, Some(&b), &[("blend", &[m])]).unwrap()[0][0];
+    let near = |x: f32, y: f32| assert!((x - y).abs() < 1e-5, "{x} {y}");
+    near(blend(18.0), 0.25); // Subtract
+    near(blend(19.0), 0.0); // Linear Burn
+    near(blend(20.0), 0.0); // Linear Light
+    near(blend(21.0), 0.0); // Vivid Light: burn by 0.5
+    near(blend(22.0), 0.5); // Pin Light
+    // Dissolve: a half-opaque layer shows entirely in about half the pixels.
+    let o = run(&flat(1.0, 0.5), Some(&flat(0.0, 1.0)), &[("blend", &[17.0])]).unwrap();
+    assert!(o.iter().all(|p| p[0] == 0.0 || p[0] == 1.0));
+    let on = o.iter().filter(|p| p[0] == 1.0).count();
+    assert!(on > W * H / 3 && on < 2 * W * H / 3, "{on}");
+    let op = |k: f64| run(&a, Some(&b), &[("mode", &[1.0]), ("op", &[k])]).unwrap()[0][0];
+    near(op(12.0), 0.25); // Overlay
+    near(op(13.0), f32::from(64u8 & 128) / 255.0);
+    near(op(14.0), f32::from(64u8 | 128) / 255.0);
+    near(op(15.0), 0.5); // 0.25 in steps of 0.5
+}
+
+#[test]
+fn inputs_and_result_can_be_graded_and_blurred() {
+    let (a, b) = (flat(0.25, 1.0), flat(0.5, 1.0));
+    let add = |set: &[(&str, &[f64])]| run(&a, Some(&b), &[set, &[("blend", &[1.0][..])]].concat()).unwrap()[0][0];
+    let near = |x: f32, y: f32| assert!((x - y).abs() < 1e-4, "{x} {y}");
+    near(add(&[]), 0.75);
+    near(add(&[("aLights", &[200.0])]), 1.0);
+    near(add(&[("bLights", &[0.0])]), 0.25);
+    near(add(&[("aDarks", &[20.0])]), 0.75 + 0.15);
+    near(add(&[("bDarks", &[20.0])]), 0.75 + 0.1);
+    near(add(&[("resLights", &[50.0])]), 0.375);
+    near(add(&[("resDarks", &[100.0])]), 1.0);
+    // Saturation and hue on a red pixel.
+    let red = vec![[0.8, 0.1, 0.1, 1.0f32]; W * H];
+    let none = flat(0.0, 0.0);
+    for (side, front, back) in [("a", &red, &none), ("b", &none, &red), ("res", &red, &none)] {
+        let sat = format!("{side}Sat");
+        let o = run(front, Some(back), &[(&sat, &[0.0])]).unwrap()[0];
+        assert!((o[0] - o[1]).abs() < 1e-4, "{side}: {o:?}");
+        let hue = format!("{side}Hue");
+        let o = run(front, Some(back), &[(&hue, &[120.0])]).unwrap()[0];
+        assert!(o[1] > o[0], "{side}: {o:?}");
+    }
+    // Blur spreads the edge of a box.
+    let mut boxed = flat(0.0, 0.0);
+    boxed[10 * W + 20] = [1.0; 4];
+    for (id, front, back) in [("aBlur", &boxed, &none), ("bBlur", &none, &boxed)] {
+        let o = run(front, Some(back), &[(id, &[6.0])]).unwrap();
+        assert!(o[10 * W + 23][3] > 0.001 && o[10 * W + 20][3] < 0.5, "{id}");
+    }
 }

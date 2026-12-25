@@ -16,6 +16,7 @@
 //! Sony S-Log3 / S-Gamut3.Cine; Panasonic V-Log / V-Gamut; RED Log3G10 / REDWideGamutRGB;
 //! Cineon log (printing density, Rec.709 primaries).
 //!
+//! *Switch From And To* runs the conversion the other way round.
 //! *Exposure* (stops) is applied in linear light between the two. *Clamp* keeps the result in
 //! 0–1 (for 8-bit display); off, values outside it pass through (32-bit projects). *Mix*
 //! blends with the original.
@@ -56,6 +57,7 @@ pub const PARAMS: &[ParamDef] = &[
     slider("exposure", "Exposure (stops)", 0.0, -20.0, 20.0, -5.0, 5.0, 2),
     checkbox("clamp", "Clamp", false),
     slider("mix", "Mix", 100.0, 0.0, 100.0, 0.0, 100.0, 1),
+    checkbox("swap", "Switch From And To", false),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -260,7 +262,10 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     }
     let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
     let mix = (fin(p.f("mix"), 100.0).clamp(0.0, 100.0) / 100.0) as f32;
-    let (from, to) = (p.e("from").min(SPACES.len() - 1), p.e("to").min(SPACES.len() - 1));
+    let (mut from, mut to) = (p.e("from").min(SPACES.len() - 1), p.e("to").min(SPACES.len() - 1));
+    if p.b("swap") {
+        std::mem::swap(&mut from, &mut to);
+    }
     let gain = fin(p.f("exposure"), 0.0).clamp(-20.0, 20.0).exp2();
     let clamp = p.b("clamp");
     if mix <= 0.0 || (from == to && gain == 1.0 && !clamp) {
@@ -299,7 +304,7 @@ mod tests {
         validate(&DEF).unwrap();
         let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
         assert_eq!(v["name"], "M_ColorSpace");
-        assert_eq!(flat_len(PARAMS), 5);
+        assert_eq!(flat_len(PARAMS), 6);
     }
 
     #[test]
@@ -329,6 +334,17 @@ mod tests {
         // White stays white.
         let wv = apply(&c, [1.0, 1.0, 1.0]);
         assert!(wv.iter().all(|v| (v - 1.0).abs() < 1e-3), "{wv:?}");
+    }
+
+    #[test]
+    fn swap_runs_the_conversion_backwards() {
+        let run = |set: &[(&str, &[f64])]| {
+            let flat = with(PARAMS, [1.0, 1.0], set);
+            let mut v = vec![[0.6, 0.3, 0.2, 1.0]];
+            render(&mut Frame { width: 1, height: 1, pixels: &mut v, scale: 1.0 }, &Params::new(PARAMS, &flat), 0.0).unwrap();
+            v[0]
+        };
+        assert_eq!(run(&[("from", &[0.0]), ("to", &[9.0]), ("swap", &[1.0])]), run(&[("from", &[9.0]), ("to", &[0.0])]));
     }
 
     #[test]

@@ -16,6 +16,12 @@
 //!   *Quality* and rounded, then transformed back: blocks, ringing and colour smears, exactly
 //!   the artefacts of a heavily compressed image.
 //!
+//! Extra controls, neutral by default: VHS line jitter, red/blue separation, softening,
+//! sharpening, dropout streaks, sparkles and fast-forward noise bands; TV ghosts (strength,
+//! spacing, number), sideways and vertical hold, bar brightness, colour interference stripes
+//! and switching off; scan-line angle, roll, edge sharpness and colour fringing; JPEG high
+//! frequencies and broken blocks; digital block shape and how often it breaks.
+//!
 //! *Amount* fades the damage in and out.
 
 #![deny(
@@ -28,14 +34,15 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::finish::FILTER;
 use majestic_core::color::LUMA_709;
 use majestic_core::noise::{hash2, hash32, unit};
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, popup, slider};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, join, popup, slider};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px, par};
 
 pub const MODES: &[&str] = &["VHS", "TV", "Scan Lines", "JPEG", "Digital Damage"];
 
-pub const PARAMS: &[ParamDef] = &[
+const OWN: &[ParamDef] = &[
     popup("mode", "Damage", MODES, 0),
     slider("amount", "Amount %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("bleed", "Colour Bleed", 8.0, 0.0, 200.0, 0.0, 40.0, 1),
@@ -56,7 +63,37 @@ pub const PARAMS: &[ParamDef] = &[
     checkbox("dNoise", "Block Noise", true),
     checkbox("dInvert", "Invert", true),
     checkbox("dFlow", "Flow", true),
+    // VHS
+    slider("jitter", "VHS: Line Jitter", 1.5, 0.0, 200.0, 0.0, 20.0, 1),
+    slider("colorShift", "VHS: Red/Blue Shift", 0.0, -200.0, 200.0, -20.0, 20.0, 1),
+    slider("soften", "VHS: Soften", 0.0, 0.0, 100.0, 0.0, 10.0, 1),
+    slider("sharpen", "VHS: Sharpen %", 0.0, 0.0, 500.0, 0.0, 200.0, 0),
+    slider("streaks", "VHS: Dropout Streaks %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("streakLength", "VHS: Streak Length", 80.0, 1.0, 2000.0, 4.0, 400.0, 0),
+    slider("sparkles", "VHS: Sparkles %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("fastForward", "VHS: Fast Forward %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    // TV
+    slider("ghost", "TV: Ghost %", 15.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("ghostSpacing", "TV: Ghost Spacing", 4.0, -1000.0, 1000.0, -60.0, 60.0, 1),
+    slider("ghostCount", "TV: Ghosts", 1.0, 1.0, 10.0, 1.0, 10.0, 0),
+    slider("hHold", "TV: Sideways Hold", 0.0, 0.0, 1000.0, 0.0, 60.0, 1),
+    slider("vHold", "TV: Vertical Roll (screens/s)", 0.0, -20.0, 20.0, -2.0, 2.0, 2),
+    slider("barBright", "TV: Bar Brightness %", 18.0, -100.0, 100.0, -60.0, 60.0, 0),
+    slider("stripes", "TV: Color Stripes %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("turnOff", "TV: Switch Off %", 0.0, 0.0, 100.0, 0.0, 100.0, 1),
+    // Scan Lines
+    slider("lineAngle", "Scan Lines: Angle", 0.0, -3600.0, 3600.0, -90.0, 90.0, 1),
+    slider("lineRoll", "Scan Lines: Roll (lines/s)", 0.0, -200.0, 200.0, -10.0, 10.0, 2),
+    slider("lineSharp", "Scan Lines: Sharpness %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("lineFringe", "Scan Lines: Color Fringe %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    // JPEG
+    slider("jpegHigh", "JPEG: High Frequencies %", 100.0, 0.0, 800.0, 0.0, 300.0, 0),
+    slider("jpegErrors", "JPEG: Broken Blocks %", 0.0, 0.0, 100.0, 0.0, 30.0, 1),
+    // Digital Damage
+    slider("damageWide", "Damage Block Width", 2.0, 0.1, 100.0, 0.5, 10.0, 2),
+    slider("damageOften", "Damage How Often %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.videodamage",
@@ -158,7 +195,15 @@ pub fn jpeg_block(b: &mut [f32; 64], q: &[f32; 64], cos: &[[f32; 8]; 8]) {
     }
 }
 
-fn jpeg(img: &Image, quality: f32, factor: usize) -> Image {
+/// *High Frequencies* and *Broken Blocks* of the JPEG look.
+#[derive(Clone, Copy)]
+struct Broken {
+    high: f32,
+    errors: f32,
+    seed: u32,
+}
+
+fn jpeg(img: &Image, quality: f32, factor: usize, broken: Broken) -> Image {
     let (w, h) = (img.width, img.height);
     // Work on a copy averaged over factor × factor (bigger blocks).
     let (sw, sh) = (w.div_ceil(factor), h.div_ceil(factor));
@@ -193,8 +238,10 @@ fn jpeg(img: &Image, quality: f32, factor: usize) -> Image {
     }
     let (qy, qc) = (scaled_table(&QY, quality), scaled_table(&QC, quality));
     // One row of blocks per row of the split.
-    par::rows(&mut planes, bw * 8, |_, band| {
-        for strip in band.chunks_exact_mut(bw * 8) {
+    // Scaling the fine detail up or down: the table divides and multiplies, so a coefficient's
+    // result scales when only the multiplying side does.
+    par::rows(&mut planes, bw * 8, |row0, band| {
+        for (n, strip) in band.chunks_exact_mut(bw * 8).enumerate() {
             for c in 0..3 {
                 let q = if c == 0 { &qy } else { &qc };
                 for bx in (0..bw).step_by(8) {
@@ -203,6 +250,28 @@ fn jpeg(img: &Image, quality: f32, factor: usize) -> Image {
                         b[k] = strip[k / 8 * bw + bx + k % 8][c];
                     }
                     jpeg_block(&mut b, q, &cos);
+                    if broken.high != 1.0 {
+                        // Sharpen or remove what the block holds above its 2 × 2 averages.
+                        let coarse = b;
+                        for k in 0..64 {
+                            let at = |dx: usize, dy: usize| coarse[(k / 8 / 2 * 2 + dy) * 8 + k % 8 / 2 * 2 + dx];
+                            let m = (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) / 4.0;
+                            b[k] = m + (coarse[k] - m) * broken.high;
+                        }
+                    }
+                    if broken.errors > 0.0 {
+                        // A broken block: its data slips and its level (or colour) jumps.
+                        let by = (row0 + n) as u32;
+                        let h = hash2(bx as u32 / 8, by, broken.seed);
+                        if unit(h) < broken.errors {
+                            let slip = (hash32(h) % 64) as usize;
+                            let jump = (unit(hash32(h ^ (c as u32 + 1))) - 0.5) * 200.0;
+                            let old = b;
+                            for k in 0..64 {
+                                b[k] = old[(k + slip) % 64] + jump;
+                            }
+                        }
+                    }
                     for k in 0..64 {
                         strip[k / 8 * bw + bx + k % 8][c] = b[k];
                     }
@@ -233,7 +302,7 @@ fn digital(frame: &mut Frame, p: &Params, amount: f32, s: f32, t: f64, seed: u32
     let (w, h) = (frame.width, frame.height);
     let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
     let bh = (fin(p.f("damageSize"), 24.0).clamp(2.0, 1000.0) as f32 * s).max(2.0);
-    let bw = bh * 2.0;
+    let bw = (bh * fin(p.f("damageWide"), 2.0).clamp(0.1, 100.0) as f32).max(1.0);
     let rate = fin(p.f("damageRate"), 12.0).clamp(0.0, 120.0);
     let slot = if rate > 0.0 { (t * rate).floor() as i64 as u32 } else { 0 };
     let kinds: Vec<u32> = [("dShift", 0u32), ("dPixelate", 1), ("dNoise", 2), ("dInvert", 3), ("dFlow", 4)]
@@ -241,7 +310,8 @@ fn digital(frame: &mut Frame, p: &Params, amount: f32, s: f32, t: f64, seed: u32
         .filter(|(id, _)| p.b(id))
         .map(|(_, k)| *k)
         .collect();
-    if kinds.is_empty() {
+    let often = (fin(p.f("damageOften"), 100.0).clamp(0.0, 100.0) / 100.0) as f32;
+    if kinds.is_empty() || (often < 1.0 && rnd(slot, 0x0f7e, seed) >= often) {
         return;
     }
     let src = majestic_core::sample::Padded::of(w, h, frame.pixels, majestic_core::sample::Edge::Repeat);
@@ -284,7 +354,183 @@ fn digital(frame: &mut Frame, p: &Params, amount: f32, s: f32, t: f64, seed: u32
     });
 }
 
+/// What the VHS rows are drawn from.
+struct Vhs<'a> {
+    src: &'a Image,
+    r: isize,
+    jitter: f32,
+    fringe: f32,
+    soft: usize,
+    sharp: f32,
+    streaks: f32,
+    streak_len: f32,
+    sparkles: f32,
+    forward: f32,
+    tracking_bands: &'a [(f32, f32, f32)],
+    noise: f32,
+    lines: f32,
+    spacing: f32,
+    s: f32,
+    t: f64,
+    fr: u32,
+    seed: u32,
+}
+
+/// The VHS picture into `out`, row by row. `EXTRA` is off when none of the added controls is
+/// set, so that the plain look pays nothing for them.
+fn vhs_rows<const EXTRA: bool>(v: &Vhs, out: &mut Image) {
+    let &Vhs { src, r, jitter, fringe, soft, sharp, streaks, streak_len, sparkles, forward, tracking_bands: bands, noise, lines, spacing, s, t, fr, seed } = v;
+    let (w, h) = (out.width, out.height);
+    par::rows(&mut out.data, w, |y0, band| for (y, line) in band.chunks_exact_mut(w).enumerate().map(|(i, r)| (y0 + i, r)) {
+        let Some(row) = src.data.get(y * w..y * w + w) else { continue };
+        // Softening: a box average along the row.
+        let softened;
+        let row: &[Px] = if EXTRA && soft > 0 {
+            softened = box_row(row, soft);
+            &softened
+        } else {
+            row
+        };
+        let mut shift = (rnd(y as u32, fr, seed ^ 0x77) - 0.5) * jitter;
+        let mut in_band = false;
+        for &(by, bh, bs) in bands {
+            if (y as f32) >= by && (y as f32) < by + bh {
+                shift += bs;
+                in_band = true;
+            }
+        }
+        // Fast forward: three wide noisy bands climbing the picture, their lines torn.
+        let mut searching = 0.0;
+        if EXTRA && forward > 0.0 {
+            let u = (y as f32 / h as f32 * 3.0 + t as f32 * 2.3).rem_euclid(1.0);
+            searching = forward * (1.0 - (u - 0.5).abs() * 5.0).clamp(0.0, 1.0);
+            shift += searching * (rnd(y as u32 / 3, fr, seed ^ 0xff) - 0.5) * 60.0 * s;
+        }
+        // Colour difference, box-blurred along the row, shifted right by half the bleed.
+        // Running sums of the colour difference (edges repeated by clamping the window).
+        let mut sum = vec![[0.0f64; 3]; w + 1];
+        for (i, p) in row.iter().enumerate() {
+            let l = luma(p);
+            for c in 0..3 {
+                sum[i + 1][c] = sum[i][c] + f64::from(p[c] - l);
+            }
+        }
+        let d_at = |i: isize, c: usize| -> f64 {
+            // Sum of diff[0..i] with i clamped, plus the end pixels repeated past the ends.
+            let n = w as isize;
+            if i <= 0 {
+                f64::from(i as i32) * (sum[1][c] - sum[0][c])
+            } else if i >= n {
+                sum[w][c] + f64::from((i - n) as i32) * (sum[w][c] - sum[w - 1][c])
+            } else {
+                sum[i as usize][c]
+            }
+        };
+        for x in 0..w {
+            let base = shifted(row, x, shift);
+            // Window [x − 2r, x] (centred r to the left: the smear trails to the right).
+            let (a0, a1) = (x as isize - 2 * r, x as isize + 1);
+            let n = (a1 - a0) as f64;
+            let acc = [0, 1, 2].map(|c| ((d_at(a1, c) - d_at(a0, c)) / n) as f32);
+            let mut l = luma(&base);
+            if EXTRA && sharp > 0.0 {
+                let side = (luma(&shifted(row, x, shift + 2.0 * s)) + luma(&shifted(row, x, shift - 2.0 * s))) / 2.0;
+                l += (l - side) * sharp;
+            }
+            let mut v = [l + acc[0], l + acc[1], l + acc[2]];
+            if EXTRA && fringe != 0.0 {
+                let (red, blue) = (shifted(row, x, shift + fringe), shifted(row, x, shift - fringe));
+                v[0] += red[0] - base[0];
+                v[2] += blue[2] - base[2];
+            }
+            let mut nz = (rnd(x as u32, (y as u32) ^ fr.rotate_left(16), seed) - 0.5) * noise * 0.4 * base[3];
+            if in_band {
+                nz += (rnd(x as u32 / 2, y as u32 ^ fr, seed ^ 0x99) - 0.3) * 0.8 * base[3];
+            }
+            if EXTRA && searching > 0.0 {
+                nz += (rnd(x as u32 / 4, y as u32 ^ fr, seed ^ 0xfe) - 0.5) * searching * 1.2 * base[3];
+            }
+            let dip = 1.0 - lines * 0.35 * line_dip(y, spacing);
+            for c in v.iter_mut() {
+                *c = ((*c + nz) * dip).max(0.0);
+            }
+            if let Some(o) = line.get_mut(x) {
+                *o = [v[0], v[1], v[2], base[3]];
+            }
+        }
+        // Dashes where the tape lost signal: long streaks here and there, and many tiny
+        // sparkles, each fading out to the right.
+        let ry = (y as f32 / (2.0 * s).max(1.0)) as u32;
+        let mut dash = |salt: u32, chance: f32, length: f32, black: f32| {
+            let hh = hash2(ry, fr, seed ^ salt);
+            if unit(hh) >= chance {
+                return;
+            }
+            let start = (unit(hash32(hh)) * w as f32) as usize;
+            let len = (length * (0.3 + 0.7 * unit(hash32(hh ^ 1)))).max(1.0);
+            let level = if unit(hash32(hh ^ 2)) < black { 0.0 } else { 1.0 };
+            for (i, o) in line.iter_mut().skip(start).take(len as usize).enumerate() {
+                let k = 0.9 * (1.0 - i as f32 / len);
+                for c in 0..3 {
+                    o[c] += (level * o[3] - o[c]) * k;
+                }
+            }
+        };
+        if EXTRA && streaks > 0.0 {
+            dash(0x57e, streaks * 0.12, streak_len, 0.25);
+        }
+        if EXTRA && sparkles > 0.0 {
+            for k in 0..3 {
+                dash(0x5ba0 + k, sparkles * 0.25, 6.0 * s, 0.0);
+            }
+        }
+    });
+}
+
+/// `row` with each pixel the average of those within `r` of it.
+fn box_row(row: &[Px], r: usize) -> Vec<Px> {
+    let n = row.len();
+    let mut sum = vec![[0.0f64; 4]; n + 1];
+    for (i, p) in row.iter().enumerate() {
+        for c in 0..4 {
+            sum[i + 1][c] = sum[i][c] + f64::from(p[c]);
+        }
+    }
+    (0..n)
+        .map(|x| {
+            let (a, b) = (x.saturating_sub(r), x.saturating_add(r + 1).min(n));
+            [0, 1, 2, 3].map(|c| ((sum[b][c] - sum[a][c]) / (b - a).max(1) as f64) as f32)
+        })
+        .collect()
+}
+
+/// A tube switching off, `k` of the way (0–1): the picture squeezes to a bright line, then to a
+/// dot, then goes dark.
+fn switch_off(img: &mut Image, k: f32) {
+    let (w, h) = (img.width, img.height);
+    let tall = (1.0 - k / 0.7).max(0.004);
+    let wide = (1.0 - (k - 0.7).max(0.0) / 0.3).max(0.0);
+    let glow = if k >= 1.0 { 0.0 } else { 1.0 + 3.0 * k };
+    let src = img.data.clone();
+    par::each(&mut img.data, |i, o| {
+        let (x, y) = ((i % w) as f32 + 0.5 - w as f32 / 2.0, (i / w) as f32 + 0.5 - h as f32 / 2.0);
+        let (sx, sy) = (x / wide.max(1e-4) + w as f32 / 2.0, y / tall + h as f32 / 2.0);
+        let inside = sx >= 0.0 && sy >= 0.0 && sx < w as f32 && sy < h as f32;
+        let p = if inside { src.get(sy as usize * w + sx as usize).copied() } else { None };
+        // A line thinner than a pixel still shows on the middle row.
+        let p = p.or_else(|| (y.abs() < 1.0 && x.abs() <= wide * w as f32 / 2.0).then(|| src[(h / 2) * w + i % w]));
+        *o = match p {
+            Some(p) => [p[0] * glow, p[1] * glow, p[2] * glow, o[3]],
+            None => [0.0, 0.0, 0.0, o[3]],
+        };
+    });
+}
+
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    majestic_core::finish::filter(frame, p, time, draw)
+}
+
+fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
@@ -307,7 +553,12 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let src = Image::from_pixels(w, h, frame.pixels);
     let mut out = if mode == 3 {
         let factor = [1, 2, 4][p.e("block").min(2)];
-        jpeg(&src, fin(p.f("quality"), 15.0) as f32, factor)
+        let broken = Broken {
+            high: (fin(p.f("jpegHigh"), 100.0).clamp(0.0, 800.0) / 100.0) as f32,
+            errors: pct("jpegErrors", 0.0),
+            seed: seed ^ fr ^ 0x1be6,
+        };
+        jpeg(&src, fin(p.f("quality"), 15.0) as f32, factor, broken)
     } else {
         Image::from_pixels(w, h, &src.data)
     };
@@ -315,6 +566,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let lines = pct("lines", 30.0);
     let noise = pct("noise", 15.0);
     let mono = p.b("mono");
+    let num = |id: &str, fb: f64, lo: f64, hi: f64| fin(p.f(id), fb).clamp(lo, hi) as f32;
 
     if mode == 0 {
         // VHS: per row: jitter + tracking tears, colour bleed, noise.
@@ -330,90 +582,129 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             })
             .collect();
         let r = (bleed / 2.0).round() as isize;
-        par::rows(&mut out.data, w, |y0, band| for (y, line) in band.chunks_exact_mut(w).enumerate().map(|(i, r)| (y0 + i, r)) {
-            let Some(row) = src.data.get(y * w..y * w + w) else { continue };
-            let mut shift = (rnd(y as u32, fr, seed ^ 0x77) - 0.5) * 1.5 * s;
-            let mut in_band = false;
-            for &(by, bh, bs) in &bands {
-                if (y as f32) >= by && (y as f32) < by + bh {
-                    shift += bs;
-                    in_band = true;
-                }
-            }
-            // Colour difference, box-blurred along the row, shifted right by half the bleed.
-            // Running sums of the colour difference (edges repeated by clamping the window).
-            let mut sum = vec![[0.0f64; 3]; w + 1];
-            for (i, p) in row.iter().enumerate() {
-                let l = luma(p);
-                for c in 0..3 {
-                    sum[i + 1][c] = sum[i][c] + f64::from(p[c] - l);
-                }
-            }
-            let d_at = |i: isize, c: usize| -> f64 {
-                // Sum of diff[0..i] with i clamped, plus the end pixels repeated past the ends.
-                let n = w as isize;
-                if i <= 0 {
-                    f64::from(i as i32) * (sum[1][c] - sum[0][c])
-                } else if i >= n {
-                    sum[w][c] + f64::from((i - n) as i32) * (sum[w][c] - sum[w - 1][c])
-                } else {
-                    sum[i as usize][c]
-                }
-            };
-            for x in 0..w {
-                let base = shifted(row, x, shift);
-                // Window [x − 2r, x] (centred r to the left: the smear trails to the right).
-                let (a0, a1) = (x as isize - 2 * r, x as isize + 1);
-                let n = (a1 - a0) as f64;
-                let acc = [0, 1, 2].map(|c| ((d_at(a1, c) - d_at(a0, c)) / n) as f32);
-                let l = luma(&base);
-                let mut v = [l + acc[0], l + acc[1], l + acc[2]];
-                let mut nz = (rnd(x as u32, (y as u32) ^ fr.rotate_left(16), seed) - 0.5) * noise * 0.4 * base[3];
-                if in_band {
-                    nz += (rnd(x as u32 / 2, y as u32 ^ fr, seed ^ 0x99) - 0.3) * 0.8 * base[3];
-                }
-                let dip = 1.0 - lines * 0.35 * line_dip(y, spacing);
-                for c in v.iter_mut() {
-                    *c = ((*c + nz) * dip).max(0.0);
-                }
-                if let Some(o) = line.get_mut(x) {
-                    *o = [v[0], v[1], v[2], base[3]];
-                }
-            }
-        });
+        let jitter = num("jitter", 1.5, 0.0, 200.0) * s;
+        let fringe = num("colorShift", 0.0, -200.0, 200.0) * s;
+        let soft = (num("soften", 0.0, 0.0, 100.0) * s).round() as usize;
+        let sharp = num("sharpen", 0.0, 0.0, 500.0) / 100.0;
+        let streaks = pct("streaks", 0.0);
+        let streak_len = num("streakLength", 80.0, 1.0, 2000.0) * s;
+        let sparkles = pct("sparkles", 0.0);
+        let forward = pct("fastForward", 0.0);
+        let vhs = Vhs { src: &src, r, jitter, fringe, soft, sharp, streaks, streak_len, sparkles, forward, tracking_bands: &bands, noise, lines, spacing, s, t, fr, seed };
+        if fringe != 0.0 || soft > 0 || sharp > 0.0 || streaks > 0.0 || sparkles > 0.0 || forward > 0.0 {
+            vhs_rows::<true>(&vhs, &mut out);
+        } else {
+            vhs_rows::<false>(&vhs, &mut out);
+        }
     } else if mode == 1 {
         // TV: ghost, static, rolling bar, scan lines.
         let roll = fin(p.f("roll"), 0.3) as f32;
         let bar_y = ((t as f32 * roll).rem_euclid(1.0)) * h as f32;
         let bar_h = h as f32 / 6.0;
-        let ghost = (4.0 * s).round() as usize;
+        let ghost = (num("ghostSpacing", 4.0, -1000.0, 1000.0) * s).round() as isize;
+        let ghost_k = pct("ghost", 15.0);
+        // Each further ghost is half as strong.
+        let n_ghost = num("ghostCount", 1.0, 1.0, 10.0).round() as isize;
+        let weights: Vec<f32> = (0..n_ghost).map(|k| ghost_k * 0.5f32.powi(k as i32)).collect();
+        let own = (1.0 - weights.iter().sum::<f32>()).max(0.0);
+        let h_hold = num("hHold", 0.0, 0.0, 1000.0) * s;
+        let v_hold = fin(p.f("vHold"), 0.0).clamp(-20.0, 20.0);
+        let bright = num("barBright", 18.0, -100.0, 100.0) / 100.0;
+        let stripes = pct("stripes", 0.0);
+        // Vertical hold: the picture and a black blanking gap roll past.
+        let gap = if v_hold != 0.0 { (h / 10).max(1) } else { 0 };
+        let rolled = ((t * v_hold).rem_euclid(1.0) * (h + gap) as f64) as usize;
         par::rows(&mut out.data, w, |y0, band| for (y, line) in band.chunks_exact_mut(w).enumerate().map(|(i, r)| (y0 + i, r)) {
             let d = ((y as f32 - bar_y).abs()).min(h as f32 - (y as f32 - bar_y).abs());
-            let bar = 0.18 * (-(d / bar_h).powi(2)).exp();
+            let bar = bright * (-(d / bar_h).powi(2)).exp();
+            let dip = 1.0 - lines * 0.4 * line_dip(y, spacing);
+            if n_ghost == 1 && h_hold == 0.0 && gap == 0 && stripes == 0.0 {
+                // The plain set: one ghost and nothing moving the lines.
+                let Some(row) = src.data.get(y * w..y * w + w) else { continue };
+                for (x, (px, &o)) in line.iter_mut().zip(row).enumerate() {
+                    let g = row.get((x as isize - ghost).max(0) as usize).copied().unwrap_or(o);
+                    let nz = (rnd(x as u32, (y as u32) ^ fr.rotate_left(16), seed) - 0.5) * noise * o[3];
+                    let mut v = [0.0f32; 3];
+                    for c in 0..3 {
+                        v[c] = ((o[c] * own + g[c] * ghost_k + nz + bar * o[3]) * dip).max(0.0);
+                    }
+                    *px = [v[0], v[1], v[2], o[3]];
+                }
+                continue;
+            }
+            let sy = if gap > 0 { (y + rolled) % (h + gap) } else { y };
+            let wob = if h_hold > 0.0 {
+                let wave = (y as f32 / h as f32 * 9.0 + t as f32 * 7.0).sin();
+                (h_hold * (wave * wave * wave + (rnd(y as u32 / 3, fr, seed ^ 0x401d) - 0.5) * 0.5)).round() as isize
+            } else {
+                0
+            };
             for x in 0..w {
-                let Some(&o) = src.data.get(y * w + x) else { continue };
-                let g = src.data.get(y * w + x.saturating_sub(ghost)).copied().unwrap_or(o);
+                let at = |dx: isize| (x as isize - wob - dx).clamp(0, w as isize - 1) as usize;
+                let o = if sy < h {
+                    src.data.get(sy * w + at(0)).copied()
+                } else {
+                    src.data.get(y * w + x).map(|p| [0.0, 0.0, 0.0, p[3]])
+                };
+                let Some(o) = o else { continue };
+                let mut g = [0.0f32; 3];
+                if sy < h {
+                    for (k, weight) in weights.iter().enumerate() {
+                        if let Some(q) = src.data.get(sy * w + at(ghost * (k as isize + 1))) {
+                            for c in 0..3 {
+                                g[c] += q[c] * weight;
+                            }
+                        }
+                    }
+                }
                 let nz = (rnd(x as u32, (y as u32) ^ fr.rotate_left(16), seed) - 0.5) * noise * o[3];
-                let dip = 1.0 - lines * 0.4 * line_dip(y, spacing);
                 let mut v = [0.0f32; 3];
                 for c in 0..3 {
-                    v[c] = ((o[c] * 0.85 + g[c] * 0.15 + nz + bar * o[3]) * dip).max(0.0);
+                    let mut extra = bar;
+                    if stripes > 0.0 {
+                        let ph = (x as f32 * 0.35 + y as f32 * 0.9) / (4.0 * s) + t as f32 * 23.0;
+                        extra += stripes * 0.3 * (ph + c as f32 * std::f32::consts::TAU / 3.0).sin();
+                    }
+                    v[c] = ((o[c] * own + g[c] + nz + extra * o[3]) * dip).max(0.0);
                 }
                 if let Some(px) = line.get_mut(x) {
                     *px = [v[0], v[1], v[2], o[3]];
                 }
             }
         });
+        let off = pct("turnOff", 0.0);
+        if off > 0.0 {
+            switch_off(&mut out, off);
+        }
     } else if mode == 2 {
+        let (sn, cs) = num("lineAngle", 0.0, -3600.0, 3600.0).to_radians().sin_cos();
+        let roll = (t * fin(p.f("lineRoll"), 0.0).clamp(-200.0, 200.0)).rem_euclid(1.0) as f32;
+        let sharp = 1.0 + 9.0 * pct("lineSharp", 0.0);
+        let fringe = pct("lineFringe", 0.0) / 3.0;
+        let dip_at = |u: f32| {
+            let d = 0.5 + 0.5 * ((u / spacing - roll).rem_euclid(1.0) * std::f32::consts::TAU).cos();
+            1.0 - lines * ((d - 0.5) * sharp + 0.5).clamp(0.0, 1.0)
+        };
         par::rows(&mut out.data, w, |y0, band| for (y, line) in band.chunks_exact_mut(w).enumerate().map(|(i, r)| (y0 + i, r)) {
-            let dip = 1.0 - lines * line_dip(y, spacing);
-            for o in line {
+            // Level lines cost one value per row.
+            let flat = (sn == 0.0 && fringe == 0.0).then(|| dip_at((y as f32 + 0.5) * cs));
+            for (x, o) in line.iter_mut().enumerate() {
                 if mono {
                     let l = luma(o);
                     *o = [l, l, l, o[3]];
                 }
-                for c in o.iter_mut().take(3) {
-                    *c *= dip;
+                match flat {
+                    Some(d) => {
+                        for c in o.iter_mut().take(3) {
+                            *c *= d;
+                        }
+                    }
+                    None => {
+                        let u = (y as f32 + 0.5) * cs + (x as f32 + 0.5) * sn;
+                        for (c, v) in o.iter_mut().take(3).enumerate() {
+                            *v *= dip_at(u + (c as f32 - 1.0) * fringe * spacing);
+                        }
+                    }
                 }
             }
         });

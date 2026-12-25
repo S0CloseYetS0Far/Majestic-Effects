@@ -16,7 +16,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Shape");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 1 + 2 + 8 + 4 + 1 + 4 + 1);
+    assert_eq!(flat_len(PARAMS), 1 + 2 + 8 + 4 + 1 + 4 + 1 + 7);
 }
 
 #[test]
@@ -44,4 +44,35 @@ fn it_draws_over_alone_and_as_a_matte() {
     let m = run(&grey, &cut);
     assert_eq!(m.data[5 * 100 + 5], [0.0; 4]);
     assert_eq!(m.data[50 * 100 + 50], [0.5, 0.5, 0.5, 1.0]);
+}
+
+#[test]
+fn swirl_circle_background_and_blend_modes() {
+    let empty = Image::new(100, 100);
+    let set: &[(&str, &[f64])] = &[("width", &[60.0]), ("height", &[60.0])];
+    let go = |extra: &[(&str, &[f64])]| run(&empty, &[set, extra].concat());
+    let star: &[(&str, &[f64])] = &[("shape", &[3.0])];
+    assert_ne!(go(&[star, &[("swirl", &[1.0][..])]].concat()), go(star));
+    // Fully rounded, a rectangle is the circle inside it.
+    let round = go(&[("circle", &[100.0])]);
+    assert_eq!(round.data[22 * 100 + 22][3], 0.0);
+    assert!(go(&[]).data[22 * 100 + 22][3] > 0.9 && round.data[50 * 100 + 50][3] > 0.9);
+    let bg = go(&[("background", &[0.0, 0.0, 1.0, 1.0]), ("backgroundOpacity", &[100.0])]);
+    assert_eq!(bg.data[0], [0.0, 0.0, 1.0, 1.0]);
+    let grey = Image { width: 100, height: 100, data: vec![[0.5, 0.5, 0.5, 1.0]; 10_000] };
+    let red = |mode: f64| run(&grey, &[set, &[("composite", &[mode][..])]].concat()).data[50 * 100 + 50][0];
+    for (mode, want) in [(3.0, 0.5), (4.0, 1.5), (5.0, 1.0), (6.0, 0.5), (7.0, 1.0)] {
+        assert!((red(mode) - want).abs() < 1e-5, "{mode}: {}", red(mode));
+    }
+}
+
+#[test]
+fn hostile_values_do_not_panic() {
+    for d in PARAMS {
+        for v in [f64::NAN, 1e300, -1e300] {
+            let n = majestic_core::params::flat_len(std::slice::from_ref(d));
+            let small = Image { width: 7, height: 5, data: vec![[0.5, 0.5, 0.5, 1.0]; 35] };
+            run(&small, &[(d.id, &[v, v, v, v][..n])]);
+        }
+    }
 }

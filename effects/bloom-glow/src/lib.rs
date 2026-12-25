@@ -51,14 +51,15 @@ use majestic_core::color::{
     Blend, Brightness, blend, light_alpha, luma, soft_threshold, unpremultiply,
 };
 pub use majestic_core::glow::{
-    MIN_LEVEL_VARIANCE, glow, layer_sigmas, layer_weights, level_for, levels,
+    MIN_LEVEL_VARIANCE, Plan, WIDTHS, glow, layer_sigmas, layer_weights, level_for, levels,
 };
 use majestic_core::params::{
-    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, popup, slider,
+    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, join, popup, slider,
 };
+use majestic_core::finish::{LIGHT, SCREEN_FIRST};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS};
 
-pub const PARAMS: &[ParamDef] = &[
+const OWN: &[ParamDef] = &[
     // Percent of full brightness; up to 400 % so a 32 bpc project can bloom only its over-range
     // highlights.
     slider("threshold", "Threshold", 60.0, 0.0, 400.0, 0.0, 100.0, 1),
@@ -94,9 +95,10 @@ pub const PARAMS: &[ParamDef] = &[
         200.0,
         0,
     ),
-    popup("blend", "Blend Mode", &["Screen", "Add"], 0),
+    popup("blend", "Blend Mode", SCREEN_FIRST, 0),
     popup("output", "Output", &["Composite", "Glow Only"], 0),
 ];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + WIDTHS.len() + LIGHT.len() }>(&[OWN, WIDTHS, LIGHT]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.bloomglow",
@@ -141,7 +143,11 @@ pub fn bright_pass(
     out
 }
 
-pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
+pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    majestic_core::finish::light(frame, p, time, PARAMS, draw)
+}
+
+fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
@@ -164,8 +170,8 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     // 1. Bright pass. When every blur layer sits on the half-resolution level or deeper, it
     //    is computed inside the 2 × 2 averaging that makes that level: one pass over the
     //    full-resolution pixels, and no full-resolution image of it.
-    let lv = levels(&sigmas, w, h);
-    let base_level = u32::from(lv.iter().all(|l| *l >= 1));
+    let plan = Plan::with_widths(&sigmas, &weights, p, w, h);
+    let base_level = plan.base_level();
     let base = if base_level == 1 {
         majestic_core::pyramid::down2_map(frame.pixels, w, h, |px| bright_px(px, thr, knee, from))
     } else {
@@ -173,7 +179,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     };
 
     // 2. Every blur layer, summed with its weight (see `glow`).
-    let glow = glow(base, base_level, &sigmas, &weights, &lv);
+    let glow = plan.glow(base, base_level);
 
     // 3. Tint, intensity, saturation; 4. composite. Row by row, upsampling the glow on the way
     //    when it was made at half resolution.

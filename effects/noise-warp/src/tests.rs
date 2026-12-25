@@ -43,8 +43,9 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_NoiseWarp");
     assert_eq!(v["category"], "Majestic VFX");
-    // 9 one-value parameters and one point.
-    assert_eq!(flat_len(PARAMS), 14);
+    // 13 one-value parameters of 1.20.0 and before (one a point), then the adjustments and
+    // the newer ones (three of them colours).
+    assert_eq!(flat_len(PARAMS), 14 + 10 + 10 + 3 * 4);
 }
 
 #[test]
@@ -196,7 +197,7 @@ fn repeat_edges_keep_full_frame_footage_opaque() {
     };
     let out = run(&full, &[("amount", &[30.0]), ("edges", &[1.0])]);
     assert!(max_diff(&out, &full) < 1e-5);
-    let out = run(&full, &[("amount", &[30.0])]);
+    let out = run(&full, &[("amount", &[30.0]), ("edges", &[0.0])]);
     assert!(
         out.data.iter().any(|p| p[3] < 0.9),
         "transparent edges pull in transparency"
@@ -300,15 +301,15 @@ fn golden_images() {
 const GOLDEN: &[(&str, &str)] = &[
     (
         "turbulent",
-        "0a081bca0e0a25f5413a51ff8e8694ff1c0a24ff1d0a1fef0f040d6c030103170201020d0100010524091bd6060104200000010908061c9e514c65fff3f2f4ff261534ff1f0a28ff250a24ff250a21ff260a20fa270a22f91d0718ae00000000000000000403104c1c163eff7b758fff463958ff1f0a2cff7f111dff86111affb31416ff3e0c26ff1505147a000000000000000002020b300f0a3cff150a3aff1a0a36ff1f0a32ffa4131bffff1a0dffba1518ff290a2cee03010310000000000000000008062599100a3eff1b3f41ff1a0e3bff1e0a37ff6c0f28ff690f2aff490c30ff0e031150000000000000000003020f39111642ff227946ff2bb849f7258442e5286944ff25173eff270a3dff2c0a3cff0401051600000000000000000806288d12243acf111e32ae110838bd16083dc91b2639c61e2e37c425093fed26093adf000000000000000000000000080527860b062d9a0f083bc209041f640100020819083cc21a0738ba1e0838be13041f6c010002060000000000000000",
+        "0d0a23ff0f0a26ff413a51ff8d8694ff1c0a24ff1f0a21ff220a20ff240a21ff260a20ff270a20ff2a0a20ff060104200d0a2dff0d0a2eff514c65fff3f2f4ff261533ff1f0a28ff250a24ff250a21ff270a21ff280a22ff1d0718ae000000000e0a33ff0d0a35ff1c163eff7b758fff463958ff1f0a2cff7f111dff86111affb31416ff3e0c26ff1505147a00000000100a37ff0d0a3bff0f0a3cff150a3aff1a0a36ff1f0a32ffa4131bffff190dffba1518ff290a2cee03010310000000000f0a3bff0d0a3eff100a3eff1b3f41ff1a0e3bff1e0a37ff6c0f28ff690f2aff490c30ff0e03115100000000000000000d0a42ff111642ff227946ff2bb849f7258442e5286944ff25173eff270a3dff2c0a3cff04010516000000000000000009072fa912243acf111e32ae110838bd17083ecc1b2639c61e2e37c425093fed26093adf000000000000000000000000080527860b062d9a110840d1180a4fff1d0a4fff1f0a4cf81a0738bb1e0838be13041f6c010002060000000000000000",
     ),
     (
         "turbulent_rough_repeat",
-        "0d0a22ff120a22ff160a20ff190a1fff1b0a1fff1e0a1fff230a1fff270a1fff290a1fff2b0a24ff0a02083a000000000d0a29ff2b2644ff7d7989ff271930ff1c0a22ff1e0a26ff2f0b25ff330b22ff290a22ff2c0a28ff12041267000000000e0a2cff5a556fffa09eacffa9a3b0ff1e0a2cff1f0a30ff1f0a2cff480d23ffce1613ff3b0b28ff1f0720b0000000000f0a33ff160f3bff78738dff7e768eff1c0a35ff1d0a35ff360c2dffa6131bff9d121eff3e0c2cff26092ede000000000e0a38ff120a3aff140a3cff180a3aff1c0e3bff1d0a3aff2b0b35ff360b34ff2c0b36ff2b0a37ff270933dd00000000101042f91d5644fe227345fa268346ff268743eb2a9546f7254741ff230f3aff29193dff28093be90e03144d000000000b0734b30d0838c00c062e9c0d062d9916083cc6140f2fa41e4f38c32a8d44ef1c0834b91e0737b807020b26000000000f0a50ff110a50ff130a4df8160a50ff1b0a50ff1c0949ed1e0a4aef1e083dcf220840d42b0a50ff11041e6100000000",
+        "0d0a22ff120a22ff160a20ff190a1fff1b0a1fff1e0a1fff230a1fff270a1fff290a1fff2b0a24ff0a02083a000000000d0a29ff2b2644ff7e7989ff271930ff1c0a22ff1e0a26ff2f0b25ff330b22ff290a22ff2c0a28ff12041267000000000e0a2cff5a556fffa09eacffa9a3b0ff1e0a2cff1f0a30ff1f0a2cff480d23ffcd1613ff3b0b28ff1f0720b0000000000f0a33ff160f3bff78738dff7e768eff1c0a35ff1d0a35ff360c2dffa6131bff9d121eff3e0c2cff26092ede000000000e0a38ff120a3aff140a3cff180a3aff1c0d3bff1d0a3aff2b0b35ff360b34ff2d0b36ff2b0a37ff270933dd00000000101042fa1d5644fe227345fa268446ff268743eb2a9546f7254741ff230f3aff29193dff28093be90e03144d000000000b0734b30d0838c00c062e9c0d062d9916083cc5140e2fa41e4f38c32a8d44ef1c0834b91e0737b807020b26000000000f0a50ff110a50ff130a4df8160a50ff1b0a50ff1c0949ed1e0a4aef1e083ed0220840d42b0a50ff11041e6100000000",
     ),
     (
         "swirling_seeded",
-        "0d0a23f50f0a26ff332b41ff2a1e34ff130717b80803094a000000000e040d6710040d6a1e0717b71f0717b3000000000f0a2cff4f4964ffd1cfd5ffffffffff3c2f45ff1d0a23fc150715aa230a22ff270a23ff2b0a26ff18051589000000000c092adc221b44ffa7a3b4fff6f5f7ff7f7687ff1d0a28ff200a29ff210a29ff8e121affc71515ff5b0e25ff170515820b082cd1110a3bff150a3aff261946ff504463ff1c0a30ff1f0a30ff410c2cfff3190fffba151aff410b2cf50f030f550d0a3bf3121541ff1f6044ff170a3eff1b0a39ff1f0a38ff220a36ff250a3aff500d30ff3a0b36ff25092fd60200020a0b0838c80b0732ae184d38c2278c47ff235d43ff1e133eff200a3cff241640ff280a40ff2a0a41ff280939e60e03124e0705277d110948eb130840d3142231a9182b37bd2dad49fd2a9646f3261842ff24093ddf200735bb0a020f38000000000000000009052473060316460f062f981c0a4bf4160733a9180933af1f0a39cf1d0734b20d03174a0000000000000000",
+        "0e0a24ff0f0a26ff332b41ff2a1e34ff1b0a20ff1d0a21ff210a21ff240a21ff260a20ff290a20ff1f0717b4000000000f0a2bff4f4a64ffd1cfd5ffffffffff3c2f45ff1d0a23ff200a20ff230a22ff270a23ff2b0a26ff18051489000000000e0a30ff221b44ffa7a3b4fff6f5f7ff7f7687ff1d0a28ff200a29ff210a29ff8e121affc71615ff5b0e25ff170515820e0a36ff110a3bff150a3aff261946ff514463ff1c0a30ff1f0a30ff400c2cfff3190fffba151aff410c2cf40f030f550e0a3dff121541ff1f6044ff170a3eff1b0a39ff1f0a38ff220a36ff250a3aff500d30ff3b0b36ff25092fd6020002090b0838c80b0732ae184d38c2278c47ff235d43ff1e133eff200a3cff241540ff280a40ff2a0a41ff280939e60e03124f0e0a4fff110a4bf6130840d3142331a9182c37bd2dad49fd2a9646f3261842ff24093ddf200735bb0a020f38000000000e0a4dfc120a4fff160a4efd190a4fff1c0a4bf419083bc4180933af1f0a39cf1d0734b10d03174a0000000000000000",
     ),
 ];
 
@@ -329,4 +330,61 @@ fn double_bubble_moves_over_time_and_chroma_splits_colour() {
     let diff: f32 = grey.data.iter().zip(&split.data).map(|(a, b)| (a[0] - b[0]).abs() + (a[2] - b[2]).abs()).sum();
     let same_g: f32 = grey.data.iter().zip(&split.data).map(|(a, b)| (a[1] - b[1]).abs()).sum();
     assert!(diff > 0.1 && same_g < 1e-3, "{diff} {same_g}");
+}
+
+#[test]
+fn adjustments_scale_turn_and_move_the_warp() {
+    // A horizontal ramp in red, a vertical one in green: what was read tells where from.
+    let (w, h) = (96usize, 96usize);
+    let mut img = Image::new(w, h);
+    for (i, p) in img.data.iter_mut().enumerate() {
+        *p = [(i % w) as f32 / w as f32, (i / w) as f32 / h as f32, 0.5, 1.0];
+    }
+    let base: [(&str, &[f64]); 2] = [("amount", &[5.0]), ("size", &[30.0])];
+    let go = |extra: &[(&str, &[f64])]| run(&img, &[&base[..], extra].concat());
+    let moved = |o: &Image, ch: usize| {
+        (20..76).flat_map(|y| (20..76).map(move |x| y * w + x)).map(|i| (o.data[i][ch] - img.data[i][ch]).abs()).sum::<f32>()
+    };
+    let a = go(&[]);
+    assert!(moved(&a, 0) > 1.0 && moved(&a, 1) > 1.0);
+    let no_x = go(&[("amountX", &[0.0])]);
+    assert!(moved(&no_x, 0) < 1e-2 && moved(&no_x, 1) > 1.0);
+    // A quarter turn puts the sideways movement up and down.
+    let turned = go(&[("amountY", &[0.0]), ("warpAngle", &[90.0])]);
+    assert!(moved(&turned, 0) < 1e-2 && moved(&turned, 1) > 1.0);
+    let still_red = go(&[("redAmount", &[0.0])]);
+    assert!(moved(&still_red, 0) < 1e-2 && moved(&still_red, 1) > 1.0);
+    let shifted = go(&[("amount", &[0.0]), ("picShiftX", &[12.0])]);
+    assert!((shifted.data[48 * w + 60][0] - 48.0 / 96.0).abs() < 1e-3);
+    let zoomed = go(&[("amount", &[0.0]), ("picZoom", &[200.0])]);
+    assert!((zoomed.data[48 * w + 72][0] - 60.0 / 96.0).abs() < 1e-2);
+    // Tile and Reflect fill what a shift brings in.
+    let tile = go(&[("amount", &[0.0]), ("picShiftX", &[12.0]), ("edges", &[2.0])]);
+    assert!((tile.data[48 * w + 2][0] - 86.0 / 96.0).abs() < 1e-3, "{:?}", tile.data[48 * w + 2]);
+    let mirror = go(&[("amount", &[0.0]), ("picShiftX", &[12.0]), ("edges", &[3.0])]);
+    assert!((mirror.data[48 * w + 2][0] - 9.0 / 96.0).abs() < 1e-3, "{:?}", mirror.data[48 * w + 2]);
+    assert_ne!(go(&[("sizeX", &[300.0])]), a);
+    let flat = with(PARAMS, [w as f64, h as f64], &[("speed", &[0.0]), ("flowX", &[10.0])]);
+    let at = |t: f64| {
+        let mut o = img.clone();
+        let mut frame = Frame { width: w, height: h, pixels: &mut o.data, scale: 1.0 };
+        render(&mut frame, &Params::new(PARAMS, &flat), t).unwrap();
+        o
+    };
+    assert!(max_diff(&at(0.0), &at(1.0)) > 0.01, "the field flows");
+}
+
+#[test]
+fn color_smear_fringes_edges_and_keeps_the_middle() {
+    let (w, h) = (80usize, 80usize);
+    let mut img = Image::new(w, h);
+    for (i, p) in img.data.iter_mut().enumerate() {
+        let v = if ((i % w) / 4) % 2 == 0 { 1.0 } else { 0.0 };
+        *p = [v, v, v, 1.0];
+    }
+    let out = run(&img, &[("style", &[3.0])]);
+    let split = |x: usize| (out.data[40 * w + x][0] - out.data[40 * w + x][2]).abs();
+    assert!(split(40) < 0.1, "centre {}", split(40));
+    assert!((60..78).map(split).fold(0.0, f32::max) > 0.3, "edges fringe");
+    assert_eq!(run(&img, &[("style", &[3.0]), ("smearAmount", &[0.0])]).data[40 * w + 70][0], img.data[40 * w + 70][0]);
 }

@@ -19,7 +19,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Lightning");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 2 * 2 + 7 + 2 * 4 + 3 + 3);
+    assert_eq!(flat_len(PARAMS), flat_len(OWN) + 1 + flat_len(LIGHT) + flat_len(MORE));
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn it_crackles_over_time_and_holds_still_at_speed_zero() {
     let b = run(&black(), &[], 0.5);
     assert_ne!(a, b);
     assert_eq!(run(&black(), &[("speed", &[0.0])], 0.0), run(&black(), &[("speed", &[0.0])], 3.0));
-    let segs = segments([10.0, 50.0], [190.0, 50.0], 5, 0.2, 3, 0.4, 3.0, 9);
+    let segs = segments([10.0, 50.0], [190.0, 50.0], 5, 0.2, 3, 0.4, 3.0, 9, 35.0, 0.6);
     assert!(segs.len() > 32, "main plus branches");
 }
 
@@ -66,4 +66,40 @@ fn more_bolts_light_more_of_the_frame() {
         img.data.iter().filter(|p| p[0] > 0.3).count()
     };
     assert!(lit(5.0) > lit(1.0) * 2, "{} vs {}", lit(5.0), lit(1.0));
+}
+
+#[test]
+fn length_taper_curve_colours_and_smooth_motion() {
+    let set: &[(&str, &[f64])] = &[("start", &[10.0, 50.0]), ("end", &[190.0, 50.0]), ("wiggle", &[0.0]), ("branches", &[0.0])];
+    let go = |more: &[(&str, &[f64])], t: f64| run(&black(), &[set, more].concat(), t);
+    let core = |i: &Image, x: usize, y: usize| i.data[y * 200 + x][0];
+    let half = go(&[("length", &[50.0]), ("glowRadius", &[0.0])], 0.0);
+    assert!(core(&half, 50, 50) > 0.9 && core(&half, 150, 50) < 0.01);
+    let late = go(&[("startOffset", &[50.0]), ("glowRadius", &[0.0])], 0.0);
+    assert!(core(&late, 50, 50) < 0.01 && core(&late, 150, 50) > 0.9);
+    let lit = |i: &Image, x: usize| (30..70).filter(|y| core(i, x, *y) > 0.3).count();
+    let tapered = go(&[("taperEnd", &[100.0]), ("width", &[8.0]), ("glowRadius", &[0.0])], 0.0);
+    assert!(lit(&tapered, 30) > lit(&tapered, 170));
+    let bowed = go(&[("curve", &[100.0]), ("glowRadius", &[0.0])], 0.0);
+    assert!(core(&bowed, 100, 50) < 0.3 && core(&bowed, 11, 50) > 0.3);
+    let grad = go(&[("gradient", &[1.0]), ("endColor", &[1.0, 0.0, 0.0, 1.0])], 0.0);
+    let (a, b) = (grad.data[62 * 200 + 30], grad.data[62 * 200 + 170]);
+    assert!(b[0] / b[2] > a[0] / a[2] * 1.5, "{a:?} {b:?}");
+    let wide = go(&[("widthBlue", &[300.0])], 0.0);
+    assert_ne!(wide, go(&[], 0.0));
+    // Smooth Motion changes between two shapes' beats.
+    let s: &[(&str, &[f64])] = &[("speed", &[1.0]), ("smooth", &[1.0])];
+    assert_ne!(run(&black(), s, 0.25), run(&black(), s, 0.5));
+    assert_eq!(run(&black(), &[("speed", &[1.0])], 0.25), run(&black(), &[("speed", &[1.0])], 0.5));
+    assert_ne!(run(&black(), &[("branchAngle", &[90.0])], 0.0), run(&black(), &[], 0.0));
+}
+
+#[test]
+fn odd_sizes_and_wild_values_do_not_panic() {
+    for (w, h) in [(0, 0), (1, 1), (2, 40)] {
+        let img = Image { width: w, height: h, data: vec![[0.0; 4]; w * h] };
+        for v in [f64::NAN, 1e30, -1e30] {
+            run(&img, &[("curve", &[v]), ("length", &[v]), ("taperStart", &[v]), ("branchAngle", &[v]), ("widthRed", &[v]), ("smooth", &[1.0])], 1e12);
+        }
+    }
 }

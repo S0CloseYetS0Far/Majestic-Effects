@@ -27,7 +27,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_DropShadow");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 4 + 6);
+    assert_eq!(flat_len(PARAMS), 4 + 7);
 }
 
 #[test]
@@ -51,4 +51,25 @@ fn softness_spread_and_shadow_only() {
     let spread = run(&square(), &[("softness", &[20.0]), ("spread", &[200.0])]);
     assert!(spread.data[70 * 100 + 50][3] > edge);
     assert_eq!(run(&square(), &[("opacity", &[0.0])]), square());
+}
+
+#[test]
+fn the_layer_can_fade_over_its_shadow() {
+    let set: &[(&str, &[f64])] = &[("softness", &[0.0]), ("distance", &[10.0]), ("opacity", &[100.0])];
+    let gone = run(&square(), &[set, &[("layerOpacity", &[0.0][..])]].concat());
+    let only = run(&square(), &[set, &[("only", &[1.0][..])]].concat());
+    assert_eq!(gone, only);
+    let half = run(&square(), &[set, &[("layerOpacity", &[50.0][..])]].concat());
+    assert!((half.data[32 * 100 + 32][0] - 0.5).abs() < 1e-5);
+}
+
+#[test]
+fn hostile_values_do_not_panic() {
+    for d in PARAMS {
+        for v in [f64::NAN, 1e300, -1e300] {
+            let n = majestic_core::params::flat_len(std::slice::from_ref(d));
+            let small = Image { width: 7, height: 5, data: vec![[0.5, 0.5, 0.5, 1.0]; 35] };
+            run(&small, &[(d.id, &[v, v, v, v][..n])]);
+        }
+    }
 }

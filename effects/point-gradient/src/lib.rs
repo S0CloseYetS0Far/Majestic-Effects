@@ -17,7 +17,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-use majestic_core::fill::{COMPOSITE_OPTIONS, Composite, LSB_8, composite, tpdf};
+use majestic_core::fill::{Composite, LSB_8, MODES, combine, composite, tpdf};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, color, point, popup, slider};
 use majestic_core::{Error, Frame, MAX_PIXELS};
 
@@ -44,8 +44,18 @@ pub const PARAMS: &[ParamDef] = &[
     P4[0], P4[1], P4[2], P4[3], P5[0], P5[1], P5[2], P5[3], P6[0], P6[1], P6[2], P6[3],
     slider("softness", "Softness %", 75.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("dither", "Dither", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
-    popup("composite", "Composite", COMPOSITE_OPTIONS, 0),
+    popup("composite", "Composite", MODES, 0),
     slider("opacity", "Opacity", 100.0, 0.0, 100.0, 0.0, 100.0, 1),
+    // Each point's share of Softness.
+    slider("soft1", "Softness 1 %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("soft2", "Softness 2 %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("soft3", "Softness 3 %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("soft4", "Softness 4 %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("soft5", "Softness 5 %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("soft6", "Softness 6 %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("brightness", "Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("saturation", "Saturation %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
+    slider("bgBrightness", "Background Brightness %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -67,11 +77,18 @@ pub struct Stop {
     pub y: f32,
     pub inv_s2: f32,
     pub c: [f32; 4],
+    /// The falloff exponent (1–5).
+    pub q: u32,
 }
 
-/// The blended colour at (`x`, `y`) with exponent `q` (1–5).
+/// The blended colour at (`x`, `y`), each point falling off by its own exponent.
 #[inline(always)]
-pub fn at(stops: &[Stop], x: f32, y: f32, q: u32) -> [f32; 4] {
+pub fn at(stops: &[Stop], x: f32, y: f32) -> [f32; 4] {
+    blend(stops, x, y, |s| s.q)
+}
+
+#[inline(always)]
+fn blend(stops: &[Stop], x: f32, y: f32, q: impl Fn(&Stop) -> u32) -> [f32; 4] {
     let (mut acc, mut sum) = ([0.0f32; 4], 0.0f32);
     for s in stops {
         let (dx, dy) = (x - s.x, y - s.y);
@@ -80,7 +97,7 @@ pub fn at(stops: &[Stop], x: f32, y: f32, q: u32) -> [f32; 4] {
             return s.c;
         }
         let mut d = r2;
-        for _ in 1..q {
+        for _ in 1..q(s) {
             d *= r2;
         }
         let w = 1.0 / d;
@@ -106,6 +123,14 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     }
     // Sizes relative to the frame diagonal, so the look keeps at any resolution.
     let diag = ((w * w + h * h) as f32).sqrt();
+    let num = |id: &str, fb: f64, lo: f64, hi: f64| {
+        let v = p.f(id);
+        if v.is_finite() { v.clamp(lo, hi) } else { fb }
+    };
+    let soft = num("softness", 75.0, 0.0, 100.0);
+    let gain = (num("brightness", 100.0, 0.0, 1000.0) / 100.0) as f32;
+    let sat = (num("saturation", 100.0, 0.0, 800.0) / 100.0) as f32;
+    let under = (num("bgBrightness", 100.0, 0.0, 1000.0) / 100.0) as f32;
     let mut stops = vec![];
     for k in 1..=6 {
         if !p.b(&format!("on{k}")) {
@@ -116,30 +141,54 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         let sz = if sz.is_finite() { (sz.clamp(1.0, 1000.0) / 100.0) as f32 } else { 1.0 };
         let s = sz * diag * 0.25;
         if pt.iter().all(|v| v.is_finite()) {
-            stops.push(Stop { x: pt[0] as f32, y: pt[1] as f32, inv_s2: 1.0 / (s * s), c: p.color(&format!("color{k}")) });
+            let own = (soft * num(&format!("soft{k}"), 100.0, 0.0, 400.0) / 100.0).min(100.0);
+            let q = 1 + ((100.0 - own) / 25.0).round() as u32;
+            let mut c = p.color(&format!("color{k}"));
+            if gain != 1.0 || sat != 1.0 {
+                // Grading the points grades the whole gradient.
+                let l = majestic_core::color::luma([c[0], c[1], c[2]]);
+                for v in c.iter_mut().take(3) {
+                    *v = ((l + (*v - l) * sat) * gain).max(0.0);
+                }
+            }
+            stops.push(Stop { x: pt[0] as f32, y: pt[1] as f32, inv_s2: 1.0 / (s * s), c, q });
         }
     }
     if stops.is_empty() {
         return Ok(());
     }
-    let soft = p.f("softness");
-    let soft = if soft.is_finite() { soft.clamp(0.0, 100.0) } else { 75.0 };
-    let q = 1 + ((100.0 - soft) / 25.0).round() as u32;
     let dither = (p.f("dither").clamp(0.0, 400.0) / 100.0) as f32 * LSB_8;
-    let mode = Composite::from_index(p.e("composite"));
-    majestic_core::par::rows(frame.pixels, w, |y0, band| {
-        for (i, o) in band.iter_mut().enumerate() {
-            let (x, y) = (i % w, y0 + i / w);
-            let mut g = at(&stops, x as f32 + 0.5, y as f32 + 0.5, q);
-            if dither > 0.0 {
-                let n = tpdf(x as u32, y as u32, 0x51ed_270b) * dither;
-                for v in g.iter_mut().take(3) {
-                    *v += n;
-                }
+    let mode = p.e("composite").min(MODES.len() - 1);
+    // The usual case: every point falls off alike and no newer mode is on.
+    let q = stops.first().map_or(1, |s| s.q);
+    let plain = mode < 5 && under == 1.0 && stops.iter().all(|s| s.q == q);
+    let how = Composite::from_index(mode);
+    let dithered = |mut g: [f32; 4], x: usize, y: usize| {
+        if dither > 0.0 {
+            let n = tpdf(x as u32, y as u32, 0x51ed_270b) * dither;
+            for v in g.iter_mut().take(3) {
+                *v += n;
             }
-            *o = composite(*o, g, mode, opacity);
         }
-    });
+        g
+    };
+    if plain {
+        majestic_core::par::rows(frame.pixels, w, |y0, band| {
+            for (i, o) in band.iter_mut().enumerate() {
+                let (x, y) = (i % w, y0 + i / w);
+                let g = dithered(blend(&stops, x as f32 + 0.5, y as f32 + 0.5, |_| q), x, y);
+                *o = composite(*o, g, how, opacity);
+            }
+        });
+    } else {
+        majestic_core::par::rows(frame.pixels, w, |y0, band| {
+            for (i, o) in band.iter_mut().enumerate() {
+                let (x, y) = (i % w, y0 + i / w);
+                let g = dithered(at(&stops, x as f32 + 0.5, y as f32 + 0.5), x, y);
+                *o = combine(*o, g, mode, opacity, under);
+            }
+        });
+    }
     Ok(())
 }
 
@@ -162,7 +211,8 @@ mod tests {
         validate(&DEF).unwrap();
         let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
         assert_eq!(v["name"], "M_PointGradient");
-        assert_eq!(flat_len(PARAMS), 6 * (1 + 4 + 2 + 1) + 4);
+        // Six points of 8 values and 4 more, then 9 newer controls.
+        assert_eq!(flat_len(PARAMS), 6 * (1 + 4 + 2 + 1) + 4 + 9);
     }
 
     #[test]
@@ -176,5 +226,23 @@ mod tests {
         let hard = run(&[set, &[("softness", &[0.0])]].concat());
         assert!(hard.data[25 * 100 + 30][0] > 0.95, "{:?}", hard.data[25 * 100 + 30]);
         assert!(run(&[set, &[("softness", &[100.0])]].concat()).data[25 * 100 + 40][0] < 0.9);
+    }
+
+    #[test]
+    fn softness_per_point_grading_and_modes() {
+        let set: &[(&str, &[f64])] = &[("point1", &[10.5, 25.5]), ("point2", &[89.5, 25.5]), ("on3", &[0.0]), ("dither", &[0.0])];
+        let go = |extra: &[(&str, &[f64])]| run(&[set, extra].concat());
+        // A harder first point holds more of its side.
+        assert!(go(&[("soft1", &[0.0])]).data[25 * 100 + 30] != go(&[]).data[25 * 100 + 30]);
+        assert!((go(&[("brightness", &[50.0])]).data[25 * 100 + 10][0] - 0.5).abs() < 1e-4);
+        let grey = go(&[("saturation", &[0.0])]).data[25 * 100 + 10];
+        assert!((grey[0] - grey[1]).abs() < 1e-5);
+        assert_eq!(MODES.len(), 7);
+        for d in PARAMS {
+            for v in [f64::NAN, 1e300, -1e300] {
+                let n = flat_len(std::slice::from_ref(d));
+                run(&[(d.id, &[v, v, v, v][..n])]);
+            }
+        }
     }
 }

@@ -1,5 +1,6 @@
 use super::*;
 use majestic_core::Image;
+use majestic_core::noise::{hash2, unit};
 use majestic_core::params::{flat_len, manifest_json, validate, with};
 use majestic_core::testing::test_card;
 
@@ -21,7 +22,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_MotionTransition");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 5);
+    assert_eq!(flat_len(PARAMS), 39);
 }
 
 #[test]
@@ -63,4 +64,132 @@ fn swish_3d_is_identity_at_rest_and_swings_away() {
     let mid = run(&white, &[("style", &[8.0]), ("progress", &[40.0])], 0.0);
     let c = coverage(&mid);
     assert!(c > 0.05 && c < 0.8, "{c}");
+}
+
+/// Opaque picture with fine detail.
+fn detail() -> Image {
+    let data = (0..96 * 64).map(|i| {
+        let n = unit(hash2(i as u32, 3, 9));
+        let m = unit(hash2(i as u32, 4, 9));
+        [n, m, ((i % 96) as f32) / 96.0, 1.0]
+    });
+    Image { width: 96, height: 64, data: data.collect() }
+}
+
+#[test]
+fn every_setting_changes_its_style() {
+    let cases: &[(f64, &str, f64)] = &[
+        (0.0, "flipTurns", 0.5),
+        (0.0, "flipDirection", 1.0),
+        (0.0, "flipDirection", 2.0),
+        (0.0, "flipShift", 40.0),
+        (0.0, "shadow", 0.0),
+        (0.0, "perspective", 3.0),
+        (0.0, "amount", 50.0),
+        (0.0, "slowIn", 0.0),
+        (1.0, "rolls", 4.0),
+        (1.0, "frameLine", 30.0),
+        (2.0, "tvStatic", 0.0),
+        (2.0, "tvRoll", 0.0),
+        (2.0, "tvTear", 0.0),
+        (2.0, "tvGhost", 0.0),
+        (3.0, "angle", 30.0),
+        (3.0, "order", 1.0),
+        (3.0, "order", 2.0),
+        (3.0, "order", 3.0),
+        (3.0, "order", 4.0),
+        (3.0, "slideMode", 1.0),
+        (3.0, "sizeVary", 80.0),
+        (3.0, "blur", 0.0),
+        (4.0, "angle", 30.0),
+        (4.0, "speedVary", 0.0),
+        (4.0, "wrap", 1.0),
+        (5.0, "wrap", 1.0),
+        (5.0, "wrap", 2.0),
+        (5.0, "center", 0.0),
+        (5.0, "rotate", 90.0),
+        (5.0, "fringe", 0.0),
+        (5.0, "boost", 0.0),
+        (5.0, "camShake", 100.0),
+        (6.0, "amount", 40.0),
+        (7.0, "flash", 2.0),
+        (8.0, "swivel", 0.0),
+        (8.0, "tilt", -25.0),
+        (8.0, "rotate", 60.0),
+        (8.0, "shiftX", 0.0),
+        (8.0, "shiftY", 30.0),
+        (8.0, "depth", 0.0),
+        (8.0, "wrap", 1.0),
+        (8.0, "fringe", 0.0),
+    ];
+    let img = detail();
+    for &(style, id, v) in cases {
+        let (st, val, point) = ([style], [v], [v, v]);
+        let val: &[f64] = if id == "center" { &point } else { &val };
+        let pr: &[f64] = &[40.0];
+        // A time at which the flutter cut is off.
+        let t = (0..200)
+            .map(|k| k as f64 / 24.0)
+            .find(|&t| style != 7.0 || coverage(&run(&img, &[("style", &st), ("progress", pr), ("strip", &[10.0])], t)) == 0.0)
+            .unwrap();
+        let base: &[(&str, &[f64])] = &[("style", &st), ("progress", pr), ("strip", &[10.0])];
+        let mut set = base.to_vec();
+        set.push((id, val));
+        let t = if style == 7.0 {
+            (0..200).map(|k| k as f64 / 24.0).find(|&t| run(&img, &set, t) != run(&img, base, t)).unwrap_or(t)
+        } else {
+            t
+        };
+        let out = run(&img, &set, t);
+        assert!(out != run(&img, base, t), "{id} {v} does nothing in {}", STYLES[style as usize]);
+        assert!(out.data.iter().all(|p| p.iter().all(|c| c.is_finite())), "{id}");
+    }
+}
+
+#[test]
+fn moving_on_is_the_reverse_and_almost_nothing_is_left_near_the_end() {
+    let img = detail();
+    for (st, name) in STYLES.iter().enumerate() {
+        let s = [st as f64];
+        let on: &[f64] = &[1.0];
+        assert!(run(&img, &[("style", &s), ("direction", on), ("progress", &[0.0])], 0.3).data.iter().all(|p| *p == [0.0; 4]), "{name}");
+        assert_eq!(run(&img, &[("style", &s), ("direction", on), ("progress", &[100.0])], 0.3), img, "{name}");
+        if st == 7 || st == 2 {
+            continue;
+        }
+        for (wrap, amount) in [(0.0, 100.0), (2.0, 100.0), (0.0, 30.0)] {
+            let c = coverage(&run(&img, &[("style", &s), ("progress", &[99.5]), ("wrap", &[wrap]), ("amount", &[amount])], 0.3));
+            assert!(c < 0.06, "{name} {wrap} {amount}: {c}");
+        }
+    }
+}
+
+#[test]
+fn wrap_fills_what_a_push_uncovers() {
+    let img = detail();
+    let c = |w: f64| coverage(&run(&img, &[("style", &[5.0]), ("progress", &[50.0]), ("wrap", &[w])], 0.0));
+    assert!(c(0.0) < 0.6);
+    assert!(c(1.0) > 0.99 && c(2.0) > 0.99);
+}
+
+#[test]
+fn odd_sizes_and_values_do_not_panic() {
+    for (w, h) in [(0, 0), (1, 1), (9, 1), (1, 9)] {
+        let img = Image { width: w, height: h, data: vec![[0.5, 0.5, 0.5, 1.0]; w * h] };
+        for style in 0..STYLES.len() {
+            for v in [f64::NAN, 1e30, -1e30] {
+                let val = [v];
+                let st = [style as f64];
+                let mut set: Vec<(&str, &[f64])> = PARAMS
+                    .iter()
+                    .skip(1)
+                    .filter(|d| !matches!(d.id, "style" | "center"))
+                    .map(|d| (d.id, val.as_slice()))
+                    .collect();
+                set.push(("style", &st));
+                set.push(("progress", &[50.0]));
+                run(&img, &set, v);
+            }
+        }
+    }
 }

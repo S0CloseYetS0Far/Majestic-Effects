@@ -50,7 +50,8 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_PatternMaker");
     assert_eq!(v["category"], "Majestic VFX");
     // 14 one-value parameters, a point and 2 colours.
-    assert_eq!(flat_len(PARAMS), 14 + 2 + 8);
+    // The original 24 values, then 10 one-value controls and the middle colour.
+    assert_eq!(flat_len(PARAMS), 24 + 10 + 4);
 }
 
 /// Every pattern spreads over most of 0–1 at the defaults, centred near ½ (the mapping
@@ -417,3 +418,60 @@ const GOLDEN: &[(&str, &str)] = &[
         "04030aff080510ff050208ff040205ff060207ff0a030aff0b030bff0a0309ff080207ff090207ff060105800000000003030aff040208ff28272aff1e1e1fff0e0514ff15071bff09030aff480807ff4e0909ff0c030bff0f030d8000000000070516ff0c0a15ff626262ff494949ff21192aff150720ff0a030dff7e0d06ffd4150bff110412ff0802088000000000060415ff04030eff29282dff2b2930ff07030dff090310ff0a0310ff29050bff6a0c0fff0f0412ff0401048000000000020108ff070419ff0a051eff070312ff100623ff06020cff18072aff170625ff09020dff15051dff0a020d800000000002020bff081017ff081d11ff0d3816ff091810ff07130dff111d1dff101a1aff09020eff100418ff0501078000000000030210bf060a17bf081812bf14312ebf0a1814bf0c1718bf0b0d17bf07070ebf10041cbf07020cbf09020f6000000000030210df090527df04020edf0b0524df060212df0d0522df100525df07020edf10041fdf08020fdf07020c7000000000",
     ),
 ];
+
+#[test]
+fn the_new_controls_work() {
+    let blank = Image::new(96, 64);
+    let go = |pattern: f64, set: &[(&str, &[f64])], t: f64| {
+        let k = [pattern];
+        let mut all: Vec<(&str, &[f64])> = vec![("pattern", &k), ("size", &[24.0])];
+        all.extend_from_slice(set);
+        run_at(&blank, 1.0, t, &all)
+    };
+    for (pattern, id, v) in [
+        (0.0, "freqY", 3.0),
+        (0.0, "rotate", 30.0),
+        (5.0, "rotate", 45.0),
+        (5.0, "pointScatter", 0.0),
+        (7.0, "pointScatter", 0.0),
+        (0.0, "fold", 40.0),
+        (0.0, "useMiddle", 1.0),
+    ] {
+        assert_ne!(go(pattern, &[(id, &[v])], 0.0), go(pattern, &[], 0.0), "{id}");
+    }
+    assert_ne!(go(7.0, &[], 0.0), go(5.0, &[], 0.0), "Bubbles is its own pattern");
+    for id in ["shiftX", "shiftY"] {
+        assert_ne!(go(0.0, &[(id, &[1.0])], 0.5), go(0.0, &[], 0.5), "{id}");
+    }
+    let red: &[(&str, &[f64])] = &[("lowColor", &[1.0, 0.0, 0.0, 1.0]), ("highColor", &[1.0, 0.0, 0.0, 1.0])];
+    let grey = go(0.0, &[red, &[("saturation", &[0.0][..])]].concat(), 0.0).data[0];
+    assert!((grey[0] - grey[1]).abs() < 1e-4 && (grey[1] - grey[2]).abs() < 1e-4);
+    assert!(go(0.0, &[red, &[("hue", &[120.0][..])]].concat(), 0.0).data[0][0] < 0.9);
+}
+
+/// A half turn about the centre is the picture upside down.
+#[test]
+fn rotate_turns_about_the_centre() {
+    let blank = Image::new(64, 48);
+    let a = run(&blank, &[("size", &[24.0])]);
+    let b = run(&blank, &[("size", &[24.0]), ("rotate", &[180.0])]);
+    for i in 0..a.data.len() {
+        let j = a.data.len() - 1 - i;
+        assert!((a.data[i][0] - b.data[j][0]).abs() < 0.02, "{i}");
+    }
+}
+
+#[test]
+fn add_difference_and_hostile_values() {
+    let grey = Image { width: 8, height: 8, data: vec![[0.25, 0.25, 0.25, 1.0]; 64] };
+    let white = [1.0, 1.0, 1.0, 1.0];
+    let px = |m: f64| run(&grey, &[("lowColor", &white), ("highColor", &white), ("composite", &[m])]).data[0][0];
+    assert!((px(5.0) - 1.25).abs() < 1e-5 && (px(6.0) - 0.75).abs() < 1e-5);
+    for d in PARAMS {
+        for v in [f64::NAN, 1e300, -1e300] {
+            let n = majestic_core::params::flat_len(std::slice::from_ref(d));
+            run(&grey, &[(d.id, &[v, v, v, v][..n])]);
+            run(&grey, &[("rotate", &[33.0]), (d.id, &[v, v, v, v][..n])]);
+        }
+    }
+}

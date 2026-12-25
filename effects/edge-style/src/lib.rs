@@ -24,6 +24,14 @@
 //!   lit from *Light Angle* 45° up with diffuse light and a Blinn-Phong highlight
 //!   (*Shininess*, *Specular*).
 //!
+//! * **Colorize Edges**: each edge takes a colour by the way it faces (*Top*, *Right*, *Bottom*,
+//!   *Left Color*, turned by *Turn Colors*).
+//!
+//! *Edge Type* finds edges in the brightness, in red, green and blue apart (coloured edges) or in
+//! the colour alone; *Threshold* drops faint ones. *Light Color* tints the light of the relief
+//! styles. Glass and Distort have *Distort Amount*, *Dispersion* (red and blue bent apart) and
+//! *Wrap*. *One Way* keeps only the slopes rising towards *Light Angle* in Edges in Direction.
+//!
 //! *Mix* blends with the original; alpha is kept.
 
 #![deny(
@@ -36,15 +44,16 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::finish::FILTER;
 use majestic_core::color::luma;
 use majestic_core::par;
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, popup, slider};
-use majestic_core::sample::{Edge, Padded};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, join, popup, slider};
+use majestic_core::sample::{Edge, Padded, Wrap};
 use majestic_core::{Error, Frame, MAX_PIXELS};
 
-pub const MODES: &[&str] = &["Edges", "Colored Edges", "Emboss", "Emboss Color", "Sketch", "Edges in Direction", "Double Edges", "Emboss Glass", "Emboss Distort", "Pencil Strokes", "Emboss Shiny"];
+pub const MODES: &[&str] = &["Edges", "Colored Edges", "Emboss", "Emboss Color", "Sketch", "Edges in Direction", "Double Edges", "Emboss Glass", "Emboss Distort", "Pencil Strokes", "Emboss Shiny", "Colorize Edges"];
 
-pub const PARAMS: &[ParamDef] = &[
+const OWN: &[ParamDef] = &[
     popup("mode", "Style", MODES, 0),
     slider("strength", "Strength %", 100.0, 0.0, 2000.0, 0.0, 400.0, 0),
     slider("width", "Width", 1.0, 0.0, 200.0, 0.0, 10.0, 1),
@@ -58,7 +67,21 @@ pub const PARAMS: &[ParamDef] = &[
     checkbox("jitter", "Jitter", false),
     slider("shininess", "Shininess", 24.0, 1.0, 200.0, 2.0, 100.0, 0),
     slider("specular", "Specular %", 80.0, 0.0, 400.0, 0.0, 200.0, 0),
+    popup("edgeType", "Edge Type", &["Brightness", "RGB", "Chroma"], 0),
+    slider("threshold", "Threshold %", 0.0, 0.0, 100.0, 0.0, 100.0, 1),
+    color("lightColor", "Light Color", [1.0, 1.0, 1.0, 1.0]),
+    checkbox("oneWay", "One Way", false),
+    slider("distort", "Distort Amount %", 100.0, -2000.0, 2000.0, -400.0, 400.0, 0),
+    slider("dispersion", "Dispersion %", 0.0, -200.0, 200.0, -100.0, 100.0, 0),
+    popup("wrap", "Wrap", &["Repeat", "Tile", "Reflect"], 0),
+    slider("seed", "Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
+    color("topColor", "Top Color", [1.0, 0.85, 0.5, 1.0]),
+    color("rightColor", "Right Color", [0.0, 0.1, 0.5, 1.0]),
+    color("bottomColor", "Bottom Color", [0.3, 0.3, 0.3, 1.0]),
+    color("leftColor", "Left Color", [0.5, 0.0, 0.0, 1.0]),
+    angle("turnColors", "Turn Colors", 0.0),
 ];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.edgestyle",
@@ -114,6 +137,10 @@ fn straight(p: [f32; 4]) -> [f32; 3] {
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    majestic_core::finish::filter(frame, p, time, draw)
+}
+
+fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
@@ -131,11 +158,28 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let ld = [a.sin() as f32, -a.cos() as f32];
     let mode = p.e("mode").min(MODES.len() - 1);
     let ec = p.color("edgeColor");
+    let thr = (fin(p.f("threshold"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
+    let kind = p.e("edgeType");
+    let lc = p.color("lightColor").map(|v| v.clamp(0.0, 100.0));
+    let seed = fin(p.f("seed"), 0.0).max(0.0) as u32;
     // Brightness, softened (one channel: the single-channel blur).
     let mut l: Vec<f32> = par::map(w * h, |i| luma(straight(frame.pixels[i])));
     if width > 0.05 {
         majestic_core::blur::gaussian1(&mut l, w, h, width, width);
     }
+    // RGB or Chroma edges: the slopes of each channel (or of its colour difference) apart.
+    let channels: Option<[Vec<[f32; 2]>; 3]> = (kind > 0 && matches!(mode, 0 | 4 | 5)).then(|| {
+        [0, 1, 2].map(|c| {
+            let mut plane: Vec<f32> = par::map(w * h, |i| {
+                let q = straight(frame.pixels[i]);
+                if kind == 2 { q[c] - luma(q) } else { q[c] }
+            });
+            if width > 0.05 {
+                majestic_core::blur::gaussian1(&mut plane, w, h, width, width);
+            }
+            sobel_all(&plane, w, h)
+        })
+    });
     // Double Edges: the edges of the edge image, so every edge becomes two parallel lines.
     let grads = sobel_all(&l, w, h);
     let grads = if mode == 6 {
@@ -158,14 +202,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let len = (fin(p.f("strokeLength"), 8.0).clamp(1.0, 100.0) * s * k) as f32;
         let n = ((len / 1.5) as usize).clamp(2, 6);
         let frame_no = if p.b("jitter") { (fin(time, 0.0) * 24.0).floor() as i64 as u32 } else { 0 };
-        let noise: Vec<[f32; 1]> = par::map(bw * bh, |i| [majestic_core::noise::unit(majestic_core::noise::hash2((i % bw) as u32, (i / bw) as u32, 0x5e7c ^ frame_no))]);
+        let noise: Vec<[f32; 1]> = par::map(bw * bh, |i| [majestic_core::noise::unit(majestic_core::noise::hash2((i % bw) as u32, (i / bw) as u32, 0x5e7c ^ frame_no ^ seed.wrapping_mul(0x9e37_79b9)))]);
         let small = majestic_core::stylize::smear(&noise, bw, bh, &dir, len, n);
         let lines = if half { majestic_core::stylize::double(&small, bw, bh, w, h) } else { small };
         let density = (fin(p.f("density"), 50.0).clamp(0.0, 100.0) / 100.0) as f32;
         let paper = p.color("paper");
         par::each(frame.pixels, |i, px| {
             let g = grads[i];
-            let mag = ((g[0] * g[0] + g[1] * g[1]).sqrt() * strength * 3.0).min(1.0);
+            let mag = (((g[0] * g[0] + g[1] * g[1]).sqrt() - thr).max(0.0) * strength * 3.0).min(1.0);
             let dark = (1.0 - l[i]).clamp(0.0, 1.0);
             // How much ink this pixel wants; the stroke texture decides where it goes.
             let want = (mag + dark * dark * density * 0.8).min(1.0);
@@ -190,16 +234,51 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         v.map(|c| c / n)
     };
     // Glass and Distort read the picture shifted by the slope.
-    let src = (mode >= 7).then(|| Padded::of(w, h, frame.pixels, Edge::Repeat));
-    let shift = strength * 12.0 * s as f32;
+    let src = matches!(mode, 7 | 8).then(|| Padded::of(w, h, frame.pixels, Edge::Repeat));
+    let shift = strength * 12.0 * s as f32 * (fin(p.f("distort"), 100.0).clamp(-2000.0, 2000.0) / 100.0) as f32;
+    let spread = (fin(p.f("dispersion"), 0.0).clamp(-200.0, 200.0) / 100.0) as f32;
+    let wrap = match p.e("wrap") {
+        1 => Wrap::Tile,
+        2 => Wrap::Reflect,
+        _ => Wrap::No,
+    };
+    let one_way = p.b("oneWay");
+    let sides = [p.color("topColor"), p.color("rightColor"), p.color("bottomColor"), p.color("leftColor")];
+    let (ts, tc) = (fin(p.f("turnColors"), 0.0) as f32).to_radians().sin_cos();
+    // Plain edges: nothing but the strength of the slope.
+    if mode == 0 && channels.is_none() {
+        par::each(frame.pixels, |i, px| {
+            let g = grads[i];
+            let v = (((g[0] * g[0] + g[1] * g[1]).sqrt() - thr).max(0.0) * strength).min(1.0);
+            let before = straight(*px);
+            let al = px[3];
+            for k in 0..3 {
+                px[k] = (before[k] + (v - before[k]) * mix) * al;
+            }
+        });
+        return Ok(());
+    }
+    let across = move |g: [f32; 2]| {
+        let v = g[0] * ld[0] + g[1] * ld[1];
+        if one_way { v.max(0.0) } else { v.abs() }
+    };
     par::rows(frame.pixels, w, |y0, band| {
         for (i, px) in band.iter_mut().enumerate() {
             let (x, y) = (i % w, y0 + i / w);
             let g = grads[y * w + x];
-            let mag = (g[0] * g[0] + g[1] * g[1]).sqrt() * strength;
+            let mag = ((g[0] * g[0] + g[1] * g[1]).sqrt() - thr).max(0.0) * strength;
+            // The edge strength of each colour channel.
+            let edge: [f32; 3] = match &channels {
+                Some(planes) => [0, 1, 2].map(|c| {
+                    let g = planes[c][y * w + x];
+                    let m = if mode == 5 { across(g) } else { (g[0] * g[0] + g[1] * g[1]).sqrt() };
+                    (m - thr).max(0.0) * strength
+                }),
+                None => [if mode == 5 { (across(g) - thr).max(0.0) * strength } else { mag }; 3],
+            };
             let before = straight(*px);
             let out: [f32; 3] = match mode {
-                0 => [mag.min(1.0); 3],
+                0 => edge.map(|v| v.min(1.0)),
                 1 => {
                     let t = mag.clamp(0.0, 1.0);
                     [0, 1, 2].map(|k| before[k] + (ec[k] - before[k]) * t)
@@ -207,20 +286,37 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 2 | 3 => {
                     // Slopes facing the light are lit: brightness rises towards the light.
                     let e = 0.5 + (g[0] * ld[0] + g[1] * ld[1]) * strength;
-                    if mode == 2 { [e.max(0.0); 3] } else { before.map(|v| (v * 2.0 * e).max(0.0)) }
+                    let lit = [0, 1, 2].map(|k| if e > 0.5 { 0.5 + (e - 0.5) * lc[k] } else { e });
+                    if mode == 2 { lit.map(|v| v.max(0.0)) } else { [0, 1, 2].map(|k| (before[k] * 2.0 * lit[k]).max(0.0)) }
                 }
-                5 => [((g[0] * ld[0] + g[1] * ld[1]).abs() * strength).min(1.0); 3],
+                5 => edge.map(|v| v.min(1.0)),
                 6 => [mag.min(1.0); 3],
                 7 | 8 => {
-                    let q = src.as_ref().map_or(*px, |sp| sp.at(x as f32 + 0.5 - g[0] * shift, y as f32 + 0.5 - g[1] * shift));
-                    let c = straight(q);
+                    let read = |k: f32| {
+                        let (fx, fy) = (x as f32 + 0.5 - g[0] * shift * k, y as f32 + 0.5 - g[1] * shift * k);
+                        src.as_ref().map_or(*px, |sp| sp.at(wrap.fold(fx, w as f32), wrap.fold(fy, h as f32)))
+                    };
+                    let mut c = straight(read(1.0));
+                    if spread != 0.0 {
+                        c[0] = straight(read(1.0 - spread / 2.0))[0];
+                        c[2] = straight(read(1.0 + spread / 2.0))[2];
+                    }
                     if mode == 7 {
                         // Glass: plus a highlight where the slope faces the light.
                         let hl = ((g[0] * ld[0] + g[1] * ld[1]) * strength * 2.0).max(0.0);
-                        c.map(|v| v + hl)
+                        [0, 1, 2].map(|k| c[k] + hl * lc[k])
                     } else {
                         c
                     }
+                }
+                11 => {
+                    // The way the edge faces (towards the darker side), turned.
+                    let len = (g[0] * g[0] + g[1] * g[1]).sqrt().max(1e-6);
+                    let (nx, ny) = (-g[0] / len, -g[1] / len);
+                    let (nx, ny) = (nx * tc + ny * ts, ny * tc - nx * ts);
+                    let wt = [(-ny).max(0.0), nx.max(0.0), ny.max(0.0), (-nx).max(0.0)].map(|v| v * v);
+                    let m = mag.min(1.0);
+                    [0, 1, 2].map(|k| (0..4).map(|j| wt[j] * sides[j][k]).sum::<f32>() * m)
                 }
                 10 => {
                     // Height = brightness × Strength × 8; normal (−gx, −gy, 1) normalised.
@@ -230,9 +326,9 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     let n3 = nn.map(|c| c / nl);
                     let diff = (n3[0] * light3[0] + n3[1] * light3[1] + n3[2] * light3[2]).max(0.0);
                     let sp = (n3[0] * hv[0] + n3[1] * hv[1] + n3[2] * hv[2]).max(0.0).powf(shine) * spec;
-                    before.map(|v| (v * (0.35 + 0.9 * diff) + sp).max(0.0))
+                    [0, 1, 2].map(|k| (before[k] * (0.35 + 0.9 * diff * lc[k]) + sp * lc[k]).max(0.0))
                 }
-                _ => [(1.0 - mag).clamp(0.0, 1.0); 3],
+                _ => edge.map(|v| (1.0 - v).clamp(0.0, 1.0)),
             };
             let al = px[3];
             for k in 0..3 {

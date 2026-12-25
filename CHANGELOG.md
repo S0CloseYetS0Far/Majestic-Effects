@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.22.0 — 2026-12-25
+
+**The effects behave much more like the ones they stand in for.** 77 of the 78 effects have new
+controls (M_CleanPlate already had all of its own), written from public facts such as control
+names, ranges and behaviour, with our own code. The guide lists them under each effect.
+
+* **Light effects** share Threshold Add Color, Light From Alpha, saturation, hue, drifting
+  Atmosphere, Light Under Source, Source Brightness, Affect Alpha and the blend modes Screen,
+  Add, Difference, Overlay and Multiply. Glows have a width per colour and per direction.
+* **Blurs, looks and stylizing effects** share Scale Lights, Offset Darks, Result Saturation and
+  Mix With Source. Warps and blurs can tile or mirror the picture past its edges.
+* Among the rest: eight-point M_Glint with its own size per direction and colour, shimmering,
+  dark and reversed M_LightRays, *From - To* motion and highlight streaks in M_SpeedBlur, flare
+  triggers in M_CameraFlare, separate dust, hair, scratch, stain, grain and shake groups in
+  M_FilmDamage, a Slices operator in M_GlitchJitter, a second light in M_Lighting, new styles in
+  M_PaintStyle, M_EdgeStyle, M_EdgeBlur and M_Zebra.
+
+**Projects you already have can look a little different** in these effects:
+
+* M_BloomGlow and M_NeonEdges: blue spreads further than red (set Width Red, Green and Blue to
+  100 % for the earlier look).
+* M_LightRays: the rays break into beams (Shimmer 0 % for the earlier look).
+* M_Glint: spikes are white at the core and blue at the tips (Red, Green and Blue Length 100 %).
+* M_GlowFX: Rainbow and Aura show three colour rings (Color Rings 1 in Rainbow and 0 in Aura for
+  the earlier look). Ultra falls off faster (Falloff 0) and Distance uses the colour widths
+  above; with those settings both come very close to the earlier look, not exactly.
+* M_Dissolve: moved pixels mirror at the frame edge (Wrap: Repeat Edge Pixels), and Digital
+  Damage also changes colours (Damage Color Glitches 0 %).
+* M_MotionTransition: TV Channel Change rolls, tears and ghosts (those three at 0 %), Hyper Push,
+  Hyper Pull and Swish 3D have a colour fringe and bright boost (both 0 %), and Strip Slide and
+  Parallax Strips are motion-blurred (Blur 0 %).
+
+Only newly added effects change here: M_Glint starts with eight spikes, M_Defocus with Radius 40,
+and M_NoiseWarp, M_LensWarp and M_Kaleido with mirrored edges.
+
 ## 1.21.0 — 2026-12-25
 
 **Fast mode renders about 20× faster than Standard.** Inside EffectCraft, one 1080p frame of each

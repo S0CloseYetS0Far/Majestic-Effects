@@ -22,7 +22,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Sharpen");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 9);
+    assert_eq!(flat_len(PARAMS), 9 + 14 + 4);
 }
 
 #[test]
@@ -77,4 +77,32 @@ fn band_pass_is_grey_on_flat_and_marks_edges() {
     let card = test_card(false);
     let b = run(&card, &[("mode", &[2.0])]);
     assert!(b.data.iter().any(|p| (p[0] - 0.5).abs() > 0.1 && p[3] > 0.5));
+}
+
+#[test]
+fn detail_sizes_amounts_median_radius_and_colour_band() {
+    let card = test_card(false);
+    let base = run(&card, &[]);
+    for id in ["tiny", "small", "medium", "large"] {
+        assert_ne!(run(&card, &[(id, &[300.0])]), base, "{id}");
+    }
+    let no_red = run(&card, &[("redAmount", &[0.0])]);
+    assert!(no_red.data.iter().zip(&card.data).all(|(a, b)| (a[0] - b[0]).abs() < 1e-6));
+    assert_ne!(no_red, card);
+    assert_eq!(run(&card, &[("lumaAmount", &[0.0]), ("chromaAmount", &[0.0])]), card);
+    // A 3 x 3 speck needs the free radius.
+    let mut img = Image { width: 30, height: 20, data: vec![[0.0, 0.0, 0.0, 1.0]; 600] };
+    for y in 8..11 {
+        for x in 8..11 {
+            img.data[y * 30 + x] = [1.0; 4];
+        }
+    }
+    let o = run(&img, &[("mode", &[1.0]), ("window", &[2.0]), ("medianRadius", &[4.0])]);
+    assert_eq!(o.data[9 * 30 + 9][0], 0.0);
+    let each = run(&card, &[("mode", &[1.0]), ("medianBy", &[1.0])]);
+    assert_ne!(each, run(&card, &[("mode", &[1.0])]));
+    let band = run(&card, &[("mode", &[2.0]), ("bandColor", &[1.0])]);
+    assert!(band.data.iter().any(|p| (p[0] - p[2]).abs() > 0.2));
+    let dark = run(&card, &[("mode", &[2.0]), ("bandLevel", &[0.0])]);
+    assert_eq!(dark.data[20 * 48 + 2][0], 0.0);
 }

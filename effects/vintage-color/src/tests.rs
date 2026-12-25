@@ -17,7 +17,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_VintageColor");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 2);
+    assert_eq!(flat_len(PARAMS), 2 + 4 + 4 + 1 + 1 + 1 + 4 + 1 + 4);
 }
 
 #[test]
@@ -48,4 +48,27 @@ fn every_look_renders_and_amount_zero_is_the_identity() {
         assert_ne!(o, card, "{name}");
     }
     assert_eq!(run(&card, &[("amount", &[0.0])]), card);
+}
+
+#[test]
+fn dyes_key_layer_dog_pairs_tint_and_grain() {
+    let card = test_card(false);
+    let go = |mode: f64, extra: &[(&'static str, &[f64])]| {
+        let m = [mode];
+        let mut set: Vec<(&str, &[f64])> = vec![("mode", &m)];
+        set.extend_from_slice(extra);
+        run(&card, &set)
+    };
+    let flat = Image { width: 1, height: 1, data: vec![[0.4, 0.6, 0.2, 1.0]] };
+    let o = run(&flat, &[]).data[0];
+    let want = look(0, [0.4, 0.6, 0.2]);
+    assert!((0..3).all(|i| (o[i] - want[i]).abs() < 1e-5), "default dyes keep the look: {o:?}");
+    assert_ne!(go(0.0, &[("redDye", &[0.6, 0.2, 0.0, 1.0])]), go(0.0, &[]));
+    let lum = |i: &Image| i.data.iter().map(|p| p[0] + p[1] + p[2]).sum::<f32>();
+    assert!(lum(&go(1.0, &[("keyDensity", &[80.0])])) < lum(&go(1.0, &[])));
+    let cyan = run(&flat, &[("mode", &[4.0]), ("dogPair", &[1.0])]).data[0];
+    assert!(cyan[1] == cyan[2] && (cyan[0] - 0.4).abs() < 1e-6);
+    assert_ne!(go(4.0, &[("dogTurn", &[90.0])]), go(4.0, &[]));
+    assert!(go(5.0, &[("tint", &[0.0, 1.0, 1.0, 1.0])]).data.iter().all(|p| p[0] == 0.0));
+    assert_ne!(go(5.0, &[("grain", &[50.0])]), go(5.0, &[]));
 }

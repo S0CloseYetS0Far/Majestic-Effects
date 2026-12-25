@@ -32,7 +32,7 @@ pub const PARAMS: &[ParamDef] = &[
     slider("width", "Width", 400.0, 0.0, 20_000.0, 0.0, 2000.0, 1),
     slider("height", "Height", 300.0, 0.0, 20_000.0, 0.0, 2000.0, 1),
     angle("rotation", "Rotation", 0.0),
-    slider("sides", "Sides / Points", 5.0, 3.0, 64.0, 3.0, 16.0, 0),
+    slider("sides", "Sides / Points", 5.0, 3.0, 500.0, 3.0, 16.0, 0),
     slider("inner", "Inner Radius %", 45.0, 1.0, 99.0, 5.0, 95.0, 0),
     slider("roundness", "Roundness", 0.0, 0.0, 5000.0, 0.0, 200.0, 1),
     slider("feather", "Feather", 1.0, 0.0, 1000.0, 0.0, 100.0, 1),
@@ -40,7 +40,11 @@ pub const PARAMS: &[ParamDef] = &[
     slider("fillOpacity", "Fill Opacity %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("stroke", "Stroke Width", 0.0, 0.0, 1000.0, 0.0, 50.0, 1),
     color("strokeColor", "Stroke Color", [1.0, 1.0, 1.0, 1.0]),
-    popup("composite", "Composite", &["Over the Layer", "Shape Only", "Cut Out the Layer"], 0),
+    popup("composite", "Composite", &["Over the Layer", "Shape Only", "Cut Out the Layer", "Multiply", "Add", "Screen", "Difference", "Overlay"], 0),
+    slider("swirl", "Swirl", 0.0, -20.0, 20.0, -5.0, 5.0, 2),
+    slider("circle", "Round Toward Circle %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    color("background", "Background Color", [0.0, 0.0, 0.0, 1.0]),
+    slider("backgroundOpacity", "Background Opacity %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -120,7 +124,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let (cx, cy) = (c[0] as f32, c[1] as f32);
     let (sn, cs) = (fin(p.f("rotation"), 0.0) as f32).to_radians().sin_cos();
     let kind = p.e("shape").min(SHAPES.len() - 1);
-    let sides = fin(p.f("sides"), 5.0).clamp(3.0, 64.0) as u32;
+    let sides = fin(p.f("sides"), 5.0).clamp(3.0, 500.0) as u32;
     let inner = (fin(p.f("inner"), 45.0).clamp(1.0, 99.0) / 100.0) as f32;
     let round = px_("roundness", 0.0);
     let feather = px_("feather", 1.0).max(0.5);
@@ -128,12 +132,56 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let fill = p.color("fill");
     let fill_op = (fin(p.f("fillOpacity"), 100.0).clamp(0.0, 100.0) / 100.0) as f32 * fill[3];
     let sc = p.color("strokeColor");
-    let mode = p.e("composite");
+    let mode = p.e("composite").min(7);
+    // Swirl: turns added by the time the radius reaches the shape's half size.
+    let swirl = fin(p.f("swirl"), 0.0).clamp(-20.0, 20.0) as f32 * std::f32::consts::TAU;
+    let round_to = (fin(p.f("circle"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
+    let bc = p.color("background");
+    let ba = (fin(p.f("backgroundOpacity"), 0.0).clamp(0.0, 100.0) / 100.0) as f32 * bc[3];
+    // None of swirl, rounding, background or blend modes: the short loop.
+    if swirl == 0.0 && round_to == 0.0 && ba == 0.0 && mode < 3 {
+        majestic_core::par::rows(frame.pixels, w, |y0, band| {
+            for (i, px) in band.iter_mut().enumerate() {
+                let (dx, dy) = ((i % w) as f32 + 0.5 - cx, (y0 + i / w) as f32 + 0.5 - cy);
+                let q = [dx * cs + dy * sn, -dx * sn + dy * cs];
+                let d = sdf(kind, q, hw, hh, sides, inner, round);
+                let inside = (0.5 - d / feather).clamp(0.0, 1.0);
+                let st = if stroke > 0.0 { (0.5 - (d.abs() - stroke / 2.0) / 0.75).clamp(0.0, 1.0) * sc[3] } else { 0.0 };
+                if mode == 2 {
+                    let k = inside.max(st);
+                    *px = px.map(|v| v * k);
+                    continue;
+                }
+                // Fill, then the stroke over it (premultiplied "over").
+                let fa = inside * fill_op;
+                let mut g = [fill[0] * fa, fill[1] * fa, fill[2] * fa, fa];
+                for j in 0..3 {
+                    g[j] = sc[j] * st + g[j] * (1.0 - st);
+                }
+                g[3] = st + g[3] * (1.0 - st);
+                if mode == 1 {
+                    *px = g;
+                } else {
+                    let k = 1.0 - g[3];
+                    *px = [0, 1, 2, 3].map(|j| g[j] + px[j] * k);
+                }
+            }
+        });
+        return Ok(());
+    }
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (i, px) in band.iter_mut().enumerate() {
             let (dx, dy) = ((i % w) as f32 + 0.5 - cx, (y0 + i / w) as f32 + 0.5 - cy);
-            let q = [dx * cs + dy * sn, -dx * sn + dy * cs];
-            let d = sdf(kind, q, hw, hh, sides, inner, round);
+            let mut q = [dx * cs + dy * sn, -dx * sn + dy * cs];
+            if swirl != 0.0 {
+                let (s, c) = (swirl * q[0].hypot(q[1]) / hw.max(hh).max(1e-3)).sin_cos();
+                q = [q[0] * c + q[1] * s, q[1] * c - q[0] * s];
+            }
+            let mut d = sdf(kind, q, hw, hh, sides, inner, round);
+            if round_to > 0.0 {
+                let circle = q[0].hypot(q[1]) - hw.min(hh);
+                d += (circle - d) * round_to;
+            }
             let inside = (0.5 - d / feather).clamp(0.0, 1.0);
             let st = if stroke > 0.0 { (0.5 - (d.abs() - stroke / 2.0) / 0.75).clamp(0.0, 1.0) * sc[3] } else { 0.0 };
             if mode == 2 {
@@ -148,8 +196,29 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 g[j] = sc[j] * st + g[j] * (1.0 - st);
             }
             g[3] = st + g[3] * (1.0 - st);
+            if ba > 0.0 {
+                // The background shows behind the shape.
+                let k = ba * (1.0 - g[3]);
+                g = [g[0] + bc[0] * k, g[1] + bc[1] * k, g[2] + bc[2] * k, g[3] + k];
+            }
             if mode == 1 {
                 *px = g;
+            } else if mode >= 3 {
+                let a = px[3];
+                if a > 0.0 && g[3] > 0.0 {
+                    for j in 0..3 {
+                        let (s, c) = (px[j] / a, g[j] / g[3]);
+                        let r = match mode {
+                            3 => s * c,
+                            4 => s + c,
+                            5 => s + c - s * c,
+                            6 => (s - c).abs(),
+                            _ if s < 0.5 => 2.0 * s * c,
+                            _ => 1.0 - 2.0 * (1.0 - s) * (1.0 - c),
+                        };
+                        px[j] = (s + (r - s) * g[3]) * a;
+                    }
+                }
             } else {
                 let k = 1.0 - g[3];
                 *px = [0, 1, 2, 3].map(|j| g[j] + px[j] * k);

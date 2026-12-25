@@ -88,11 +88,18 @@ const MAX_IMAGE: usize = 1 << 28;
 
 fn bloom_padding(p: &Params, scale: f64) -> f64 {
     // The widest glow layer has σ = Radius / 3, so it fades out by about Radius.
-    p.f("radius") * scale
+    p.f("radius") * widest(p) * scale
+}
+
+/// How much further than its Radius a glow's widest colour reaches, the longer way.
+fn widest(p: &Params) -> f64 {
+    let most = |ids: [&str; 2]| ids.map(|id| p.f(id)).into_iter().fold(0.0, f64::max) / 100.0;
+    let rgb = most(["widthRed", "widthGreen"]).max(p.f("widthBlue") / 100.0);
+    most(["widthX", "widthY"]) * rgb
 }
 
 fn neon_padding(p: &Params, scale: f64) -> f64 {
-    (p.f("radius") + p.f("width")) * scale
+    (p.f("radius") * widest(p) + p.f("width")) * scale
 }
 
 fn speed_padding(p: &Params, scale: f64) -> f64 {

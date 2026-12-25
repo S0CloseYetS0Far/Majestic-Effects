@@ -148,7 +148,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_FlowRetime");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 11);
+    assert_eq!(flat_len(PARAMS), 14);
     assert_eq!(v["api"], 2, "a layer parameter needs plug-in API 2");
     assert_eq!(v["params"][10]["type"], "layer");
 }
@@ -425,4 +425,18 @@ fn ramps_eases_and_holds_still_integrate_frame_by_frame() {
             assert!((got - want).abs() < 1e-9, "case {n} at {b}: {got} vs {want}");
         }
     }
+}
+
+#[test]
+fn start_frame_duration_and_fit_modes() {
+    let at = |t: f64, set: &[(&'static str, &[f64])]| pos(half, t, set);
+    let p = at(1.0, &[("startFrame", &[10.0])]);
+    assert_eq!((p.k, p.w), (25, 0.0));
+    // 200 % of the length: half speed.
+    let p = at(1.0, &[("mode", &[2.0]), ("duration", &[200.0]), ("startFrame", &[5.0])]);
+    assert_eq!((p.k, p.w), (20, 0.0));
+    // 60 source frames fitted into 119 output frames: the last output frame is the last one.
+    let set: &[(&'static str, &[f64])] = &[("mode", &[3.0]), ("length", &[119.0])];
+    assert_eq!(at(118.0 / 30.0, set).k, 59);
+    assert_eq!(at(59.0 / 30.0, set).w, 0.5);
 }

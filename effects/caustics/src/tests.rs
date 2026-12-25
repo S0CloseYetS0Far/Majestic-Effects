@@ -16,7 +16,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Caustics");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 6 + 4);
+    assert_eq!(flat_len(PARAMS), flat_len(OWN) + 1 + flat_len(LIGHT) + flat_len(MORE));
 }
 
 #[test]
@@ -29,4 +29,23 @@ fn a_net_of_light_that_moves() {
     assert_ne!(a, run(&pool, &[("size", &[30.0])], 2.0));
     assert!(a.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
     assert_eq!(run(&pool, &[("intensity", &[0.0])], 0.0), pool);
+}
+
+#[test]
+fn shift_dark_colour_complexity_and_wobble() {
+    let pool = Image { width: 120, height: 80, data: vec![[0.0, 0.0, 0.0, 1.0]; 9600] };
+    let go = |set: &[(&str, &[f64])]| run(&pool, &[&[("size", &[30.0][..])], set].concat(), 0.0);
+    let plain = go(&[]);
+    // Shift moves the net by the distance from the middle.
+    let moved = go(&[("shift", &[70.0, 40.0])]);
+    assert!((moved.data[40 * 120 + 70][0] - plain.data[40 * 120 + 60][0]).abs() < 0.02);
+    let blue = go(&[("darkColor", &[0.0, 0.0, 0.5, 1.0])]);
+    let low = |i: &Image| i.data.iter().map(|p| p[2]).fold(f32::MAX, f32::min);
+    assert!(low(&blue) > low(&plain) + 0.05);
+    assert_ne!(go(&[("complexity", &[100.0])]), plain);
+    assert_ne!(go(&[("wobble", &[100.0])]), plain);
+    for (w, h) in [(0, 0), (1, 1)] {
+        let img = Image { width: w, height: h, data: vec![[0.0; 4]; w * h] };
+        run(&img, &[("shift", &[f64::NAN, 1e30]), ("complexity", &[1e30])], 0.0);
+    }
 }

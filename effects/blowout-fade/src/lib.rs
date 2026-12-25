@@ -32,6 +32,9 @@
 //!      over-exposed lens does.
 //!    * **Wash out**: the result is mixed towards *Flash Color* (times the pixel's coverage) by
 //!      `Wash Out · g`, so the layer turns into a sheet of light.
+//!
+//! The bloom can start below white (*Bloom Threshold*), be tinted and shaped per colour and
+//! direction; *Fade In* runs the whole transition backwards.
 //! 3. **Fade**: everything, the spilled light included, is multiplied by `A`.
 
 #![deny(
@@ -47,7 +50,7 @@
 
 use majestic_core::color::{Blend, blend, light_alpha};
 use majestic_core::fast;
-use majestic_core::glow::{glow, layer_sigmas, layer_weights, levels};
+use majestic_core::glow::{Plan, glow, layer_sigmas, layer_weights, levels};
 use majestic_core::params::{
     AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, popup, slider,
 };
@@ -105,6 +108,17 @@ pub const PARAMS: &[ParamDef] = &[
     slider("blades", "Iris Blades (0 = round)", 0.0, 0.0, 12.0, 0.0, 9.0, 0),
     angle("irisRotation", "Iris Rotation", 0.0),
     slider("irisBoost", "Highlight Boost %", 200.0, 0.0, 2000.0, 0.0, 500.0, 0),
+    popup("direction", "Transition Direction", &["Fade Out", "Fade In"], 0),
+    slider("glowThreshold", "Bloom Threshold %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    color("glowColor", "Bloom Color", [1.0, 1.0, 1.0, 1.0]),
+    slider("widthX", "Bloom Width X %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("widthY", "Bloom Width Y %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("widthRed", "Bloom Width Red %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("widthGreen", "Bloom Width Green %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("widthBlue", "Bloom Width Blue %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("blurHeight", "Blur Height %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("irisThreshold", "Highlight Threshold %", 75.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("defocusBright", "Defocus Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -145,16 +159,20 @@ const MIN_SIGMA: f64 = 0.05;
 /// Gaussian blur of the frame by `sigma` (pixels), computed on the resolution pyramid level
 /// where it is still about a pixel wide (a one-layer [`glow`] with weight 1) and scaled back
 /// up row by row: a 100 px blur costs about as much as a 10 px one.
-fn blur_frame(frame: &mut Frame, sigma: f64) {
+fn blur_frame(frame: &mut Frame, sigma: f64, height: f64) {
     let (w, h) = (frame.width, frame.height);
     let lv = levels(&[sigma], w, h);
-    let base_level = u32::from(lv.iter().all(|l| *l >= 1));
+    let tall = (height != 1.0).then(|| Plan::new(&[sigma], &[1.0], [1.0; 3], [1.0, height], w, h));
+    let base_level = tall.as_ref().map_or_else(|| u32::from(lv.iter().all(|l| *l >= 1)), Plan::base_level);
     let base = if base_level == 1 {
         down2_map(frame.pixels, w, h, |px| px)
     } else {
         Image::from_pixels(w, h, frame.pixels)
     };
-    let blurred = glow(base, base_level, &[sigma], &[1.0], &lv);
+    let blurred = match &tall {
+        Some(plan) => plan.glow(base, base_level),
+        None => glow(base, base_level, &[sigma], &[1.0], &lv),
+    };
     if base_level == 1 {
         majestic_core::par::rows(frame.pixels, w, |y0, band| {
             let mut scratch = Vec::new();
@@ -176,7 +194,10 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
     }
-    let prog = progress(p.f("progress"));
+    let mut prog = progress(p.f("progress"));
+    if p.e("direction") == 1 {
+        prog = 1.0 - prog;
+    }
     if w == 0 || h == 0 || prog <= 0.0 {
         return Ok(());
     }
@@ -202,12 +223,17 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             let blades = fin(p.f("blades"), 0.0).clamp(0.0, 12.0).round() as u32;
             let turn = (fin(p.f("irisRotation"), 0.0) as f32).to_radians();
             let boost = (fin(p.f("irisBoost"), 200.0).clamp(0.0, 2000.0) / 100.0) as f32 * f;
-            let o = majestic_core::bokeh::iris(&Image::from_pixels(w, h, frame.pixels), r, blades, turn, boost, 0.75);
+            let thr = (p.f("irisThreshold") / 100.0) as f32;
+            let o = majestic_core::bokeh::iris(&Image::from_pixels(w, h, frame.pixels), r, blades, turn, boost, thr);
             if o.data.len() == frame.pixels.len() {
                 majestic_core::par::copy(frame.pixels, &o.data);
             }
         } else if sigma > MIN_SIGMA {
-            blur_frame(frame, sigma);
+            blur_frame(frame, sigma, p.f("blurHeight") / 100.0);
+        }
+        let lift = 1.0 + ((p.f("defocusBright") / 100.0) as f32 - 1.0) * f;
+        if lift != 1.0 {
+            majestic_core::par::each(frame.pixels, |_, o| *o = [o[0] * lift, o[1] * lift, o[2] * lift, o[3]]);
         }
     }
 
@@ -220,19 +246,23 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         // The bloom of the light pushed past white.
         let amount = (p.f("glowAmount") / 100.0) as f32 * 0.4;
         let sigmas = layer_sigmas(p.f("glowRadius") * frame.scale * g as f64, 4);
-        let bloom = amount > 0.0 && gain > 1.0 && sigmas.iter().any(|s| *s > MIN_SIGMA);
+        let over = (p.f("glowThreshold") / 100.0) as f32;
+        let tint = p.color("glowColor");
+        let bloom = amount > 0.0 && gain > over && sigmas.iter().any(|s| *s > MIN_SIGMA);
         let excess = |px: Px| {
             [
-                fast::max(px[0] * gain - 1.0, 0.0),
-                fast::max(px[1] * gain - 1.0, 0.0),
-                fast::max(px[2] * gain - 1.0, 0.0),
+                fast::max(px[0] * gain - over, 0.0) * tint[0],
+                fast::max(px[1] * gain - over, 0.0) * tint[1],
+                fast::max(px[2] * gain - over, 0.0) * tint[2],
                 0.0,
             ]
         };
         let (light, base_level) = if bloom {
             let weights = layer_weights(4, 0.7);
             let lv = levels(&sigmas, w, h);
-            let base_level = u32::from(lv.iter().all(|l| *l >= 1));
+            let wide = ["widthRed", "widthGreen", "widthBlue", "widthX", "widthY"].map(|id| p.f(id) / 100.0);
+            let shaped = (wide != [1.0; 5]).then(|| Plan::new(&sigmas, &weights, [wide[0], wide[1], wide[2]], [wide[3], wide[4]], w, h));
+            let base_level = shaped.as_ref().map_or_else(|| u32::from(lv.iter().all(|l| *l >= 1)), Plan::base_level);
             let base = if base_level == 1 {
                 down2_map(frame.pixels, w, h, excess)
             } else {
@@ -242,10 +272,11 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                     data: majestic_core::par::map(w * h, |i| excess(frame.pixels[i])),
                 }
             };
-            (
-                Some(glow(base, base_level, &sigmas, &weights, &lv)),
-                base_level,
-            )
+            let spread = match &shaped {
+                Some(plan) => plan.glow(base, base_level),
+                None => glow(base, base_level, &sigmas, &weights, &lv),
+            };
+            (Some(spread), base_level)
         } else {
             (None, 0)
         };

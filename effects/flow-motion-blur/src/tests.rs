@@ -64,7 +64,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_FlowMotionBlur");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 9);
+    assert_eq!(flat_len(PARAMS), 11);
     assert_eq!(v["api"], 2, "a layer parameter needs plug-in API 2");
     assert_eq!(v["params"][7]["type"], "layer");
     assert_eq!(v["params"][8]["id"], "paths");
@@ -398,4 +398,20 @@ fn straight_paths_read_only_the_next_frame_and_look_alike_on_straight_motion() {
     assert_eq!(asked.len(), 2);
     assert!(asked[1] < 1.0);
     assert_ne!(end, moving(1.0), "still blurred");
+}
+
+#[test]
+fn shutter_offset_and_mix_with_source() {
+    let (w, h) = (128, 64);
+    let cur = square(w, h, 64.0, 24.0);
+    let (prev, next) = (square(w, h, 54.0, 24.0), square(w, h, 74.0, 24.0));
+    let go = |set: &[(&str, &[f64])]| run(&cur, Some(&prev), Some(&next), &[&[("detail", &[0.0][..])], set].concat());
+    let y = h / 2;
+    let sides = |o: &Image| (o.data[y * w + 64 - 14][0], o.data[y * w + 64 + 13][0]);
+    let (l, r) = sides(&go(&[("offset", &[100.0])]));
+    let (l0, r0) = sides(&go(&[]));
+    assert!((l - r).abs() > (l0 - r0).abs() + 0.1, "lopsided: {l} {r} vs {l0} {r0}");
+    assert_eq!(go(&[("mixSource", &[100.0])]), cur);
+    let half = sides(&go(&[("mixSource", &[50.0])]));
+    assert!(half.0 > 0.0 && half.0 < l0);
 }

@@ -26,7 +26,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_ToneMap");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 4 + 4 * 4 + 4 * 4 + 9);
+    assert_eq!(flat_len(PARAMS), 4 + 4 * 4 + 4 * 4 + 9 + 9 + 4);
 }
 
 #[test]
@@ -87,4 +87,32 @@ fn multitone_places_colours_and_softness_makes_bands() {
     // Hard bands: a step at the middle of the gap.
     assert_eq!(placed(&st, 0.45, 0.0), red);
     assert_eq!(placed(&st, 0.55, 0.0), blue);
+}
+
+#[test]
+fn brightness_controls_pseudo_extras_and_source_colour() {
+    let bw: [(&str, &[f64]); 2] = [("color1", &[0.0, 0.0, 0.0, 1.0]), ("color2", &[1.0, 1.0, 1.0, 1.0])];
+    let go = |img: &Image, extra: &[(&'static str, &[f64])]| {
+        let mut set = bw.to_vec();
+        set.extend_from_slice(extra);
+        run(img, &set)
+    };
+    let r = ramp();
+    assert!(go(&r, &[("invert", &[1.0])]).data[0][0] > 0.99);
+    assert!((go(&r, &[("threshold", &[20.0])]).data[20][0] - 0.5).abs() < 0.01);
+    assert!((go(&r, &[("brightness", &[200.0])]).data[25][0] - 0.5).abs() < 0.01);
+    let hard = go(&r, &[("softness", &[0.0])]);
+    assert!(hard.data[40][0] < 1e-3 && hard.data[60][0] > 0.99);
+    let red = Image { width: 1, height: 1, data: vec![[1.0, 0.0, 0.0, 1.0]] };
+    assert!((go(&red, &[("weightR", &[100.0]), ("weightG", &[0.0]), ("weightB", &[0.0])]).data[0][0] - 1.0).abs() < 1e-3);
+    let kept = go(&red, &[("keepColor", &[100.0])]).data[0];
+    assert!(kept[0] > 0.9 && kept[1] < 0.05, "{kept:?}");
+    let pseudo = |extra: &[(&'static str, &[f64])]| {
+        let mut set: Vec<(&str, &[f64])> = vec![("tones", &[4.0])];
+        set.extend_from_slice(extra);
+        run(&r, &set)
+    };
+    let twice = pseudo(&[("cycles", &[2.0])]);
+    assert!(twice.data[100][2] > twice.data[100][0] && twice.data[50][0] > twice.data[50][2]);
+    assert_ne!(pseudo(&[("hueShift", &[90.0])]), pseudo(&[]));
 }

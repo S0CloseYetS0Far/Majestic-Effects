@@ -8,6 +8,11 @@
 //!   lit by a light at *Azimuth* and *Elevation*: the surface normal from the brightness slope ×
 //!   *Depth*, Lambert diffuse plus a Blinn-Phong highlight (*Shine*, *Shininess*). Paint,
 //!   paper and metal reliefs.
+//!
+//! *Second Light* adds another spot (or another direction in Light 3D) with its own colour and
+//! strength, *Ambient Color* tints the unlit part, *Spot Falloff* dims a spot with distance and
+//! *Combine* multiplies the picture by the light (default), shows the light alone, or lays it
+//! over with Add, Screen or Overlay. No extra buffers are used.
 
 #![deny(
     clippy::unwrap_used,
@@ -20,7 +25,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use majestic_core::color::LUMA_709;
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, point, popup, slider};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, point, popup, slider};
 use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const PARAMS: &[ParamDef] = &[
@@ -38,6 +43,17 @@ pub const PARAMS: &[ParamDef] = &[
     slider("bump", "Bump Softness", 1.5, 0.0, 50.0, 0.0, 10.0, 1),
     slider("shine", "Shine %", 40.0, 0.0, 400.0, 0.0, 200.0, 0),
     slider("shininess", "Shininess", 30.0, 1.0, 200.0, 1.0, 100.0, 0),
+    // 1.22.0: a second light, ambient colour, distance falloff and combine modes.
+    checkbox("light2On", "Second Light", false),
+    point("light2", "Light 2 Position", [0.8, 0.1]),
+    point("target2", "Light 2 Target", [0.55, 0.55]),
+    color("color2", "Light 2 Color", [0.7, 0.8, 1.0, 1.0]),
+    slider("intensity2", "Light 2 Intensity %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    angle("azimuth2", "Light 2 Azimuth", 135.0),
+    slider("elevation2", "Light 2 Elevation", 30.0, 1.0, 90.0, 1.0, 90.0, 1),
+    color("ambientColor", "Ambient Color", [1.0, 1.0, 1.0, 1.0]),
+    slider("falloff", "Spot Falloff", 0.0, 0.0, 4.0, 0.0, 2.0, 2),
+    popup("combine", "Combine", &["Multiply", "Lights Only", "Add", "Screen", "Overlay"], 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -52,21 +68,63 @@ pub const DEF: EffectDef = EffectDef {
 
 majestic_core::export_effect!(crate::DEF, crate::render);
 
+/// A spot's cone, worked out once: asking it about a point is a few multiplications.
+#[derive(Clone, Copy)]
+pub struct Cone {
+    target: [f32; 2],
+    u: [f32; 2],
+    /// One over the ellipse's radius along and across the beam.
+    along: f32,
+    across: f32,
+    /// One over the width of the soft rim.
+    rim: f32,
+}
+
+impl Cone {
+    pub fn new(light: [f32; 2], target: [f32; 2], cone_deg: f32, soft: f32) -> Cone {
+        let (bx, by) = (target[0] - light[0], target[1] - light[1]);
+        let dist = (bx * bx + by * by).sqrt().max(1.0);
+        let r = dist * cone_deg.to_radians().tan();
+        let inner = 1.0 - soft.clamp(0.0, 0.99);
+        // Stretched along the beam by 1.6 (a slanted cone), centred on the target.
+        Cone { target, u: [bx / dist, by / dist], along: 1.0 / (r * 1.6), across: 1.0 / r, rim: 1.0 / (1.0 - inner).max(1e-3) }
+    }
+
+    /// How lit point `p` is (0–1).
+    #[inline(always)]
+    pub fn at(&self, p: [f32; 2]) -> f32 {
+        let (dx, dy) = (p[0] - self.target[0], p[1] - self.target[1]);
+        let along = (dx * self.u[0] + dy * self.u[1]) * self.along;
+        let across = (-dx * self.u[1] + dy * self.u[0]) * self.across;
+        let d = (along * along + across * across).sqrt();
+        let t = ((1.0 - d) * self.rim).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+
 /// How lit point `p` is by a spot from `light` aimed at `target` (0–1).
 pub fn spot(p: [f32; 2], light: [f32; 2], target: [f32; 2], cone_deg: f32, soft: f32) -> f32 {
-    let (bx, by) = (target[0] - light[0], target[1] - light[1]);
-    let dist = (bx * bx + by * by).sqrt().max(1.0);
-    let (ux, uy) = (bx / dist, by / dist);
-    let r = dist * cone_deg.to_radians().tan();
-    // Stretched along the beam by 1.6 (a slanted cone), centred on the target.
-    let (dx, dy) = (p[0] - target[0], p[1] - target[1]);
-    let along = (dx * ux + dy * uy) / (r * 1.6);
-    let across = (-dx * uy + dy * ux) / r;
-    let d = (along * along + across * across).sqrt();
-    let inner = 1.0 - soft.clamp(0.0, 0.99);
-    let t = ((1.0 - d) / (1.0 - inner).max(1e-3)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    Cone::new(light, target, cone_deg, soft).at(p)
 }
+
+/// The picture channel `v` (premultiplied, alpha `a`) with light `l`, as *Combine* says.
+#[inline(always)]
+fn combine(mode: usize, v: f32, a: f32, l: f32) -> f32 {
+    match mode {
+        0 => v * l,
+        1 => l * a,
+        2 => v + l * a,
+        3 => v + l.clamp(0.0, 1.0) * (a - v).max(0.0),
+        _ => {
+            if v < 0.5 * a {
+                2.0 * v * l
+            } else {
+                a - 2.0 * (a - v).max(0.0) * (1.0 - l).max(0.0)
+            }
+        }
+    }
+}
+
 
 pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
@@ -81,17 +139,58 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let col = p.color("color");
     let intensity = (fin(p.f("intensity"), 130.0).max(0.0) / 100.0) as f32;
     let ambient = (fin(p.f("ambient"), 25.0).clamp(0.0, 100.0) / 100.0) as f32;
+    let two = p.b("light2On");
+    let amb_col = p.color("ambientColor");
+    let amb = [0, 1, 2].map(|c| ambient * amb_col[c].max(0.0));
+    let mode = p.e("combine");
+    let intensity2 = (fin(p.f("intensity2"), 100.0).clamp(0.0, 1000.0) / 100.0) as f32;
+    let col2 = p.color("color2");
     if p.e("mode") == 0 {
-        let l = p.point("light", [w as f64, h as f64]);
-        let t = p.point("target", [w as f64, h as f64]);
-        let (l, t) = ([l[0] as f32, l[1] as f32], [t[0] as f32, t[1] as f32]);
+        let size = [w as f64, h as f64];
+        let spot_at = |light: &str, target: &str, colour: [f32; 4], k: f32| {
+            let (l, t) = (p.point(light, size), p.point(target, size));
+            let f = |v: f64| if v.is_finite() { v as f32 } else { 0.0 };
+            ([f(l[0]), f(l[1])], [f(t[0]), f(t[1])], [colour[0] * k, colour[1] * k, colour[2] * k])
+        };
+        let mut spots = vec![spot_at("light", "target", col, intensity)];
+        if two {
+            spots.push(spot_at("light2", "target2", col2, intensity2));
+        }
+        let falloff = (fin(p.f("falloff"), 0.0).clamp(0.0, 4.0)) as f32;
         let cone = fin(p.f("cone"), 25.0).clamp(1.0, 89.0) as f32;
         let soft = (fin(p.f("softness"), 40.0).clamp(0.0, 100.0) / 100.0) as f32;
+        let spots: Vec<_> = spots.into_iter().map(|(l, t, colour)| (Cone::new(l, t, cone, soft), l, (t[0] - l[0]).powi(2) + (t[1] - l[1]).powi(2), colour)).collect();
+        // The usual case, one spot multiplying the picture, on its own short loop.
+        if let ([(cone, _, _, colour)], 0, true) = (spots.as_slice(), mode, falloff == 0.0) {
+            let (cone, lift) = (*cone, colour.map(|c| (1.0 - ambient) * c));
+            majestic_core::par::rows(frame.pixels, w, |y0, band| {
+                for (i, px) in band.iter_mut().enumerate() {
+                    let k = cone.at([(i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5]);
+                    for c in 0..3 {
+                        px[c] *= amb[c] + lift[c] * k;
+                    }
+                }
+            });
+            return Ok(());
+        }
         majestic_core::par::rows(frame.pixels, w, |y0, band| {
             for (i, px) in band.iter_mut().enumerate() {
-                let k = spot([(i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5], l, t, cone, soft);
+                let q = [(i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5];
+                let mut sum = [0.0f32; 3];
+                for (cone, l, reach, colour) in &spots {
+                    let mut k = cone.at(q);
+                    if falloff > 0.0 && k > 0.0 {
+                        // Full at the target's distance from the light, less further out.
+                        let (dx, dy) = (q[0] - l[0], q[1] - l[1]);
+                        k *= (reach.max(1.0) / (dx * dx + dy * dy).max(1.0)).powf(falloff * 0.5).min(4.0);
+                    }
+                    for c in 0..3 {
+                        sum[c] += k * colour[c];
+                    }
+                }
+                let a = px[3];
                 for c in 0..3 {
-                    px[c] *= ambient + (1.0 - ambient) * k * intensity * col[c];
+                    px[c] = combine(mode, px[c], a, amb[c] + (1.0 - ambient) * sum[c]).max(0.0);
                 }
             }
         });
@@ -108,15 +207,20 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         majestic_core::blur::gaussian1(&mut hv, w, h, bump, bump);
     }
     let depth = fin(p.f("depth"), 5.0).max(0.0) as f32;
-    let az = (fin(p.f("azimuth"), 315.0) as f32).to_radians();
-    let el = (fin(p.f("elevation"), 40.0).clamp(1.0, 90.0) as f32).to_radians();
-    // Light direction (towards the light), screen x right, y down, z out of the screen.
-    let ld = [az.sin() * el.cos(), -az.cos() * el.cos(), el.sin()];
-    let half = {
+    // Each light: direction towards it (screen x right, y down, z out of the screen), the half
+    // way vector for its highlight, and its colour times strength.
+    let lamp = |az: &str, el: &str, daz: f64, del: f64, colour: [f32; 4], k: f32| {
+        let az = (fin(p.f(az), daz) as f32).to_radians();
+        let el = (fin(p.f(el), del).clamp(1.0, 90.0) as f32).to_radians();
+        let ld = [az.sin() * el.cos(), -az.cos() * el.cos(), el.sin()];
         let hx = [ld[0], ld[1], ld[2] + 1.0];
-        let n = (hx[0] * hx[0] + hx[1] * hx[1] + hx[2] * hx[2]).sqrt();
-        hx.map(|v| v / n)
+        let n = (hx[0] * hx[0] + hx[1] * hx[1] + hx[2] * hx[2]).sqrt().max(1e-6);
+        (ld, hx.map(|v| v / n), [colour[0], colour[1], colour[2]], k)
     };
+    let mut lamps = vec![lamp("azimuth", "elevation", 315.0, 40.0, col, intensity)];
+    if two {
+        lamps.push(lamp("azimuth2", "elevation2", 135.0, 30.0, col2, intensity2));
+    }
     let shine = (fin(p.f("shine"), 40.0).max(0.0) / 100.0) as f32;
     let shininess = fin(p.f("shininess"), 30.0).clamp(1.0, 200.0) as f32;
     // The highlight `(n·h)^shininess` from a table: `powf` per pixel is the costliest call in
@@ -135,13 +239,20 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 let gy = (down[x] - up[x]) * 0.5 * depth;
                 let inv = 1.0 / (gx * gx + gy * gy + 1.0).sqrt();
                 let n = [-gx * inv, -gy * inv, inv];
-                let diffuse = (n[0] * ld[0] + n[1] * ld[1] + n[2] * ld[2]).max(0.0);
-                let nh = (n[0] * half[0] + n[1] * half[1] + n[2] * half[2]).clamp(0.0, 1.0) * SPEC_N as f32;
-                let i0 = (nh as usize).min(SPEC_N - 1);
-                let spec = spec_lut[i0] + (spec_lut[i0 + 1] - spec_lut[i0]) * (nh - i0 as f32);
+                let (mut light, mut glint) = (amb, [0.0f32; 3]);
+                for (ld, half, colour, k) in &lamps {
+                    let diffuse = (n[0] * ld[0] + n[1] * ld[1] + n[2] * ld[2]).max(0.0);
+                    let nh = (n[0] * half[0] + n[1] * half[1] + n[2] * half[2]).clamp(0.0, 1.0) * SPEC_N as f32;
+                    let i0 = (nh as usize).min(SPEC_N - 1);
+                    let spec = spec_lut[i0] + (spec_lut[i0 + 1] - spec_lut[i0]) * (nh - i0 as f32);
+                    for c in 0..3 {
+                        light[c] += (1.0 - ambient) * diffuse * k * colour[c];
+                        glint[c] += spec * colour[c];
+                    }
+                }
                 let a = px[3];
                 for c in 0..3 {
-                    px[c] = (px[c] * (ambient + (1.0 - ambient) * diffuse * intensity * col[c]) + spec * col[c] * a).max(0.0);
+                    px[c] = (combine(mode, px[c], a, light[c]) + glint[c] * a).max(0.0);
                 }
             }
         }

@@ -8,6 +8,13 @@
 //! * **Scratches**: thin straight scratches at random angles;
 //! * **Edges**: darker, dirtier frame edges, broken up by the stain noise.
 //!
+//! * **Hairs**: curled dark hairs.
+//!
+//! Speckles can be bigger than a pixel, scratches fainter; *Second Color* comes into the dirt in
+//! patches (*Second Color %*); the dirt can be blurred, lit as raised bumps (*Emboss*), made to
+//! blink or shake, and laid over with *Combine* (Multiply, Screen, Add, Overlay, Normal) or
+//! shown alone.
+//!
 //! *Animate* gives new dirt on every frame (otherwise it stays put). Seeded, so renders repeat.
 
 #![deny(
@@ -21,7 +28,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use majestic_core::noise::{Gradient, hash2, hash32, unit};
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, color, slider};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, color, popup, slider};
 use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const PARAMS: &[ParamDef] = &[
@@ -34,6 +41,18 @@ pub const PARAMS: &[ParamDef] = &[
     color("dirt", "Dirt Color", [0.18, 0.13, 0.08, 1.0]),
     checkbox("animate", "Animate", false),
     slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
+    slider("speckleSize", "Speckle Size", 1.0, 1.0, 100.0, 1.0, 20.0, 1),
+    slider("scratchOpacity", "Scratch Opacity %", 100.0, 0.0, 300.0, 0.0, 200.0, 0),
+    slider("hairs", "Hairs", 0.0, 0.0, 500.0, 0.0, 60.0, 0),
+    color("dirt2", "Second Color", [0.1, 0.0, 0.0, 1.0]),
+    slider("dirt2Amount", "Second Color %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("blurDirt", "Blur Dirt", 0.0, 0.0, 200.0, 0.0, 20.0, 1),
+    slider("emboss", "Emboss %", 0.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("blink", "Blink %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("blinkSpeed", "Blink Speed (per s)", 6.0, 0.0, 120.0, 0.0, 30.0, 1),
+    slider("shake", "Shake", 0.0, 0.0, 1000.0, 0.0, 60.0, 1),
+    slider("shakeRate", "Shake Rate (per s)", 24.0, 0.0, 120.0, 0.0, 60.0, 1),
+    popup("combine", "Combine", &["Multiply", "Screen", "Add", "Overlay", "Normal", "Dirt Only"], 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -72,22 +91,39 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let n = g.fbm(x / scale, y / scale, 0.0, 5.0, 0.55) * 1.6;
         [(n - (1.0 - stains * 1.4)).clamp(0.0, 1.0), 0.5 + n * 0.5, 0.0, 0.0]
     });
+    let num = |id: &str, fb: f64, lo: f64, hi: f64| fin(p.f(id), fb).clamp(lo, hi) as f32;
+    let speck_size = (num("speckleSize", 1.0, 1.0, 100.0) * s).max(1.0);
+    let scr_op = num("scratchOpacity", 100.0, 0.0, 300.0) / 100.0;
     let mut k = vec![0.0f32; w * h];
+    // One-pixel specks go in with the stains; bigger ones are added after.
+    let small = if speck_size > 1.0 { 0.0 } else { speck * 0.01 };
     majestic_core::par::each(&mut k, |i, o| {
         let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
         let st = stain.get(i).copied().unwrap_or([0.0; 4]);
-        let sp = if unit(hash2(i as u32, 0x5b, seed)) < speck * 0.01 { 0.8 } else { 0.0 };
+        let sp = if unit(hash2(i as u32, 0x5b, seed)) < small { 0.8 } else { 0.0 };
         let ex = (x.min(wf - x) / wf).min(y.min(hf - y) / hf);
         let edge = ((0.12 - ex) / 0.12).clamp(0.0, 1.0) * edges * (0.6 + 0.6 * st[1]).min(1.0);
         *o = st[0] * 0.8 + sp + edge;
     });
+    if speck_size > 1.0 && speck > 0.0 {
+        majestic_core::par::each(&mut k, |i, o| {
+            // One round speck at most per cell of the speck's size, as dense as the small ones.
+            let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+            let (cx, cy) = ((x / speck_size).floor(), (y / speck_size).floor());
+            let hh = hash2(cx as u32, (cy as u32).wrapping_add(0x8000), seed ^ 0x5b);
+            if unit(hh) < speck * 0.01 {
+                let d = (x - (cx + 0.5) * speck_size).hypot(y - (cy + 0.5) * speck_size);
+                *o += (speck_size / 2.0 + 0.5 - d).clamp(0.0, 1.0) * 0.8;
+            }
+        });
+    }
     let n_scr = fin(p.f("scratches"), 12.0).clamp(0.0, 200.0) as u32;
     for i in 0..n_scr {
         let hh = hash2(i, 0x5c, seed);
         let (x0, y0) = (unit(hh) * wf, unit(hash32(hh)) * hf);
         let a = unit(hash32(hh ^ 1)) * std::f32::consts::PI;
         let len = (0.1 + 0.4 * unit(hash32(hh ^ 2))) * wf.max(hf);
-        let strength = 0.3 + 0.5 * unit(hash32(hh ^ 3));
+        let strength = (0.3 + 0.5 * unit(hash32(hh ^ 3))) * scr_op;
         let steps = len.ceil() as usize;
         for st in 0..steps {
             let (x, y) = (x0 + a.cos() * st as f32, y0 + a.sin() * st as f32);
@@ -101,12 +137,91 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             }
         }
     }
+    // Hairs: short curves that wander.
+    let n_hair = num("hairs", 0.0, 0.0, 500.0) as u32;
+    for i in 0..n_hair {
+        let hh = hash2(i, 0x4a17, seed);
+        let (mut x, mut y) = (unit(hh) * wf, unit(hash32(hh)) * hf);
+        let mut a = unit(hash32(hh ^ 1)) * std::f32::consts::TAU;
+        let bend = (unit(hash32(hh ^ 2)) - 0.5) * 0.12 / s;
+        let steps = ((20.0 + 60.0 * unit(hash32(hh ^ 3))) * s) as usize;
+        for _ in 0..steps.min(20_000) {
+            a += bend;
+            (x, y) = (x + a.cos(), y + a.sin());
+            if x >= 0.0
+                && y >= 0.0
+                && (x as usize) < w
+                && (y as usize) < h
+                && let Some(o) = k.get_mut(y as usize * w + x as usize)
+            {
+                *o = o.max(0.85);
+            }
+        }
+    }
+    let soft = num("blurDirt", 0.0, 0.0, 200.0) * s;
+    if soft > 0.05 {
+        majestic_core::blur::gaussian1(&mut k, w, h, f64::from(soft), f64::from(soft));
+    }
+    let blink = num("blink", 0.0, 0.0, 100.0) / 100.0;
+    let mut amount = amount;
+    if blink > 0.0 {
+        let n = (fin(time, 0.0) * fin(p.f("blinkSpeed"), 6.0).clamp(0.0, 120.0)).floor() as i64 as u32;
+        amount *= 1.0 - blink * unit(hash2(n, 0xb11c, seed));
+    }
+    let shake = num("shake", 0.0, 0.0, 1000.0) * s;
+    let (mut mx, mut my) = (0usize, 0usize);
+    if shake > 0.0 {
+        let n = (fin(time, 0.0) * fin(p.f("shakeRate"), 24.0).clamp(0.0, 120.0)).floor() as i64 as u32;
+        let at = |salt: u32, size: usize| (((unit(hash2(n, salt, seed)) - 0.5) * 2.0 * shake).round() as i64).rem_euclid(size as i64) as usize;
+        (mx, my) = (at(0x51, w), at(0x52, h));
+    }
+    let emboss = num("emboss", 0.0, 0.0, 400.0) / 100.0;
+    let dirt2 = p.color("dirt2");
+    let second = num("dirt2Amount", 0.0, 0.0, 100.0) / 100.0;
+    let combine = p.e("combine");
+    if combine == 0 && second == 0.0 && emboss == 0.0 && mx == 0 && my == 0 {
+        majestic_core::par::each(frame.pixels, |i, px| {
+            let t = (k[i] * amount).clamp(0.0, 1.0);
+            for c in 0..3 {
+                // Multiply by a mix of white and the dirt colour (premultiplied stays valid).
+                px[c] *= 1.0 - t + t * dirt[c];
+            }
+        });
+        return Ok(());
+    }
+    // The dirt under pixel (x, y), moved by the shake.
+    let dirt_at = |x: usize, y: usize| k.get((y + my) % h * w + (x + mx) % w).copied().unwrap_or(0.0);
     majestic_core::par::each(frame.pixels, |i, px| {
-        let kk = k[i];
+        let (x, y) = (i % w, i / w);
+        let kk = dirt_at(x, y);
         let t = (kk * amount).clamp(0.0, 1.0);
+        let mut col = dirt;
+        if second > 0.0 {
+            let j = (y + my) % h * w + (x + mx) % w;
+            let u = (second * 2.0 * stain.get(j).map_or(0.0, |v| v[1])).clamp(0.0, 1.0);
+            for c in 0..3 {
+                col[c] += (dirt2[c] - col[c]) * u;
+            }
+        }
+        // Raised bumps lit from the top left.
+        let light = if emboss > 0.0 { (dirt_at(x, y) - dirt_at(x.saturating_sub(2), y.saturating_sub(2))) * emboss * amount } else { 0.0 };
+        let a = px[3];
         for c in 0..3 {
-            // Multiply by a mix of white and the dirt colour (premultiplied stays valid).
-            px[c] *= 1.0 - t + t * dirt[c];
+            let (v, d) = (px[c], col[c]);
+            let out = match combine {
+                1 => v + t * d * (a - v).max(0.0),
+                2 => v + t * d * a,
+                3 => {
+                    let u = if a > 1e-6 { v / a } else { 0.0 };
+                    let o = if u < 0.5 { 2.0 * u * d } else { 1.0 - 2.0 * (1.0 - u) * (1.0 - d) };
+                    v + (o * a - v) * t
+                }
+                4 => v + (d * a - v) * t,
+                5 => (1.0 - t + t * d) * a,
+                // Multiply by a mix of white and the dirt colour (premultiplied stays valid).
+                _ => v * (1.0 - t + t * d),
+            };
+            px[c] = (out + light * a).max(0.0);
         }
     });
     Ok(())

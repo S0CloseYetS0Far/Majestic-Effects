@@ -50,7 +50,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_TimeTools");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 20);
+    assert_eq!(flat_len(PARAMS), 20 + 17 + 2 * 4);
 }
 
 #[test]
@@ -120,4 +120,55 @@ fn jitter_frames_jump_within_the_range_and_mosh_reads_its_anchor() {
     // On the anchor itself: unchanged.
     let (px, _) = run(1.0, &[("mode", &[7.0]), ("moshEvery", &[10.0])]);
     assert!((px[0][0] - frame_value(1.0)).abs() < 1e-6);
+}
+
+#[test]
+fn trail_colors_and_new_blends() {
+    let base: &[(&str, &[f64])] = &[("echoes", &[1.0]), ("decay", &[0.0]), ("echoBlend", &[0.0])];
+    let go = |extra: &[(&str, &[f64])]| run(5.0, &[base, extra].concat()).0[0];
+    assert!((go(&[])[0] - 0.98).abs() < 1e-5);
+    let red = go(&[("echoColor", &[1.0, 0.0, 0.0, 1.0])]);
+    assert!((red[0] - 0.98).abs() < 1e-5 && (red[1] - 0.5).abs() < 1e-5, "{red:?}");
+    assert!((go(&[("newOpacity", &[0.0])])[0] - 0.48).abs() < 1e-5);
+    assert!((go(&[("newColor", &[0.0, 0.0, 0.0, 1.0])])[0] - 0.48).abs() < 1e-5);
+    assert!((go(&[("brightness", &[50.0])])[0] - 0.49).abs() < 1e-5);
+    assert!((go(&[("echoBlend", &[4.0])])[0] - (0.98 - 0.5 * 0.48)).abs() < 1e-5);
+    assert!((go(&[("echoBlend", &[6.0])])[0] - 0.48).abs() < 1e-5);
+    // Scatter, hue shift and axis amounts run and keep a flat grey clip grey.
+    let s = go(&[("scatter", &[2.0]), ("echoHue", &[120.0])]);
+    assert!((s[0] - 0.98).abs() < 0.05 && (s[1] - 0.98).abs() < 0.05, "{s:?}");
+}
+
+#[test]
+fn hold_displace_shifts_and_slices() {
+    // Held 5 frames: at frame 53 the frame 50 shows.
+    let (o, _) = run(5.3, &[("mode", &[2.0]), ("hold", &[5.0])]);
+    assert!((o[0][0] - 0.5).abs() < 1e-5, "{}", o[0][0]);
+    // Grey 0.5 with black -10 and white +10 frames: no shift. From black +10 white +30: 20 ahead.
+    let go = |set: &[(&str, &[f64])]| run(5.0, &[&[("mode", &[5.0][..])][..], set].concat()).0;
+    let o = go(&[("blackShift", &[-10.0]), ("whiteShift", &[10.0])]);
+    assert!((o[0][0] - 0.5).abs() < 1e-5);
+    let o = go(&[("blackShift", &[10.0]), ("whiteShift", &[30.0])]);
+    assert!((o[0][0] - 0.7).abs() < 1e-5, "{}", o[0][0]);
+    let o = go(&[("blackShift", &[10.0]), ("whiteShift", &[30.0]), ("shiftFrom", &[1.0])]);
+    assert!((o[0][0] - 0.2).abs() < 1e-5, "{}", o[0][0]);
+    // Slices left to right, two of them, the second 5 frames back.
+    let o = go(&[("displaceBy", &[3.0]), ("sliceCount", &[2.0]), ("sliceOffset", &[5.0])]);
+    assert!((o[0][0] - 0.5).abs() < 1e-5 && (o[W - 1][0] - 0.45).abs() < 1e-5, "{} {}", o[0][0], o[W - 1][0]);
+    // Interpolating a half step.
+    let o = go(&[("blackShift", &[0.0]), ("whiteShift", &[-5.0]), ("interpolate", &[1.0])]);
+    assert!((o[0][0] - 0.475).abs() < 1e-4, "{}", o[0][0]);
+}
+
+#[test]
+fn mosh_interval_can_vary() {
+    let anchors = |vary: f64| {
+        (0..40).map(|k| {
+            let t = 2.0 + k as f64 / 10.0;
+            let (_, asked) = run(t, &[("mode", &[7.0]), ("moshEvery", &[10.0]), ("moshVary", &[vary]), ("moshBlockY", &[2.0])]);
+            asked.first().map(|a| (a * 10.0).round() as i64)
+        }).flatten().collect::<std::collections::BTreeSet<_>>()
+    };
+    assert!(anchors(0.0).iter().all(|a| a % 10 == 0));
+    assert!(anchors(100.0).iter().any(|a| a % 10 != 0));
 }

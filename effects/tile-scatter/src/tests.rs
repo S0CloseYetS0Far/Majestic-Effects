@@ -48,7 +48,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_TileScatter");
     assert_eq!(v["category"], "Majestic VFX");
     // 9 one-value parameters and a point.
-    assert_eq!(flat_len(PARAMS), 9 + 2);
+    assert_eq!(flat_len(PARAMS), 9 + 2 + 3);
 }
 
 #[test]
@@ -403,5 +403,29 @@ fn spiral_and_snake_orders_keep_the_ends_exact() {
         assert_eq!(go(0.0), card);
         assert!(go(100.0).data.iter().all(|p| *p == [0.0; 4]));
         assert_ne!(go(40.0), card);
+    }
+}
+
+#[test]
+fn arriving_is_leaving_backwards_and_shape_and_easing_work() {
+    let card = test_card(false);
+    let at = |progress: f64, extra: &[(&str, &[f64])]| {
+        let p = [progress];
+        let mut set: Vec<(&str, &[f64])> = vec![("progress", &p)];
+        set.extend_from_slice(extra);
+        run(&card, &set)
+    };
+    let arrive: &[(&str, &[f64])] = &[("transition", &[1.0])];
+    assert_eq!(at(100.0, arrive), card, "all tiles have arrived");
+    assert!(at(0.0, arrive).data.iter().all(|p| p[3] == 0.0), "none yet");
+    assert_eq!(at(30.0, arrive), at(70.0, &[]));
+    assert_ne!(at(30.0, &[("tileHeight", &[300.0])]), at(30.0, &[]));
+    assert_ne!(at(20.0, &[("slow", &[100.0])]), at(20.0, &[]));
+    assert_eq!(at(50.0, &[("slow", &[100.0])]), at(50.0, &[]), "easing keeps the middle");
+    for d in PARAMS {
+        for v in [f64::NAN, 1e300, -1e300] {
+            let n = flat_len(std::slice::from_ref(d));
+            run(&card, &[(d.id, &[v, v][..n])]);
+        }
     }
 }

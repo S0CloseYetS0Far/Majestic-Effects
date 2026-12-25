@@ -14,8 +14,10 @@
 //!   360.98564736629° · (JD − 2451545)`), plus the longitude; each star's hour angle and
 //!   declination turned into east / north / up, then projected through a pinhole camera
 //!   (gnomonic projection). Stars below the horizon are hidden.
-//! * **Look**: *Star Size*, *Star Brightness*; stars brighter than *Glare Magnitude* get a
-//!   *Glare* halo and four *Streaks*; *Twinkle* flickers each star on its own.
+//! * **Look**: *Star Size*, *Size By Magnitude*, *Star Brightness* and *Saturation*; stars brighter
+//!   than *Glare Magnitude* get a *Glare* halo (*Glare Size*, *Glare Color*) and *Streaks*
+//!   (*Count*, *Length*, *Rotation*, their own magnitude by *Streak Magnitude Shift*);
+//!   *Twinkle* flickers each star on its own at *Twinkle Speed*.
 //! * **Milky Way**: a glow along the galactic plane (north galactic pole at α 192.86°,
 //!   δ +27.13°), brightest towards the galactic centre and mottled with noise.
 //! * *Time Lapse*: sky seconds per layer second (3600 turns the sky an hour every second).
@@ -33,10 +35,11 @@
 
 use majestic_core::fill::{coarse_field, grid_step};
 use majestic_core::noise::{Gradient, hash2, unit};
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, popup, slider};
+use majestic_core::finish::{LIGHT};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, popup, slider, join};
 use majestic_core::{Error, Frame, MAX_PIXELS, fast, par};
 
-pub const PARAMS: &[ParamDef] = &[
+const OWN: &[ParamDef] = &[
     slider("latitude", "Latitude", 42.3, -90.0, 90.0, -90.0, 90.0, 2),
     slider("longitude", "Longitude", -71.1, -180.0, 180.0, -180.0, 180.0, 2),
     slider("gmt", "GMT Offset (hours)", -5.0, -14.0, 14.0, -12.0, 12.0, 1),
@@ -57,9 +60,22 @@ pub const PARAMS: &[ParamDef] = &[
     slider("streaks", "Streaks %", 30.0, 0.0, 1000.0, 0.0, 200.0, 0),
     slider("twinkle", "Twinkle %", 40.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("milkyWay", "Milky Way %", 40.0, 0.0, 400.0, 0.0, 200.0, 0),
-    popup("combine", "Combine", &["Screen", "Add", "Stars Only"], 0),
+    popup("combine", "Combine", &["Screen", "Add", "Stars Only", "Difference", "Overlay", "Multiply"], 0),
     slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
 ];
+// 1.22.0, after the shared controls (their place in saved projects).
+const MORE: &[ParamDef] = &[
+    slider("varySize", "Size By Magnitude %", 100.0, 0.0, 500.0, 0.0, 200.0, 0),
+    slider("starSat", "Star Saturation %", 100.0, 0.0, 800.0, 0.0, 300.0, 0),
+    slider("glareSize", "Glare Size %", 100.0, 5.0, 2000.0, 10.0, 400.0, 0),
+    color("glareColor", "Glare Color", [1.0, 1.0, 1.0, 1.0]),
+    slider("streakCount", "Streak Count", 4.0, 0.0, 8.0, 0.0, 8.0, 0),
+    slider("streakLength", "Streak Length %", 100.0, 0.0, 2000.0, 0.0, 400.0, 0),
+    angle("streakTurn", "Streak Rotation", 0.0),
+    slider("streakMag", "Streak Magnitude Shift", 0.0, -8.0, 8.0, -3.0, 3.0, 2),
+    slider("twinkleSpeed", "Twinkle Speed %", 100.0, 0.0, 2000.0, 0.0, 400.0, 0),
+];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + LIGHT.len() + MORE.len() }>(&[OWN, LIGHT, MORE]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.nightsky",
@@ -184,6 +200,10 @@ fn faint_count(limit: f32) -> usize {
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    majestic_core::finish::light(frame, p, time, PARAMS, draw)
+}
+
+fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
@@ -223,6 +243,23 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let twinkle = pct("twinkle", 40.0, 100.0);
     let mw = pct("milkyWay", 40.0, 400.0);
     let seed = fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32;
+    let vary = pct("varySize", 100.0, 500.0) * 0.35;
+    let sat = pct("starSat", 100.0, 800.0);
+    let glare_size = pct("glareSize", 100.0, 2000.0).max(0.05);
+    let tint = p.color("glareColor");
+    let count = fin(p.f("streakCount"), 4.0).clamp(0.0, 8.0).round() as usize;
+    let long = pct("streakLength", 100.0, 2000.0);
+    let turn = fin(p.f("streakTurn"), 0.0).rem_euclid(360.0) as f32 / 360.0;
+    let streak_mag = glare_mag + fin(p.f("streakMag"), 0.0).clamp(-8.0, 8.0) as f32;
+    let rate = pct("twinkleSpeed", 100.0, 2000.0);
+    // Four upright streaks have a short cut; any other star of streaks is worked out ray by ray.
+    let upright = count == 4 && turn == 0.0;
+    let rays: Vec<[f32; 2]> = (0..count)
+        .map(|k| {
+            let t = turn + k as f32 / count as f32;
+            [majestic_core::fast::sin_turns(t), -majestic_core::fast::sin_turns(t + 0.25)]
+        })
+        .collect();
     // Scale of the frame, so glare and streaks keep their look at any size.
     let unit_px = w.max(h) as f32 / 1000.0;
     let mut light = vec![[0.0f32; 3]; w * h];
@@ -289,6 +326,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         if twinkle > 0.0 {
             let ph = unit(hash2(idx, 0x7e1, seed));
             let fq = 6.0 + 10.0 * unit(hash2(idx, 0x7e2, seed));
+            let fq = fq * rate;
             let n = majestic_core::fast::sin_turns(t * fq + ph) * 0.5 + majestic_core::fast::sin_turns(t * fq * 1.7 + ph * 3.0) * 0.5;
             b *= 1.0 + twinkle * 0.45 * n;
         }
@@ -297,23 +335,27 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         }
         let (px, py) = (px as f32, py as f32);
         // Core: a Gaussian dot, bigger for bright stars.
-        let r = size * (1.0 + (2.0 - mag).max(0.0) * 0.35);
+        let r = size * (1.0 + (2.0 - mag).max(0.0) * vary);
         let peak = b.min(4.0);
-        let colour = star_colour(idx);
+        let mut colour = star_colour(idx);
+        if sat != 1.0 {
+            let grey = (colour[0] + colour[1] + colour[2]) / 3.0;
+            colour = colour.map(|c| (grey + (c - grey) * sat).max(0.0));
+        }
         let sig2 = (r * 0.5).max(0.35).powi(2);
         splats.push((px, py, r * 2.0 + 1.0, colour, Shape::Core { peak, sig2 }));
-        if mag < glare_mag {
+        let colour = [colour[0] * tint[0], colour[1] * tint[1], colour[2] * tint[2]];
+        if mag < glare_mag && glare > 0.0 {
             let g = (glare_mag - mag).min(3.0) / 3.0;
-            if glare > 0.0 {
-                let gr = 6.0 * unit_px * (1.0 + g * 2.0);
-                let reach = gr * 4.0;
-                // Windowed to reach exactly 0 at its edge (no visible box).
-                splats.push((px, py, reach, colour, Shape::Halo { g, gr }));
-            }
-            if streaks > 0.0 {
-                let len = 30.0 * unit_px * (0.5 + g * 1.5);
-                splats.push((px, py, len, colour, Shape::Streaks { g }));
-            }
+            let gr = 6.0 * unit_px * (1.0 + g * 2.0) * glare_size;
+            let reach = gr * 4.0;
+            // Windowed to reach exactly 0 at its edge (no visible box).
+            splats.push((px, py, reach, colour, Shape::Halo { g, gr }));
+        }
+        if mag < streak_mag && streaks > 0.0 && count > 0 && long > 0.0 {
+            let g = (streak_mag - mag).min(3.0) / 3.0;
+            let len = 30.0 * unit_px * (0.5 + g * 1.5) * long;
+            splats.push((px, py, len, colour, Shape::Streaks { g }));
         }
     }
     par::rows(&mut light, w, |by, band| {
@@ -331,10 +373,21 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                             let win = (1.0 - d / radius).max(0.0);
                             glare * g * 0.3 * (-d / gr).exp() * win * win
                         }
-                        Shape::Streaks { g } => {
+                        Shape::Streaks { g } if upright => {
                             let along = dx.abs().max(dy.abs());
                             let across = dx.abs().min(dy.abs());
                             streaks * g * 0.6 * (1.0 - along / radius).max(0.0).powi(2) * (-across * across / 0.8).exp()
+                        }
+                        Shape::Streaks { g } => {
+                            let mut best = 0.0f32;
+                            for d in &rays {
+                                let along = dx * d[0] + dy * d[1];
+                                let across = dx * d[1] - dy * d[0];
+                                if along >= 0.0 && across * across < 4.0 {
+                                    best = best.max((1.0 - along / radius).max(0.0).powi(2) * (-across * across / 0.8).exp());
+                                }
+                            }
+                            streaks * g * 0.6 * best
                         }
                     };
                     if k > 0.0
@@ -394,7 +447,30 @@ mod tests {
         validate(&DEF).unwrap();
         let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
         assert_eq!(v["name"], "M_NightSky");
-        assert_eq!(flat_len(PARAMS), 22);
+        assert_eq!(flat_len(PARAMS), flat_len(OWN) + flat_len(LIGHT) + flat_len(MORE));
+    }
+
+    #[test]
+    fn star_streak_and_glare_controls_work() {
+        let go = |set: &[(&str, &[f64])], t: f64| {
+            let mut img = Image::new(320, 200);
+            let base: &[(&str, &[f64])] = &[("combine", &[2.0]), ("azimuth", &[120.0]), ("altitude", &[30.0]), ("fov", &[70.0])];
+            let flat = with(PARAMS, [320.0, 200.0], &[base, set].concat());
+            let mut frame = Frame { width: 320, height: 200, pixels: &mut img.data, scale: 1.0 };
+            render(&mut frame, &Params::new(PARAMS, &flat), t).unwrap();
+            img
+        };
+        let plain = go(&[], 0.4);
+        for (id, v) in [("varySize", 0.0), ("starSat", 0.0), ("glareSize", 300.0), ("streakCount", 6.0), ("streakLength", 300.0), ("streakTurn", 30.0), ("streakMag", 2.0), ("twinkleSpeed", 300.0)] {
+            assert_ne!(go(&[(id, &[v])], 0.4), plain, "{id}");
+        }
+        assert_ne!(go(&[("glareColor", &[1.0, 0.0, 0.0, 1.0])], 0.4), plain);
+        for (w, h) in [(0, 0), (1, 1)] {
+            let mut img = Image::new(w, h);
+            let flat = with(PARAMS, [w as f64, h as f64], &[("streakCount", &[f64::NAN]), ("glareSize", &[1e30]), ("streakLength", &[1e30])]);
+            let mut frame = Frame { width: w, height: h, pixels: &mut img.data, scale: 1.0 };
+            render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
+        }
     }
 
     #[test]

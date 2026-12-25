@@ -20,7 +20,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_PixelSort");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 6);
+    assert_eq!(flat_len(PARAMS), 6 + 11 + 4);
 }
 
 #[test]
@@ -65,4 +65,53 @@ fn the_picture_keeps_its_pixels() {
         assert_ne!(out, card, "dir {dir}");
     }
     assert_eq!(run(&card, &[("mix", &[0.0])]), card);
+}
+
+fn noisy() -> Image {
+    let mut img = Image::new(40, 30);
+    for (i, p) in img.data.iter_mut().enumerate() {
+        let v = (i as f32 * 0.618).fract() * 0.9 + 0.05;
+        *p = [v, (v * 7.0).fract(), 0.3, 1.0];
+    }
+    img
+}
+
+#[test]
+fn radial_circular_and_angled_lines_only_move_pixels() {
+    let card = noisy();
+    let all: &[(&str, &[f64])] = &[("lower", &[0.0]), ("upper", &[100.0])];
+    let reds = |i: &Image| {
+        let mut v: Vec<u32> = i.data.iter().map(|p| p[0].to_bits()).collect();
+        v.sort_unstable();
+        v
+    };
+    let mut seen = vec![run(&card, all)];
+    for extra in [("lines", 1.0), ("lines", 2.0), ("sortAngle", 30.0)] {
+        let o = run(&card, &[all, &[(extra.0, &[extra.1])]].concat());
+        assert_eq!(reds(&o), reds(&card), "{extra:?}");
+        assert!(!seen.contains(&o) && o != card, "{extra:?}");
+        seen.push(o);
+    }
+    // Inner Radius and Degrees keep the rest.
+    let o = run(&card, &[all, &[("lines", &[2.0]), ("inner", &[60.0])]].concat());
+    assert_eq!(o.data[15 * 40 + 20], card.data[15 * 40 + 20]);
+    let o = run(&card, &[all, &[("lines", &[1.0]), ("degrees", &[90.0])]].concat());
+    assert_eq!(o.data[5 * 40 + 5], card.data[5 * 40 + 5]);
+    assert_ne!(o, card);
+}
+
+#[test]
+fn range_restarts_soften_and_keys() {
+    let card = noisy();
+    let base = run(&card, &[]);
+    for extra in [("range", 1.0), ("restarts", 300.0), ("soften", 10.0), ("key", 3.0), ("key", 4.0), ("key", 6.0), ("key", 7.0), ("key", 8.0)] {
+        assert_ne!(run(&card, &[(extra.0, &[extra.1])]), base, "{extra:?}");
+    }
+    assert_ne!(run(&card, &[("restarts", &[300.0])]), run(&card, &[("restarts", &[300.0]), ("seed", &[4.0])]));
+    for (w, h) in [(1, 1), (1, 9), (9, 1)] {
+        let img = Image { width: w, height: h, data: vec![[0.5; 4]; w * h] };
+        for lines in 0..3 {
+            run(&img, &[("lines", &[lines as f64]), ("sortAngle", &[45.0]), ("center", &[1e30, f64::NAN])]);
+        }
+    }
 }

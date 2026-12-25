@@ -26,7 +26,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Luna");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 27);
+    assert_eq!(flat_len(PARAMS), 27 + 9 + 4);
 }
 
 #[test]
@@ -71,4 +71,24 @@ fn dump_moons() {
         }
         std::fs::write(format!("{dir}/moon_{phase}.ppm"), out).unwrap();
     }
+}
+
+#[test]
+fn date_phase_and_extra_controls() {
+    // Full moon on 2026-01-03 about 10 UTC, new moon on 2026-01-18 about 20 UTC.
+    assert!((phase_of(2026, 1, 3, 10.0) - 180.0).abs() < 10.0, "{}", phase_of(2026, 1, 3, 10.0));
+    let new = phase_of(2026, 1, 18, 20.0);
+    assert!(new.min(360.0 - new) < 10.0, "{new}");
+    let base: &[(&str, &[f64])] = &[CENTRE, SIZE];
+    let go = |set: &[(&str, &[f64])]| run(&[base, set].concat());
+    assert_ne!(go(&[("useDate", &[1.0]), ("day", &[3.0]), ("month", &[1.0])]), go(&[]));
+    let plain = go(&[]);
+    for (id, v) in [("gamma", 2.0), ("softness", 60.0), ("fringe", 100.0), ("combine", 4.0), ("combine", 5.0)] {
+        assert_ne!(go(&[(id, &[v])]), plain, "{id} {v}");
+    }
+    assert!(go(&[("skyColor", &[0.0, 0.0, 0.4, 1.0])]).data[0][2] > 0.4);
+    assert_ne!(go(&[("atmos", &[80.0]), ("turbulence", &[100.0])]), go(&[("atmos", &[80.0])]));
+    // Clear Shadow: the night side shows the layer.
+    let q = go(&[("phase", &[90.0]), ("rotation", &[0.0]), ("earth", &[0.0]), ("combine", &[5.0]), ("glow", &[0.0]), ("halo", &[0.0])]);
+    assert!((q.data[40 * 120 + 45][2] - 0.05).abs() < 0.01);
 }

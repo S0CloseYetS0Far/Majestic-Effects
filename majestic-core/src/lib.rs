@@ -44,12 +44,15 @@
 // Tests may unwrap and panic: a failing test is supposed to stop.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod adjust;
 pub mod abi;
 pub mod blur;
 pub mod bokeh;
 pub mod color;
 pub mod fast;
 pub mod fill;
+/// Controls shared by families of effects.
+pub mod finish;
 pub mod flow;
 /// Pyramids and flows kept between renders (native helper).
 pub mod flowcache;

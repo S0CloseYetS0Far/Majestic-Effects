@@ -37,8 +37,8 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_LightRays");
     assert_eq!(v["category"], "Majestic VFX");
-    // A point (2), a colour (4) and 7 one-value parameters.
-    assert_eq!(flat_len(PARAMS), 13);
+    // A point, two colours and one-value parameters.
+    assert_eq!(flat_len(PARAMS), PARAMS.len() + 1 + 3 * 2);
 }
 
 #[test]
@@ -169,12 +169,15 @@ fn composite_keeps_alpha_valid_and_hdr_with_add() {
 fn half_resolution_matches_full_resolution() {
     let full = dot(128, 64, 40.0, 32.0, 6.0);
     let half = dot(64, 32, 20.0, 16.0, 3.0);
+    // Shimmer off: its fine beams are sampled per pixel, so they differ between resolutions.
     let set_full: &[(&str, &[f64])] = &[
+        ("shimmer", &[0.0]),
         ("source", &[8.0, 32.0]),
         ("output", &[1.0]),
         ("length", &[60.0]),
     ];
     let set_half: &[(&str, &[f64])] = &[
+        ("shimmer", &[0.0]),
         ("source", &[4.0, 16.0]),
         ("output", &[1.0]),
         ("length", &[60.0]),
@@ -287,22 +290,10 @@ fn golden_images() {
 }
 
 const GOLDEN: &[(&str, &str)] = &[
-    (
-        "defaults",
-        "756361ff90776fff7e6562ff332232ff1b0b21ff1e0a21ff220a21ff540e22ff951424ff9c1424ff680c13a220030120937c7affccab9bfffffffffffffff2ff24122dff1e0a27ff260b28ffff1d1dffff2420ffd6192dff730d17a5200301208e797dfffff0dcffffffffffffffffff68596fff1e0a2eff280b2effff2611ffff2d14ffd11933ff690c19a11c02011c443956ff6a576bfffffcf4ffdbcfd3ff1e0d36ff1e0a34ff240a34ffcb1723ffe51924ff5f0f36ff2c071b8806010006140f3eff18103fff1a0f3eff190b3bff1b0a3aff1e0a3aff210a3aff240a3aff270a3aff2b0a3aff17051d8000000000101443ff20604aff2ca04eff2ea04eff2fa04eff31a04eff32a04eff2e5b48ff280c41ff2b0a41ff17052080000000001a4744d2277e4ad62ea14dd730a14dd731a14dd733a14dd735a14dd7307348d4231d3ac6200935c011041b60000000001a4251e81d4452e9204452e9234452e9264452e9294452e92b4452e92e4151e82a264be3260d45e01405227000000000",
-    ),
-    (
-        "corner_source_long",
-        "0e0a21ff110a21ff150a21ff190b22ff1b0b21ff1e0b21ff210a21ff240a21ff280a21ff2b0a21ff17051180000000000e0a27ff120b28ffb7b1b8ffc9c0c2ff362238ff2f1932ff2c142eff9f191effa5181dff3a0f2aff22081685080201080e0a2eff544e67ffffffffffffffffffa89096ff5f4256ff50324bffff3822ffff321dff611e3bff471521972c0d092c0e0a34ff170f38ffdcd1d5fffff4eeff866676ff826072ff775469ffe04f4dffe34545ff793552ff5e2732a2421c13420e0a3aff130c3bff31234cff644c6aff7f6179ff88657cff88627aff835c75ff7f546fff7f4b69ff693d45a8513022510e0a41ff1a4644ff308c4eff57ac65ff7bca7aff8bd683ff94dd88ff92a185ff8c617fff895b7bff6d4e55aa52412f520a0835bf122a37c11f533dc437674bc85c8561cf74996fd583a477d8898b7ada876777da855f73d96f55559a574a36570c0944df100d45e0171949e1262450e3463d62e6655674e97a657feb866c84ec8c6f87ec8e6986ec775c60a65c50395c",
-    ),
-    (
-        "shape_rays_only_screen",
-        "66583f6666583f6666583f6666583f6666583f6666583f6666583f6666583f6666583f6666583f665e513a5e4239294266583f6666583f6666583f6666583f6666583f6666583f6666583f6666583f6666583f6666583f665e513a5e4239294266583f6666583f6666583f6666583f6666583f6666583f6666583f6666583f6666583f6666583f665e513a5e4239294266583f6666583f6666583f6666583f6666583f6666583f6666583f6666583f6666583f6666583f665e513a5e4239294266573f6666573f6666573f6666573f6666573f6666573f6666573f6666573f6666573f6666573f665e513a5e413829415f523b5f5f523b5f5f523b5f5f523b5f5f523b5f5f523b5f5f523b5f5f523b5f5f523b5f5f523b5f574b36573b33253b463c2b46463c2b46463c2b46463c2b46463c2b46463c2b46463c2b46463c2b46463c2b46463c2b46403728402b251b2b584c3758584c3758584c3758584c3758584c3758584c3758584c3758584c3758584c3758584c37585146325139312339",
-    ),
-    (
-        "hdr_whole_image",
-        "08060e400f0a12401c1518401d151840130a12400f060e4010050e4011050e4014050e4017050e40140409270e02040e0c091340241d1f408173624081736240271d1f40130913401005104034070c4040080b402b060e40260509301d03031d100c1740443c3940ffffff40ffffff40473c3940170c17401105134055090940650a0840330710402a050a321f03031f0c091740241d24408173644081736440271d2440130917401005154034070f4040080e402b06124026050b301d03041d080618400f0a1b401c1421401d142140130a1b400f0618401005174011051740140517401705174014040f270e02060e08051a400c171b4011291c4012291c4011271b4012271b4013271b4012171a4013051a4014051a400f03112408020708070517320b1717330d2218340e2218340f2218340f2218341022183410191734100b1733110617320d03101d0802070807091b390a111b3a0b131b3a0c131b3a0d131b3a0e131b3a0f131b3a10121b3a11111b39120c1b390d06112107020707",
-    ),
+    ("defaults", "746260ff937a71ff8c716bff382635ff1b0b21ff1e0a21ff220a21ff530e22ff891324ff821224ff5d0b139f1f03011f9e8681ffd6b3a1fffffffffffffffaff25132eff1e0a27ff260b28ffff1c1dffff211fffc8182cff710d16a520030120847077ffffeddaffffffffffffffffff67586eff1e0a2eff270b2effff2511ffff2d14ffcf1833ff610c199c160201163e3352ff604e65fffff2ecffd6cad0ff1d0c36ff1e0a34ff240a34ffcb1723ffe41924ff590e36ff28071b8605000005130f3eff18103fff1a0f3eff190b3bff1b0a3aff1e0a3aff210a3aff240a3aff270a3aff2b0a3aff17051d8000000000101443ff205e49ff2b9c4dff2d9d4dff2f9e4dff309d4dff319c4dff2c5547ff280c41ff2b0a41ff1705208000000000184142d0257548d42c984bd52d974ad532a34dd7329c4cd6339a4bd52c6244cf221839c5200935c011041b6000000000193c50e71c4051e81e3c50e8244752e9264552e9294452e92b4151e82b364fe6282049e2260c45df1405227000000000"),
+    ("corner_source_long", "0e0a21ff110a21ff150a21ff190b22ff1c0b22ff1e0b21ff210b21ff240a21ff280a21ff2b0a21ff17051180000000000e0a27ff120b28ffb7b1b7ffcbc1c3ff372339ff301a33ff2e152fffa21a1fffa9191eff3e102bff250916860a03020a0e0a2eff524d66ffffffffffffffffffaa9197ff5f4256ff50334bffff3923ffff331eff6c203cff5117229c360f0a360e0a34ff160f37ffd8cdd2fffff0ebff836475ff856374ff7b576bffe0504effe24445ff7a3451ff632832a54a1e144a0e0a3aff120b3bff2e204aff5f4867ff7a5c76ff84627aff88637aff865e77ff825671ff7f4d6aff673d45a8503022500e0a41ff1a4744ff2f8a4dff52a862ff77c678ff86d280ff8fd885ff90a084ff8f6381ff8d5f7eff705157ab52422f520a0835bf132c38c11e533dc3346349c757805ece71976dd47ea074d7838776d9846575d9866074d97358579c5b4e385b0c0944df100f46e0171a49e1231f4ee241385fe5605071e977637deb806881eb876a84ec8b6684ec765b5fa75f523b5f"),
+    ("shape_rays_only_screen", "6f5f456f66573f6661533c6165573f654138284155493555766649765b4e385b4d42304d4d42304d60533c603d35263d746448746d5e446d60523b60685a4168493f2d495448345476654976584b3658493e2d495e513a5e5b4e385b2f291d2f70604570736347736a5b426a63553e63554934555348345374644874544834545145325163553d63463c2c46322b1f3261533c616e5f446e7162467165573e655d503a5d534733536f5f456f524733525d503a5d514632514b412f4b413829416d5d436d64563e646e5e446e6d5e446d63553d635347335366583f66564a3556574b3657564a35565e513b5e4239294263553d63685a416864563e6464563e6461543c6153483453564a355653483453554935555f523b5f564a35563a32243a3e35263e41382841463d2c46493e2d49473d2c47433a2a434239294242392942483e2d48473d2c473d35263d28221928463d2c46493e2d494b412f4b4d43304d51453251574b3657584c36585c4f395c5f513b5f53473353433929432b251b2b"),
+    ("hdr_whole_image", "09060f400f0b12401a1317401b131740120a11400f050e4010050e4011050e4013050e4016050d40130308270e02030e0c091340241d2040817362407f716040261b1e40130913401005104034070c4041080b402d060e40290509311f03031f0f0c1640423a3740ffffff40ffffff40483c3940170d184011051340510908405d0a07402a060f402204092e180203180b081640221b22407f72634081736340271d244013091840110515403607104042080f402c06134026050c301c03041c080517400f0a1b401c1421401d152140130a1a400f05174010051740120517401405174018051740170410281102071108051a400c161b40122a1d4012291c4011261a4011261a4012271b4013161a4013051a40140519400e03102408020708080519330b1518330f261a350e2218340e2117340f2017341023183410191734100a1733120618320e03111e0702070708081c390a111b3a0c161d3a0c121a3a0e131c3a0e111a3a0f121a3a11131b3a11111b39120b1a390d05122108020808"),
 ];
 
 #[test]
@@ -318,4 +309,68 @@ fn edges_cast_rays_from_outlines_only() {
     }
     let e = edge_source(&img.data, w, h, 0.1);
     assert!(e[60 * w + 30][0] > 0.5 && e[60 * w + 60][0] == 0.0);
+}
+
+/// A bright disc in the middle of a dark frame, rays of it only.
+fn from_disc(set: &[(&str, &[f64])]) -> Vec<[f32; 4]> {
+    let (w, h) = (128usize, 128usize);
+    let mut px: Vec<[f32; 4]> = (0..w * h)
+        .map(|i| {
+            let (x, y) = ((i % w) as f32 - 63.5, (i / w) as f32 - 63.5);
+            let v = if x * x + y * y < 400.0 { 1.0 } else { 0.0 };
+            [v, v, v, 1.0]
+        })
+        .collect();
+    let mut all: Vec<(&str, &[f64])> = vec![("output", &[1.0]), ("length", &[70.0]), ("color", &[1.0, 1.0, 1.0, 1.0])];
+    all.extend_from_slice(set);
+    let flat = with(PARAMS, [w as f64, h as f64], &all);
+    render(&mut Frame { width: w, height: h, pixels: &mut px, scale: 1.0 }, &Params::new(PARAMS, &flat), 0.0).unwrap();
+    px
+}
+
+/// The least and most light on a circle of 40 px, and its mean per colour.
+fn ring_of(px: &[[f32; 4]]) -> (f32, f32, [f32; 3]) {
+    let (mut lo, mut hi, mut mean) = (f32::MAX, 0.0f32, [0.0f32; 3]);
+    for i in 0..360 {
+        let t = (i as f32).to_radians();
+        let q = px[(63.5 + 40.0 * t.sin()) as usize * 128 + (63.5 + 40.0 * t.cos()) as usize];
+        lo = lo.min(q[1]);
+        hi = hi.max(q[1]);
+        (0..3).for_each(|c| mean[c] += q[c] / 360.0);
+    }
+    (lo, hi, mean)
+}
+
+#[test]
+fn shimmer_breaks_the_light_into_beams() {
+    let (lo, hi, _) = ring_of(&from_disc(&[("shimmer", &[0.0])]));
+    assert!(lo > 0.0 && lo > hi * 0.6, "even without shimmer: {lo} {hi}");
+    let (lo, hi, _) = ring_of(&from_disc(&[("shimmer", &[150.0])]));
+    assert!(lo < hi * 0.4, "beams with it: {lo} {hi}");
+}
+
+#[test]
+fn colours_have_their_own_length_and_rays_can_be_dark_or_reversed() {
+    let (_, _, m) = ring_of(&from_disc(&[("shimmer", &[0.0]), ("lengthRed", &[30.0])]));
+    assert!(m[0] < m[1] * 0.7 && (m[1] - m[2]).abs() < 1e-3, "{m:?}");
+    // A light away from the point throws reversed rays towards it only.
+    let at = |rev: f64, x: usize| from_disc(&[("shimmer", &[0.0]), ("source", &[0.0, 64.0]), ("reverse", &[rev])])[64 * 128 + x][1];
+    assert!(at(100.0, 34) > at(0.0, 34) + 0.02, "{} {}", at(100.0, 34), at(0.0, 34));
+    // Dark rays only take light away.
+    let px = from_disc(&[("output", &[0.0]), ("mode", &[1.0]), ("threshold", &[10.0]), ("source", &[0.0, 64.0])]);
+    assert!(px.iter().all(|q| q[0] <= 1.0 && q[3] == 1.0) && px[64 * 128 + 50][0] < 0.95);
+}
+
+#[test]
+fn a_colour_can_reach_further_and_edges_cast_dark_rays_from_outlines() {
+    let at = |red: f64| {
+        let px = from_disc(&[("shimmer", &[0.0]), ("lengthRed", &[red]), ("length", &[40.0])]);
+        px[64 * 128 + 110]
+    };
+    assert!(at(200.0)[0] > at(100.0)[0] + 0.005, "{:?} {:?}", at(200.0), at(100.0));
+    // Flat picture: no outlines, so dark rays from Edges change nothing.
+    let flat = Image { width: 64, height: 64, data: vec![[0.6, 0.6, 0.6, 1.0]; 4096] };
+    let out = run(&flat, 1.0, &[("from", &[3.0]), ("mode", &[1.0]), ("threshold", &[10.0])]);
+    let centre = out.data[32 * 64 + 32];
+    assert!((centre[0] - 0.6).abs() < 0.02, "{centre:?}");
 }

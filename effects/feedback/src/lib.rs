@@ -10,6 +10,11 @@
 //! behind the current frame. (A true feedback loop would feed each output back in; this builds
 //! the same tunnel from the source frames, so every frame can be rendered on its own.)
 //!
+//! Also per echo: *Shift X/Y*, an *Echo Color* tint, *Color Zoom Spread* (red and blue zoomed
+//! apart), *Blur* and *Diffuse* (random scatter). The current frame has its own colour and
+//! opacity, *Wrap* tiles or reflects what lies past the edges, and *Blend* also offers Average,
+//! Maximum, In Front and Minimum.
+//!
 //! (1.20.0) Each echo can also be warped, k times over for echo k, so the tunnel melts as it
 //! goes: *Bubble* px of drifting noise displacement (*Bubble Size*, *Bubble Speed*), and
 //! *Distort* px along the brightness slope of a *Distort Layer* (a lens image, smoothed by
@@ -25,8 +30,8 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, layer, point, popup, slider};
-use majestic_core::sample::{Edge, Padded};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, layer, point, popup, slider};
+use majestic_core::sample::{Edge, Padded, WRAPS, Wrap};
 use majestic_core::time::TimeHost;
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px, par};
 
@@ -38,7 +43,7 @@ pub const PARAMS: &[ParamDef] = &[
     point("center", "Center", [0.5, 0.5]),
     slider("decay", "Decay %", 75.0, 0.0, 100.0, 0.0, 100.0, 0),
     angle("hue", "Hue Shift (per echo)", 0.0),
-    popup("blend", "Blend", &["Behind", "Add", "Screen"], 0),
+    popup("blend", "Blend", &["Behind", "Add", "Screen", "Average", "Maximum", "In Front", "Minimum"], 0),
     // 1.20.0: warps per echo.
     slider("bubble", "Bubble (per echo)", 0.0, 0.0, 500.0, 0.0, 40.0, 1),
     slider("bubbleSize", "Bubble Size", 80.0, 4.0, 5000.0, 10.0, 400.0, 1),
@@ -46,6 +51,23 @@ pub const PARAMS: &[ParamDef] = &[
     layer("distortLayer", "Distort Layer"),
     slider("distort", "Distort (per echo)", 10.0, -500.0, 500.0, -60.0, 60.0, 1),
     slider("distortSmooth", "Distort Smoothness", 6.0, 0.5, 200.0, 0.5, 40.0, 1),
+    // Added after 1.20.0.
+    slider("shiftX", "Shift X (per echo)", 0.0, -10_000.0, 10_000.0, -200.0, 200.0, 1),
+    slider("shiftY", "Shift Y (per echo)", 0.0, -10_000.0, 10_000.0, -200.0, 200.0, 1),
+    slider("colorZoom", "Color Zoom Spread % (per echo)", 0.0, -50.0, 50.0, -10.0, 10.0, 2),
+    color("prevColor", "Echo Color (per echo)", [1.0, 1.0, 1.0, 1.0]),
+    color("newColor", "New Frame Color", [1.0, 1.0, 1.0, 1.0]),
+    slider("newOpacity", "New Frame Opacity %", 100.0, 0.0, 1000.0, 0.0, 100.0, 0),
+    slider("blur", "Blur (per echo)", 0.0, 0.0, 500.0, 0.0, 20.0, 1),
+    slider("diffuse", "Diffuse (per echo)", 0.0, 0.0, 500.0, 0.0, 20.0, 1),
+    slider("amountX", "Blur and Diffuse X %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("amountY", "Blur and Diffuse Y %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    popup("wrap", "Wrap", WRAPS, 0),
+    slider("bubbleShiftX", "Bubble Shift Speed X", 0.0, -5000.0, 5000.0, -300.0, 300.0, 1),
+    slider("bubbleShiftY", "Bubble Shift Speed Y", 0.0, -5000.0, 5000.0, -300.0, 300.0, 1),
+    slider("bubbleSizeX", "Bubble Size X %", 100.0, 5.0, 2000.0, 25.0, 400.0, 0),
+    slider("bubbleOctaves", "Bubble Octaves", 3.0, 1.0, 8.0, 1.0, 8.0, 0),
+    slider("bubbleSeed", "Bubble Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -91,10 +113,15 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     if bubble > 0.0 {
         let size = (fin(p.f("bubbleSize"), 80.0).clamp(4.0, 5000.0) * sc) as f32;
         let z = (time * fin(p.f("bubbleSpeed"), 0.5)) as f32;
-        let g1 = majestic_core::noise::Gradient::new(0xb0b1);
-        let g2 = majestic_core::noise::Gradient::new(0xb0b2);
-        let f = majestic_core::fill::coarse_field(w, h, majestic_core::fill::grid_step(size / 2.0), |x, y| {
-            [g1.fbm(x / size, y / size, z, 3.0, 0.5) * 2.0 * bubble, g2.fbm(x / size, y / size, z, 3.0, 0.5) * 2.0 * bubble, 0.0, 0.0]
+        let seed = fin(p.f("bubbleSeed"), 0.0).clamp(0.0, 1e9) as u32;
+        let g1 = majestic_core::noise::Gradient::new(0xb0b1 ^ seed.wrapping_mul(0x9e37));
+        let g2 = majestic_core::noise::Gradient::new(0xb0b2 ^ seed.wrapping_mul(0x9e37));
+        let octaves = fin(p.f("bubbleOctaves"), 3.0).clamp(1.0, 8.0).round() as f32;
+        let wide = size * (fin(p.f("bubbleSizeX"), 100.0).clamp(5.0, 2000.0) / 100.0) as f32;
+        let slide = ["bubbleShiftX", "bubbleShiftY"].map(|id| (fin(p.f(id), 0.0).clamp(-5000.0, 5000.0) * time) as f32 * sc as f32);
+        let f = majestic_core::fill::coarse_field(w, h, majestic_core::fill::grid_step(size.min(wide) / 2.0), |x, y| {
+            let (u, v) = ((x - slide[0]) / wide, (y - slide[1]) / size);
+            [g1.fbm(u, v, z, octaves, 0.5) * 2.0 * bubble, g2.fbm(u, v, z, octaves, 0.5) * 2.0 * bubble, 0.0, 0.0]
         });
         warp = Some(par::map(f.len(), |i| [f[i][0], f[i][1]]));
     }
@@ -120,8 +147,21 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             });
         }
     }
-    let mut acc = vec![[0.0f32; 4]; n];
+    let num = |id: &str, fb: f64, lo: f64, hi: f64| fin(p.f(id), fb).clamp(lo, hi);
+    let shift = [num("shiftX", 0.0, -10_000.0, 10_000.0) as f32 * sc as f32, num("shiftY", 0.0, -10_000.0, 10_000.0) as f32 * sc as f32];
+    let spread = (num("colorZoom", 0.0, -50.0, 50.0) / 100.0) as f32;
+    let tint = p.color("prevColor");
+    let new_color = p.color("newColor");
+    let new_opacity = (num("newOpacity", 100.0, 0.0, 1000.0) / 100.0) as f32;
+    let xy = [num("amountX", 100.0, 0.0, 1000.0) / 100.0, num("amountY", 100.0, 0.0, 1000.0) / 100.0];
+    let blur = num("blur", 0.0, 0.0, 500.0) * sc;
+    let diffuse = (num("diffuse", 0.0, 0.0, 500.0) * sc) as f32;
+    let wrap = Wrap::from_index(p.e("wrap"));
+    let (wf, hf) = (w as f32, h as f32);
+    let blend = p.e("blend");
+    let mut acc = vec![if blend == 6 { [f32::MAX; 4] } else { [0.0f32; 4] }; n];
     let mut wt = 1.0f32;
+    let mut total = 0.0f32;
     let mut got = false;
     for k in 1..=echoes {
         wt *= keep;
@@ -131,35 +171,82 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         let src_px = if step == 0.0 { Some(par::to_vec(frame.pixels)) } else { host.frame_at(time - k as f64 * step / fps).filter(|v| v.len() == n) };
         let Some(src_px) = src_px else { continue };
         got = true;
-        let src = Padded::new(&Image { width: w, height: h, data: src_px }, Edge::Transparent);
+        total += wt;
+        let mut echo = Image { width: w, height: h, data: src_px };
+        if blur > 0.0 && (xy[0] > 0.0 || xy[1] > 0.0) {
+            majestic_core::blur::gaussian(&mut echo, blur * k as f64 * xy[0], blur * k as f64 * xy[1]);
+        }
+        let src = Padded::new(&echo, if wrap == Wrap::No { Edge::Transparent } else { Edge::Repeat });
         let s = zoom.powi(k as i32);
         let (sn, cs) = ((rot * k as f32).sin(), (rot * k as f32).cos());
         let m = hue_matrix(hue * k as f32);
         let inv = 1.0 / s.max(1e-4);
+        // Red and blue zoomed apart, green as it is.
+        let apart = [(1.0 + spread).powi(k as i32), 1.0, (1.0 - spread).powi(k as i32)].map(|v| 1.0 / v.max(1e-4));
+        let col = [0, 1, 2].map(|j| tint[j].max(0.0).powi(k as i32));
+        let scatter = [diffuse * k as f32 * xy[0] as f32, diffuse * k as f32 * xy[1] as f32];
         par::rows(&mut acc, w, |y0, band| {
             for (i, o) in band.iter_mut().enumerate() {
-                let (dx, dy) = ((i % w) as f32 + 0.5 - cx, (y0 + i / w) as f32 + 0.5 - cy);
+                let (dx, dy) = ((i % w) as f32 + 0.5 - cx - shift[0] * k as f32, (y0 + i / w) as f32 + 0.5 - cy - shift[1] * k as f32);
                 // Output point back to the echo: unturn, unscale.
                 let (rx, ry) = ((dx * cs + dy * sn) * inv, (-dx * sn + dy * cs) * inv);
-                let (wx, wy) = warp.as_ref().and_then(|f| f.get(y0 * w + i)).map_or((0.0, 0.0), |d| (d[0] * k as f32, d[1] * k as f32));
-                let q = src.at(cx + rx + wx, cy + ry + wy);
-                let rgb = [0, 1, 2].map(|j| m[j][0] * q[0] + m[j][1] * q[1] + m[j][2] * q[2]);
-                for j in 0..3 {
-                    o[j] += rgb[j].max(0.0) * wt;
+                let (mut wx, mut wy) = warp.as_ref().and_then(|f| f.get(y0 * w + i)).map_or((0.0, 0.0), |d| (d[0] * k as f32, d[1] * k as f32));
+                if diffuse > 0.0 {
+                    let hh = majestic_core::noise::hash2((y0 * w + i) as u32, k as u32, 0xd1f);
+                    wx += (majestic_core::noise::unit(hh) - 0.5) * 2.0 * scatter[0];
+                    wy += (majestic_core::noise::unit(majestic_core::noise::hash32(hh)) - 0.5) * 2.0 * scatter[1];
                 }
-                o[3] = o[3].max(q[3] * wt);
+                let read = |a: f32| {
+                    let (mut qx, mut qy) = (cx + rx * a + wx, cy + ry * a + wy);
+                    if wrap != Wrap::No {
+                        (qx, qy) = (wrap.fold(qx, wf), wrap.fold(qy, hf));
+                    }
+                    src.at(qx, qy)
+                };
+                let mut q = read(1.0);
+                if spread != 0.0 {
+                    let (r, b) = (read(apart[0]), read(apart[2]));
+                    q = [r[0], q[1], b[2], (r[3] + q[3] + b[3]) / 3.0];
+                }
+                let rgb = [0, 1, 2].map(|j| (m[j][0] * q[0] + m[j][1] * q[1] + m[j][2] * q[2]).max(0.0) * col[j] * wt);
+                let e = [rgb[0], rgb[1], rgb[2], q[3] * wt];
+                match blend {
+                    // Maximum and Minimum keep one echo's value; In Front stacks nearest first.
+                    4 => *o = [0, 1, 2, 3].map(|j| o[j].max(e[j])),
+                    6 => *o = [0, 1, 2, 3].map(|j| o[j].min(e[j])),
+                    5 => {
+                        let under = (1.0 - o[3]).max(0.0);
+                        *o = [0, 1, 2, 3].map(|j| o[j] + e[j] * under);
+                    }
+                    _ => {
+                        for j in 0..3 {
+                            o[j] += e[j];
+                        }
+                        o[3] = if blend == 3 { o[3] + e[3] } else { o[3].max(e[3]) };
+                    }
+                }
             }
         });
     }
     if !got {
         return Ok(());
     }
-    let blend = p.e("blend");
     par::each(frame.pixels, |i, px| {
-        let (o, e) = (*px, acc[i]);
+        let (mut o, e) = (*px, acc[i]);
+        for j in 0..3 {
+            o[j] *= new_color[j].max(0.0) * new_opacity;
+        }
+        o[3] = (o[3] * new_opacity).min(1.0);
         let v: Px = match blend {
             1 => [o[0] + e[0], o[1] + e[1], o[2] + e[2], o[3].max(e[3])],
             2 => [0, 1, 2, 3].map(|j| o[j] + e[j] - o[j] * e[j].min(1.0)),
+            3 => [0, 1, 2, 3].map(|j| (o[j] + e[j]) / (1.0 + total)),
+            4 => [0, 1, 2, 3].map(|j| o[j].max(e[j])),
+            5 => {
+                let under = (1.0 - e[3]).max(0.0);
+                [0, 1, 2, 3].map(|j| e[j] + o[j] * under)
+            }
+            6 => [0, 1, 2, 3].map(|j| o[j].min(e[j])),
             _ => {
                 // Behind: the echoes (clamped to valid coverage) under the current frame.
                 let ea = e[3].min(1.0);

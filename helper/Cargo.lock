@@ -41,245 +41,245 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "majestic-aurora"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-bloom-glow"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-blowout-fade"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-blur"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-bokeh-lights"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-camera-flare"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-caustics"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-chroma-split"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-clean-plate"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-clouds-fx"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-color-ramp"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-color-space"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-color-tweak"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-core"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "rayon-core",
 ]
 
 [[package]]
 name = "majestic-deflicker"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-defocus"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-depth-fx"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-dissolve"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-drop-shadow"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-dust"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-edge-blur"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-edge-style"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-edit-tools"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-emulsion-grain"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-feedback"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-film-damage"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-flow-motion-blur"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-flow-retime"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-glint"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-glitch-jitter"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-glow-fx"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-grid"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-grunge"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-half-tone"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-helper"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-aurora",
  "majestic-bloom-glow",
@@ -366,77 +366,77 @@ dependencies = [
 
 [[package]]
 name = "majestic-kaleido"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-laser-beam"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-layer-mix"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-lens-vignette"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-lens-warp"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-light-dissolve"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-light-leak"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-light-rays"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-lighting"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-lightning"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-looks"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
  "majestic-lens-vignette",
@@ -444,14 +444,14 @@ dependencies = [
 
 [[package]]
 name = "majestic-luna"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-lut-stack"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
  "majestic-looks",
@@ -459,189 +459,189 @@ dependencies = [
 
 [[package]]
 name = "majestic-matte-ops"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-mo-curves"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-mosaic"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-motion-transition"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-muzzle-flash"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-neon-edges"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-night-sky"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-noise-reveal"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-noise-warp"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-paint-style"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-pattern-maker"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-pixel-sort"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-point-gradient"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-prism-lens"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-scramble"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-shake"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-shape"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-shape-reveal"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-sharpen"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-sparkles"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-speed-blur"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-swish-pan"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-textures"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-tile-scatter"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-time-tools"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-tone-map"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-tracked-whip"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
  "majestic-swish-pan",
@@ -649,35 +649,35 @@ dependencies = [
 
 [[package]]
 name = "majestic-video-damage"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-vintage-color"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-warp-tools"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-wipe-shapes"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]
 
 [[package]]
 name = "majestic-zebra"
-version = "1.21.0"
+version = "1.22.0"
 dependencies = [
  "majestic-core",
 ]

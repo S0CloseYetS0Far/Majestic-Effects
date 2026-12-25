@@ -60,7 +60,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_EmulsionGrain");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 13);
+    assert_eq!(flat_len(PARAMS), 13 + 7 + 4);
 }
 
 #[test]
@@ -268,4 +268,24 @@ fn per_channel_amount_and_size() {
     assert!(spread(&no_red, 0) < 1e-3 && spread(&no_red, 2) > 0.5);
     let coarse_blue = go(&[("blueSize", &[300.0]), ("color", &[100.0])]);
     assert_ne!(coarse_blue, go(&[("color", &[100.0])]));
+}
+
+#[test]
+fn midtones_octaves_tint_and_hold() {
+    let img = grey(96, 96, 0.5);
+    let base = run(&img, &[("color", &[0.0])]);
+    let sd = |o: &Image, c: usize| std(&delta(o, &img, c));
+    assert!(sd(&run(&img, &[("color", &[0.0]), ("mids", &[0.0])]), 0) < sd(&base, 0) * 0.05);
+    // The middle moved to 25 % leaves mid grey past it, towards the highlights' strength.
+    assert!(sd(&run(&img, &[("color", &[0.0]), ("midPos", &[25.0])]), 0) < sd(&base, 0) * 0.95);
+    let red = run(&img, &[("color", &[0.0]), ("redMidPos", &[-30.0])]);
+    assert!(sd(&red, 0) < sd(&red, 1) * 0.95);
+    let oct = run(&img, &[("color", &[0.0]), ("octaves", &[3.0])]);
+    assert!((sd(&oct, 0) / sd(&base, 0) - 1.0).abs() < 0.2);
+    assert!(neighbour_corr(&delta(&oct, &img, 0), 96) > neighbour_corr(&delta(&base, &img, 0), 96));
+    let tinted = run(&img, &[("tint", &[1.0, 0.0, 0.0, 1.0])]);
+    assert!(sd(&tinted, 0) > 0.0 && sd(&tinted, 1) == 0.0);
+    let at = |t: f64| run_at(&img, 1.0, t, &[("hold", &[3.0])]);
+    assert_eq!(at(0.0), at(2.0 / 24.0));
+    assert_ne!(at(0.0), at(3.0 / 24.0));
 }

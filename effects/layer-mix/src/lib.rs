@@ -38,6 +38,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use majestic_core::color::{Brightness, luma, soft_threshold};
+use majestic_core::finish::hue_sat;
 use majestic_core::matte::{Refine, refine};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, layer, popup, slider};
 use majestic_core::sample::{Edge, Padded, bilinear_edge};
@@ -47,10 +48,11 @@ use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px, blur, par, pyramid};
 pub const MODES: &[&str] = &["Blend", "Math", "Light Wrap", "Lens Blur", "Matte", "Rack Focus", "Convolve"];
 pub const BLENDS: &[&str] = &[
     "Normal", "Add", "Multiply", "Screen", "Overlay", "Soft Light", "Hard Light", "Difference", "Exclusion", "Lighten",
-    "Darken", "Color Dodge", "Color Burn", "Hue", "Saturation", "Color", "Luminosity",
+    "Darken", "Color Dodge", "Color Burn", "Hue", "Saturation", "Color", "Luminosity", "Dissolve", "Subtract",
+    "Linear Burn", "Linear Light", "Vivid Light", "Pin Light",
 ];
 pub const OPS: &[&str] =
-    &["Add", "Subtract", "Multiply", "Divide", "Min", "Max", "Average", "Difference", "Screen", "Modulo", "Bounce", "Xor"];
+    &["Add", "Subtract", "Multiply", "Divide", "Min", "Max", "Average", "Difference", "Screen", "Modulo", "Bounce", "Xor", "Overlay", "And", "Or", "Round"];
 
 pub const PARAMS: &[ParamDef] = &[
     popup("mode", "Mode", MODES, 0),
@@ -76,7 +78,7 @@ pub const PARAMS: &[ParamDef] = &[
     slider("hiThreshold", "Highlight Threshold %", 80.0, 0.0, 100.0, 0.0, 100.0, 1),
     slider("boost", "Highlight Boost %", 200.0, 0.0, 5000.0, 0.0, 1000.0, 0),
     checkbox("colorKernel", "Color Kernel", false),
-    popup("convCombine", "Convolve Combine", &["Convolve Only", "Screen", "Add"], 0),
+    popup("convCombine", "Convolve Combine", &["Convolve Only", "Screen", "Add", "Difference"], 0),
     slider("mix", "Mix %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
     // 1.19.0: Matte mode edge noise.
     slider("matteNoise", "Matte Edge Noise", 0.0, 0.0, 500.0, 0.0, 50.0, 1),
@@ -84,6 +86,21 @@ pub const PARAMS: &[ParamDef] = &[
     slider("matteNoiseSpeed", "Matte Noise Speed", 1.0, 0.0, 50.0, 0.0, 5.0, 2),
     // 1.20.0: Lens Blur's warp per colour channel.
     slider("lensChroma", "Lens Chroma Spread %", 0.0, 0.0, 100.0, 0.0, 50.0, 1),
+    // Each input and the result can be graded; the inputs can be softened first.
+    slider("aLights", "A Lights %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("aDarks", "A Darks %", 0.0, -800.0, 200.0, -50.0, 50.0, 1),
+    slider("aSat", "A Saturation %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
+    angle("aHue", "A Hue Shift", 0.0),
+    slider("aBlur", "A Blur", 0.0, 0.0, 2000.0, 0.0, 100.0, 1),
+    slider("bLights", "B Lights %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("bDarks", "B Darks %", 0.0, -800.0, 200.0, -50.0, 50.0, 1),
+    slider("bSat", "B Saturation %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
+    angle("bHue", "B Hue Shift", 0.0),
+    slider("bBlur", "B Blur", 0.0, 0.0, 2000.0, 0.0, 100.0, 1),
+    slider("resLights", "Result Lights %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("resDarks", "Result Darks %", 0.0, -800.0, 200.0, -50.0, 50.0, 1),
+    slider("resSat", "Result Saturation %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
+    angle("resHue", "Result Hue Shift", 0.0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -164,6 +181,21 @@ pub fn blend_fn(mode: usize, b: [f32; 3], s: [f32; 3]) -> [f32; 3] {
         14 => set_lum(set_sat(b, sat(s)), lum(b)),
         15 => set_lum(s, lum(b)),
         16 => set_lum(b, lum(s)),
+        18 => sep(&|b, s| (b - s).max(0.0)),
+        19 => sep(&|b, s| (b + s - 1.0).max(0.0)),
+        20 => sep(&|b, s| (b + 2.0 * s - 1.0).clamp(0.0, 1.0)),
+        21 => sep(&|b, s| {
+            if s <= 0.5 {
+                if b >= 1.0 { 1.0 } else if s <= 0.0 { 0.0 } else { 1.0 - ((1.0 - b) / (2.0 * s)).min(1.0) }
+            } else if b <= 0.0 {
+                0.0
+            } else if s >= 1.0 {
+                1.0
+            } else {
+                (b / (2.0 - 2.0 * s)).min(1.0)
+            }
+        }),
+        22 => sep(&|b, s| if s <= 0.5 { b.min(2.0 * s) } else { b.max(2.0 * s - 1.0) }),
         _ => s,
     }
 }
@@ -197,6 +229,17 @@ pub fn math(op: usize, a: f32, b: f32) -> f32 {
             let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
             f32::from(q(a) ^ q(b)) / 255.0
         }
+        12 => {
+            if a <= 0.5 { 2.0 * a * b } else { 1.0 - 2.0 * (1.0 - a) * (1.0 - b) }
+        }
+        13 | 14 => {
+            let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            f32::from(if op == 13 { q(a) & q(b) } else { q(a) | q(b) }) / 255.0
+        }
+        // `a` in steps of `b`.
+        15 => {
+            if b > 1e-3 { (a / b).round() * b } else { a }
+        }
         _ => a + b,
     }
 }
@@ -207,6 +250,39 @@ fn blurred(px: &[Px], w: usize, h: usize, sigma: f64) -> Image {
         blur::gaussian(&mut img, sigma, sigma);
     }
     img
+}
+
+/// The dissolve pattern: which pixels of a half-transparent layer show.
+const DISSOLVE_SEED: u32 = 0x1d55_01ae;
+
+/// `pixels` blurred by `<id>Blur` and graded by `<id>Lights`, `Darks`, `Sat` and `Hue`; `None`
+/// when those are all neutral.
+fn graded(pixels: &[Px], w: usize, h: usize, p: &Params, id: [&str; 5], scale: f64) -> Option<Vec<Px>> {
+    let num = |id: &str, fb: f64| {
+        let v = if id.is_empty() { fb } else { p.f(id) };
+        if v.is_finite() { v } else { fb }
+    };
+    let gain = (num(id[0], 100.0).clamp(0.0, 1000.0) / 100.0) as f32;
+    let lift = (num(id[1], 0.0).clamp(-800.0, 200.0) / 100.0) as f32;
+    let sat = (num(id[2], 100.0).clamp(0.0, 800.0) / 100.0) as f32;
+    let hue = num(id[3], 0.0) % 360.0;
+    let sigma = num(id[4], 0.0).clamp(0.0, 2000.0) * scale / 2.0;
+    let turned = (sat != 1.0 || hue != 0.0).then(|| hue_sat(hue, sat));
+    if gain == 1.0 && lift == 0.0 && turned.is_none() && sigma <= 0.05 {
+        return None;
+    }
+    let mut out = blurred(pixels, w, h, sigma).data;
+    par::each(&mut out, |_, px| {
+        let a = px[3];
+        let mut c = [px[0], px[1], px[2]];
+        if let Some(m) = &turned {
+            c = m.map(|r| (r[0] * c[0] + r[1] * c[1] + r[2] * c[2]).max(0.0));
+        }
+        for i in 0..3 {
+            px[i] = (c[i] * gain + lift * (a - c[i]).max(0.0)).max(0.0);
+        }
+    });
+    Some(out)
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost) -> Result<(), Error> {
@@ -234,11 +310,25 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     let pct = |id: &str, fb: f64| (fin(p.f(id), fb) / 100.0) as f32;
     let orig: &[Px] = frame.pixels;
     let (a, b): (&[Px], &[Px]) = if p.b("swap") { (&other, orig) } else { (orig, &other) };
+    let ga = graded(a, w, h, p, ["aLights", "aDarks", "aSat", "aHue", "aBlur"], s);
+    let gb = graded(b, w, h, p, ["bLights", "bDarks", "bSat", "bHue", "bBlur"], s);
+    let a = ga.as_deref().unwrap_or(a);
+    let b = gb.as_deref().unwrap_or(b);
     let mode = p.e("mode").min(MODES.len() - 1);
     let out: Vec<Px> = match mode {
         0 => {
             let (bm, op) = (p.e("blend").min(BLENDS.len() - 1), pct("fgOpacity", 100.0).clamp(0.0, 1.0));
-            par::map(a.len(), |i| over(a[i].map(|v| v * op), b[i], bm))
+            if bm == 17 {
+                // Dissolve: each pixel shows A entirely or not at all, A's alpha the chance.
+                par::map(a.len(), |i| {
+                    let q = a[i];
+                    let white = majestic_core::noise::white((i % w) as u32, (i / w) as u32, DISSOLVE_SEED);
+                    let shows = q[3] > 0.0 && white < q[3] * op;
+                    if shows { over(q.map(|v| v / q[3]), b[i], 0) } else { b[i] }
+                })
+            } else {
+                par::map(a.len(), |i| over(a[i].map(|v| v * op), b[i], bm))
+            }
         }
         1 => {
             let op = p.e("op").min(OPS.len() - 1);
@@ -351,6 +441,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         }
         _ => convolve(a, b, w, h, p, s)?,
     };
+    let out = graded(&out, w, h, p, ["resLights", "resDarks", "resSat", "resHue", ""], s).unwrap_or(out);
     par::each(frame.pixels, |i, px| {
         let (o, q) = (out[i], *px);
         for c in 0..4 {
@@ -460,7 +551,7 @@ fn convolve(a: &[Px], b: &[Px], w: usize, h: usize, p: &Params, s: f64) -> Resul
     });
     let conv = Image { width: sw, height: sh, data: conv };
     let f = f64::from(1u32 << level);
-    let combine = p.e("convCombine").min(2);
+    let combine = p.e("convCombine").min(3);
     let mut out = par::to_vec(a);
     par::rows(&mut out, w, |y0, band| {
         for (i, o) in band.iter_mut().enumerate() {
@@ -475,6 +566,7 @@ fn convolve(a: &[Px], b: &[Px], w: usize, h: usize, p: &Params, s: f64) -> Resul
                     q
                 }
                 2 => [o[0] + g[0], o[1] + g[1], o[2] + g[2], o[3].max(g[3].min(1.0))],
+                3 => [(o[0] - g[0]).abs(), (o[1] - g[1]).abs(), (o[2] - g[2]).abs(), o[3].max(g[3].min(1.0))],
                 _ => [g[0], g[1], g[2], g[3].clamp(0.0, 1.0)],
             };
         }

@@ -31,8 +31,8 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_ChromaSplit");
     assert_eq!(v["category"], "Majestic VFX");
-    // 6 one-value parameters and one point (2 values).
-    assert_eq!(flat_len(PARAMS), 9);
+    // 16 one-value parameters and one point (2 values).
+    assert_eq!(flat_len(PARAMS), 18);
 }
 
 #[test]
@@ -284,3 +284,77 @@ const GOLDEN: &[(&str, &str)] = &[
         "0e0a14ff100a15ff130a16ff200a18ff2a0a18ff1c0a18ff1f0a18ff220a18ff240a15ff2e0a10ff300508bf370000800d0a26ff100a32ff66a385ffcaa369ff8a0a26ff4b0a25ff1f0a23ff58121eff631218ff930a14ff8b050abf7a0000800d0a2dff2e4795ff99fffdfffcff9effaa4747ff6e0a26ff1f0a1dff8f1a17ffa01a16ff950a17ff8b050bbf720000800c0a34ff100a63ff5ca3b2ff8ea375ff6c0a34ff360a2fff1f0a2aff581227ff631224ff550a1aff49050dbf350000800c0a3bff100a3bff130a3bff160a3bff180a3bff1c0a3bff1f0a3bff220a3bff250a33ff270a1dff1f050fbf140000800d0a42ff144446ff1d7e47ff217e47ff247e47ff267e46ff287e44ff274443ff270a37ff280a20ff1e0510bf140000800c0835de102535df1b4235de1f4235da1f4234d6204234d4214234d4222534d624082bda25081bde1c040daf140000800b092bef0c092def0e0931ef100934ef120936ef140936ef170936ef190936ef1a092de71c0922e31504119a0d000055",
     ),
 ];
+
+#[test]
+fn each_colour_has_its_own_amount() {
+    let img = line(31, 3, 15);
+    let out = run(&img, 1.0, &[("fringe", &[0.0]), ("offsetDistance", &[4.0]), ("redExtra", &[100.0]), ("greenExtra", &[50.0]), ("blueExtra", &[100.0])]);
+    let px = |x: usize| out.data[31 + x];
+    assert_eq!(px(23)[0], 1.0, "red moves twice as far");
+    assert_eq!(px(17)[1], 1.0, "green moves half");
+    assert_eq!(px(15)[2], 1.0, "blue is cancelled");
+}
+
+#[test]
+fn shift_direction_turns_and_scales() {
+    let img = line(31, 3, 15);
+    let set: &[(&str, &[f64])] = &[("fringe", &[0.0]), ("offsetDistance", &[4.0])];
+    let half = run(&img, 1.0, &[set, &[("shiftRotate", &[180.0][..])]].concat());
+    assert_eq!(half.data[31 + 11][0], 1.0, "red goes left");
+    let wide = run(&img, 1.0, &[set, &[("amountX", &[200.0][..])]].concat());
+    assert_eq!(wide.data[31 + 23][0], 1.0);
+    let flat = run(&img, 1.0, &[set, &[("offsetAngle", &[0.0][..]), ("amountY", &[0.0])]].concat());
+    assert_eq!(flat.data[31 + 15], [1.0; 4]);
+}
+
+#[test]
+fn tile_and_reflect_edges_bring_the_picture_back() {
+    let img = line(21, 3, 0);
+    let set: &[(&str, &[f64])] = &[("fringe", &[0.0]), ("offsetDistance", &[3.0]), ("offsetAngle", &[270.0])];
+    let at = |edges: f64, x: usize| run(&img, 1.0, &[set, &[("edges", &[edges][..])]].concat()).data[21 + x][0];
+    assert_eq!(at(0.0, 18), 0.0);
+    assert_eq!(at(2.0, 18), 1.0, "tiled: red leaves on the left, returns on the right");
+    let mirrored = run(&img, 1.0, &[set, &[("edges", &[3.0][..])]].concat());
+    assert_eq!(mirrored.data[21 + 2][2], 1.0, "blue bounces off the left edge");
+}
+
+#[test]
+fn brightness_warp_moves_colours_at_edges_only() {
+    let mut img = Image { width: 60, height: 20, data: vec![[0.0, 0.0, 0.0, 1.0]; 1200] };
+    for y in 0..20 {
+        for x in 30..60 {
+            img.data[y * 60 + x] = [1.0; 4];
+        }
+    }
+    let out = run(&img, 1.0, &[("fringe", &[0.0]), ("lumaWarp", &[8.0]), ("warpSmooth", &[3.0])]);
+    assert!((out.data[600 + 30][0] - out.data[600 + 30][2]).abs() > 0.5, "split at the edge");
+    assert_eq!(out.data[600 + 5], img.data[600 + 5]);
+    assert_eq!(out.data[600 + 55], img.data[600 + 55]);
+}
+
+#[test]
+fn spectrum_steps_smear_a_rainbow() {
+    let img = line(41, 3, 20);
+    let out = run(&img, 1.0, &[("fringe", &[0.0]), ("offsetDistance", &[8.0]), ("steps", &[17.0])]);
+    let px = |x: usize| out.data[41 + x];
+    assert!(px(26)[0] > 0.0 && px(26)[2] == 0.0, "red side");
+    assert!(px(14)[2] > 0.0 && px(14)[0] == 0.0, "blue side");
+    assert!(px(20)[1] > px(20)[0] && px(24)[0] > px(24)[1], "green in the middle");
+    // No light is lost.
+    for c in 0..3 {
+        let sum: f32 = (0..41).map(|x| px(x)[c]).sum();
+        assert!((sum - 1.0).abs() < 1e-4, "{sum}");
+    }
+}
+
+#[test]
+fn every_new_control_survives_hostile_values() {
+    let card = test_card(true);
+    for d in PARAMS {
+        for v in [f64::NAN, 1e300, -1e300] {
+            let n = majestic_core::params::flat_len(std::slice::from_ref(d));
+            run(&card, 1.0, &[(d.id, &[v, v][..n])]);
+        }
+    }
+    run(&Image { width: 1, height: 1, data: vec![[0.0; 4]] }, 1.0, &[("lumaWarp", &[5.0]), ("edges", &[3.0])]);
+}

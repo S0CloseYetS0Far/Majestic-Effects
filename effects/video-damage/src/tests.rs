@@ -16,7 +16,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_VideoDamage");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 12 + 7);
+    assert_eq!(flat_len(PARAMS), 19 + 4 + 24);
 }
 
 #[test]
@@ -102,4 +102,100 @@ fn digital_damage_hits_blocks_and_changes_over_time() {
     assert_ne!(a, go(set, 0.5));
     let off: &[(&str, &[f64])] = &[("mode", &[4.0]), ("dShift", &[0.0]), ("dPixelate", &[0.0]), ("dNoise", &[0.0]), ("dInvert", &[0.0]), ("dFlow", &[0.0])];
     assert_eq!(go(off, 0.0), card);
+}
+
+fn edge_image() -> Image {
+    let mut img = Image { width: 128, height: 96, data: vec![[0.0, 0.0, 0.0, 1.0]; 128 * 96] };
+    for y in 0..96 {
+        for x in 0..64 {
+            img.data[y * 128 + x] = [0.6, 0.6, 0.6, 1.0];
+        }
+    }
+    img
+}
+
+/// VHS with nothing but what `extra` asks for.
+fn clean_vhs(extra: &[(&'static str, f64)], t: f64) -> Image {
+    let mut v: Vec<(&str, f64)> = vec![("bleed", 0.0), ("tracking", 0.0), ("noise", 0.0), ("lines", 0.0), ("jitter", 0.0)];
+    for (k, x) in extra {
+        v.retain(|(a, _)| a != k);
+        v.push((k, *x));
+    }
+    let vals: Vec<[f64; 1]> = v.iter().map(|(_, x)| [*x]).collect();
+    let set: Vec<(&str, &[f64])> = v.iter().zip(&vals).map(|((k, _), x)| (*k, x.as_slice())).collect();
+    run(&edge_image(), &set, t)
+}
+
+#[test]
+fn vhs_extras_each_do_their_job() {
+    let img = edge_image();
+    let clean = clean_vhs(&[], 0.2);
+    assert!(clean.data.iter().zip(&img.data).all(|(a, b)| (a[0] - b[0]).abs() < 1e-5));
+    assert_ne!(clean_vhs(&[("jitter", 8.0)], 0.2), clean);
+    let f = clean_vhs(&[("colorShift", 4.0)], 0.2);
+    let px = f.data[10 * 128 + 66];
+    assert!(px[0] > 0.3 && px[2] < 0.1, "red moved right: {px:?}");
+    let soft = clean_vhs(&[("soften", 4.0)], 0.2).data[10 * 128 + 63][0];
+    assert!(soft > 0.2 && soft < 0.5, "{soft}");
+    assert!(clean_vhs(&[("sharpen", 100.0)], 0.2).data[10 * 128 + 63][0] > 0.7);
+    for id in ["streaks", "sparkles", "fastForward"] {
+        let o = clean_vhs(&[(id, 100.0)], 0.2);
+        assert_ne!(o, clean, "{id}");
+        assert_ne!(o, clean_vhs(&[(id, 100.0)], 0.3), "{id} changes with time");
+    }
+}
+
+#[test]
+fn tv_ghosts_hold_bar_stripes_and_switch_off() {
+    let img = edge_image();
+    let tv = |extra: &[(&'static str, &[f64])]| {
+        let mut set: Vec<(&str, &[f64])> = vec![("mode", &[1.0]), ("noise", &[0.0]), ("lines", &[0.0]), ("barBright", &[0.0]), ("ghost", &[0.0])];
+        for e in extra {
+            set.retain(|(a, _)| *a != e.0);
+            set.push(*e);
+        }
+        run(&img, &set, 0.2)
+    };
+    let clean = tv(&[]);
+    let row = 48 * 128;
+    let g = tv(&[("ghost", &[40.0]), ("ghostSpacing", &[20.0]), ("ghostCount", &[2.0])]);
+    assert!(g.data[row + 70][0] > 0.2 && g.data[row + 90][0] > 0.08, "two ghosts");
+    for (id, v) in [("hHold", 20.0), ("vHold", 1.3), ("barBright", 50.0), ("stripes", 60.0)] {
+        let val = [v];
+        assert_ne!(tv(&[(id, &val[..])]), clean, "{id}");
+    }
+    let off = tv(&[("turnOff", &[60.0])]);
+    assert!(off.data[10 * 128 + 10][0] == 0.0 && off.data[row + 10][0] > 0.6, "squeezed to the middle");
+    assert!(tv(&[("turnOff", &[100.0])]).data.iter().all(|p| p[0] == 0.0 && p[3] == 1.0));
+}
+
+#[test]
+fn scan_line_jpeg_and_digital_extras() {
+    let img = edge_image();
+    let sl = |extra: &[(&'static str, &[f64])], t: f64| {
+        let mut set: Vec<(&str, &[f64])> = vec![("mode", &[2.0]), ("spacing", &[8.0]), ("lines", &[100.0])];
+        set.extend_from_slice(extra);
+        run(&img, &set, t)
+    };
+    let up = sl(&[("lineAngle", &[90.0])], 0.0);
+    assert!((up.data[0][0] - up.data[40 * 128][0]).abs() < 1e-5 && (up.data[0][0] - up.data[4][0]).abs() > 0.2);
+    assert_ne!(sl(&[("lineRoll", &[1.0])], 0.3), sl(&[], 0.3));
+    let soft_rows = |o: &Image| (0..96).filter(|y| { let v = o.data[y * 128][0]; v > 0.05 && v < 0.55 }).count();
+    assert!(soft_rows(&sl(&[("lineSharp", &[100.0])], 0.0)) < soft_rows(&sl(&[], 0.0)));
+    assert!(sl(&[("lineFringe", &[100.0])], 0.0).data.iter().any(|p| (p[0] - p[2]).abs() > 0.05));
+    let jp = |extra: &[(&'static str, &[f64])]| {
+        let mut set: Vec<(&str, &[f64])> = vec![("mode", &[3.0]), ("quality", &[80.0])];
+        set.extend_from_slice(extra);
+        run(&majestic_core::testing::test_card(false), &set, 0.0)
+    };
+    let base = jp(&[]);
+    assert_ne!(jp(&[("jpegHigh", &[0.0])]), base);
+    assert_ne!(jp(&[("jpegErrors", &[100.0])]), base);
+    let dig = |extra: &[(&'static str, &[f64])]| {
+        let mut set: Vec<(&str, &[f64])> = vec![("mode", &[4.0]), ("damageSize", &[4.0])];
+        set.extend_from_slice(extra);
+        run(&majestic_core::testing::test_card(false), &set, 0.0)
+    };
+    assert_eq!(dig(&[("damageOften", &[0.0])]), majestic_core::testing::test_card(false));
+    assert_ne!(dig(&[("damageWide", &[8.0])]), dig(&[]));
 }

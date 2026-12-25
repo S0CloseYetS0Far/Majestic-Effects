@@ -64,7 +64,7 @@ fn manifest_is_what_effectcraft_accepts() {
     validate(&DEF).unwrap();
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_DepthFX");
-    assert_eq!(flat_len(PARAMS), 26);
+    assert_eq!(flat_len(PARAMS), 26 + 11);
 }
 
 #[test]
@@ -148,4 +148,25 @@ fn large_shaped_blurs_run_on_a_smaller_copy() {
     let o = shaped(&img, 20.0, &k);
     let row: Vec<f32> = (0..64).map(|x| o.data[32 * 64 + x][0]).collect();
     assert!(row[45] > 0.0 && row[60] < 1e-4, "{row:?}");
+}
+
+#[test]
+fn near_far_size_fog_shape_glow_color_and_alpha_depth() {
+    let src = stripes();
+    let base: &[(&str, &[f64])] = &[("focus", &[0.0]), ("maxBlur", &[8.0])];
+    let go = |extra: &[(&str, &[f64])]| run(&src, &[base, extra].concat(), &mut host()).unwrap();
+    let right = 10 * W + 3 * W / 4;
+    // The far half stays sharp with Far Size 0.
+    assert_eq!(go(&[("farSize", &[0.0])])[right], src[right]);
+    assert_ne!(go(&[])[right], src[right]);
+    let fog = go(&[("farFog", &[100.0]), ("fogColor", &[1.0, 0.0, 0.0, 1.0])]);
+    assert!(fog[right][0] > 0.9 && fog[right][1] < 0.1);
+    let disc = go(&[("bokeh", &[1.0])]);
+    assert_ne!(go(&[("bokeh", &[1.0]), ("relHeight", &[25.0])])[10 * W + 30], [0.0; 4]);
+    assert_ne!(go(&[("bokeh", &[2.0]), ("blades", &[3.0]), ("roundness", &[100.0])]), go(&[("bokeh", &[2.0]), ("blades", &[3.0])]));
+    assert!(!disc.is_empty());
+    let glow = run(&src, &[("mode", &[4.0]), ("focus", &[0.0]), ("glowColor", &[1.0, 0.0, 0.0, 1.0]), ("glowRadius", &[4.0])], &mut host()).unwrap();
+    assert!(glow[10 * W + 5][0] > glow[10 * W + 5][1] + 0.1);
+    // Depth from alpha: an opaque map is all near.
+    assert_eq!(go(&[("depthFrom", &[1.0])])[right], src[right]);
 }

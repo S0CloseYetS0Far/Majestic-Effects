@@ -44,7 +44,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Deflicker");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 10);
+    assert_eq!(flat_len(PARAMS), 10 + 8);
 }
 
 #[test]
@@ -125,4 +125,17 @@ fn match_layer_copies_its_flicker() {
     let set: &[(&str, &[f64])] = &[("mode", &[2.0]), ("matchLayer", &[9.0])];
     assert!((run_wall(0.5, set)[0][0] - 0.6).abs() < 1e-4);
     assert!((run_wall(0.7, set)[0][0] - 0.72).abs() < 1e-4, "{}", run_wall(0.7, set)[0][0]);
+}
+
+#[test]
+fn hold_level_and_measure_area() {
+    for t in [1.1, 1.2] {
+        let o = run(t, &[("mode", &[3.0]), ("matchLevel", &[40.0])]);
+        assert!((o[0][0] - 0.4).abs() < 1e-3, "{}", o[0][0]);
+    }
+    let c = run(3.0, &[("mode", &[3.0]), ("perChannel", &[1.0]), ("holdColor", &[0.2, 0.3, 0.4, 1.0])])[0];
+    assert!((c[0] - 0.2).abs() < 1e-3 && (c[2] - 0.4).abs() < 1e-3, "{c:?}");
+    // An area that is the whole clip behaves as before; an empty one measures nothing.
+    let area: &[(&str, &[f64])] = &[("areaMin", &[0.0, 0.0]), ("areaMax", &[8.0, 8.0])];
+    assert!((run(1.1, area)[0][0] - run(1.1, &[])[0][0]).abs() < 1e-5);
 }

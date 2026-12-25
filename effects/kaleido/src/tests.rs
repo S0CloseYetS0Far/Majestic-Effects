@@ -22,7 +22,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Kaleido");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 9);
+    assert_eq!(flat_len(PARAMS), 9 + 8);
 }
 
 #[test]
@@ -100,4 +100,29 @@ fn polar_wrap_maps_width_around_and_height_outward() {
     assert!(out.data[42 * w + 70][0] > 0.2, "{:?}", out.data[42 * w + 70]);
     let (a, b) = (out.data[42 * w + 10], out.data[38 * w + 10]);
     assert!(a[2] > 0.2 && b[2] > 0.2, "{a:?} {b:?}");
+}
+
+#[test]
+fn inside_mirrors_amount_and_wrap_controls() {
+    let card = test_card(false);
+    assert_eq!(run(&card, &[("amount", &[0.0])]), card, "no amount, no kaleidoscope");
+    let base = run(&card, &[]);
+    for set in [("mirrorRotation", 20.0), ("zoom", 200.0), ("shiftX", 15.0), ("stretchX", 200.0), ("amount", 50.0)] {
+        assert_ne!(run(&card, &[(set.0, &[set.1])]), base, "{}", set.0);
+    }
+    // Turning the mirrors by one whole wedge pair changes nothing but the turn of the inside.
+    let spun = |spin: f64, t: f64| {
+        let flat = with(PARAMS, [card.width as f64, card.height as f64], &[("spin", &[spin])]);
+        let mut o = card.clone();
+        let mut frame = Frame { width: o.width, height: o.height, pixels: &mut o.data, scale: 1.0 };
+        render(&mut frame, &Params::new(PARAMS, &flat), t).unwrap();
+        o
+    };
+    assert_eq!(spun(0.0, 1.0), base);
+    assert_ne!(spun(30.0, 1.0), base);
+    // Outside the picture: transparent, or mirrored in by default.
+    let far = [("shiftX", &[10_000.0][..]), ("edges", &[0.0])];
+    assert!(run(&card, &far).data.iter().all(|p| p[3] == 0.0));
+    assert!(run(&card, &far[..1]).data.iter().any(|p| p[3] > 0.5));
+    run(&Image::new(1, 1), &[("zoom", &[f64::NAN]), ("stretchY", &[1e300])]);
 }

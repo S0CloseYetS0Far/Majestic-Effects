@@ -47,7 +47,7 @@ fn manifest_is_what_effectcraft_accepts() {
     validate(&DEF).unwrap();
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_MoCurves");
-    assert_eq!(flat_len(PARAMS), 11);
+    assert_eq!(flat_len(PARAMS), 14);
 }
 
 #[test]
@@ -82,4 +82,21 @@ fn tile_edges_fill_what_moves_in() {
     let mut frame = Frame { width: W, height: H, pixels: &mut px, scale: 1.0 };
     render(&mut frame, &Params::new(PARAMS, &flat), 0.5, &mut host).unwrap();
     assert!(px[5 * W + 5][0] > 0.9, "{:?}", &px[5 * W..5 * W + 10]);
+}
+
+#[test]
+fn bias_brightness_and_separate_edges() {
+    let row = |o: &[Px], x: usize| o[5 * W + x][0];
+    // Weight leaning to the end of the shutter: the streak is brighter ahead of the column.
+    let late = run(0.5, 100.0, &[("bias", &[100.0])]);
+    assert!(row(&late, 23) > row(&late, 17) * 2.0, "{} {}", row(&late, 23), row(&late, 17));
+    let dim = run(0.5, 100.0, &[("brightness", &[50.0])]);
+    assert!((row(&dim, 20) - row(&run(0.5, 100.0, &[]), 20) * 0.5).abs() < 1e-5);
+    // Tiled sideways, nothing above and below: shifted down, the bottom stays, the top empties.
+    let mut host = Host { speed: 0.0, base: vec![] };
+    let flat = with(PARAMS, [W as f64, H as f64], &[("shiftX", &[25.0]), ("shiftY", &[4.0]), ("edges", &[1.0]), ("edgesY", &[1.0]), ("shutter", &[0.0])]);
+    let mut px = column();
+    let mut frame = Frame { width: W, height: H, pixels: &mut px, scale: 1.0 };
+    render(&mut frame, &Params::new(PARAMS, &flat), 0.5, &mut host).unwrap();
+    assert!(px[5 * W + 5][0] > 0.9 && px[W + 5][3] == 0.0, "{:?} {:?}", px[5 * W + 5], px[W + 5]);
 }

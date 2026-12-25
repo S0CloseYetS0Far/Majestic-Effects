@@ -10,7 +10,9 @@
 //! * **Blur Only**: the blur alone, relative to the current frame's transform (the picture
 //!   stays where it is), for adding blur to motion made elsewhere with the same curves.
 //!
-//! *Edges*: what shows outside the layer: nothing, the picture tiled, or mirrored.
+//! *Edges*: what shows outside the layer: nothing, the picture tiled, or mirrored (top and
+//! bottom can differ). *Exposure Bias* weighs the start or end of the shutter more, and
+//! *Brightness* scales the result.
 //! Native helper only: it reads the parameters at other times.
 
 #![deny(
@@ -39,6 +41,9 @@ pub const PARAMS: &[ParamDef] = &[
     slider("phase", "Shutter Phase %", -50.0, -100.0, 100.0, -100.0, 100.0, 0),
     slider("samples", "Samples", 16.0, 2.0, 64.0, 2.0, 64.0, 0),
     popup("edges", "Edges", &["None", "Tile", "Mirror"], 0),
+    popup("edgesY", "Edges Top and Bottom", &["Same as Edges", "None", "Tile", "Mirror"], 0),
+    slider("bias", "Exposure Bias %", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("brightness", "Brightness %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -132,29 +137,47 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     }
     let blur_only = p.e("mode") == 1;
     let edges = p.e("edges").min(2);
-    if blur_only && poses.len() == 1 && poses.first() == Some(&now) {
+    let edges_y = match p.e("edgesY") {
+        0 => edges,
+        e => (e - 1).min(2),
+    };
+    // Exposure Bias leans the weight to the start (0 %) or end (100 %) of the shutter.
+    let lean = (fin(p.f("bias"), 50.0).clamp(0.0, 100.0) / 50.0 - 1.0) as f32;
+    let brightness = (fin(p.f("brightness"), 100.0).clamp(0.0, 1000.0) / 100.0) as f32;
+    if blur_only && brightness == 1.0 && poses.len() == 1 && poses.first() == Some(&now) {
         return Ok(());
     }
-    let src = Padded::of(w, h, frame.pixels, if edges == 0 { Edge::Transparent } else { Edge::Repeat });
-    let k = 1.0 / poses.len() as f32;
+    let src = Padded::of(w, h, frame.pixels, if edges == 0 && edges_y == 0 { Edge::Transparent } else { Edge::Repeat });
+    let count = poses.len();
+    let weights: Vec<f32> = (0..count).map(|i| (1.0 + lean * (2.0 * (i as f32 + 0.5) / count as f32 - 1.0)).max(0.0)).collect();
+    let total: f32 = weights.iter().sum();
+    let weights: Vec<f32> = weights.iter().map(|v| v / total.max(1e-6)).collect();
+    // With one axis left empty and the other wrapped, the border must not repeat.
+    let cut = [edges == 0 && edges_y != 0, edges_y == 0 && edges != 0];
     par::rows(frame.pixels, w, |y0, band| {
         for (i, o) in band.iter_mut().enumerate() {
             let pt = [(i % w) as f64 + 0.5, (y0 + i / w) as f64 + 0.5];
             let mut acc = [0.0f32; 4];
-            for pose in &poses {
+            for (pose, weight) in poses.iter().zip(&weights) {
                 let mut q = pose.invert(pt);
                 if blur_only {
                     q = now.apply(q);
                 }
+                if (cut[0] && !(0.0..=size[0]).contains(&q[0])) || (cut[1] && !(0.0..=size[1]).contains(&q[1])) {
+                    continue;
+                }
                 if edges > 0 {
-                    q = [wrap(q[0], size[0], edges == 2), wrap(q[1], size[1], edges == 2)];
+                    q[0] = wrap(q[0], size[0], edges == 2);
+                }
+                if edges_y > 0 {
+                    q[1] = wrap(q[1], size[1], edges_y == 2);
                 }
                 let v: Px = src.at(q[0] as f32, q[1] as f32);
                 for c in 0..4 {
-                    acc[c] += v[c];
+                    acc[c] += v[c] * weight;
                 }
             }
-            *o = acc.map(|v| v * k);
+            *o = [acc[0] * brightness, acc[1] * brightness, acc[2] * brightness, acc[3]];
         }
     });
     Ok(())

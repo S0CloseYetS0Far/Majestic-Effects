@@ -53,6 +53,9 @@
 //!    * **Blur:** a Gaussian blur of `|k|·Size` (*Aspect* stretches it: −100 % only across,
 //!      +100 % only up and down), at half resolution past σ 1.5 px and a quarter past 6 px. *Normal* shows the blurred picture; *Add*, *Screen* and
 //!      *Lighten* lay the blurred light above *Threshold* over the picture (a glow twitch).
+//!    * **Slices** (off by default): the picture is cut into horizontal strips *Height* px tall;
+//!      each twitch knocks *Share %* of them sideways by up to ±*Shift* px (wrapping around),
+//!      red and blue a little further apart (*RGB Split %*), like a broken digital feed.
 //!    * **Color:** the colour turned around the grey axis by `k·Hue Shift` degrees (Rodrigues'
 //!      rotation about `(1, 1, 1)/√3`: greys stay grey, brightness is kept), and moved towards
 //!      *Colorize Color* at its own brightness by `|k|·Colorize %`.
@@ -189,7 +192,19 @@ const TIME: [ParamDef; 6] = cat::<4, 2, 6>(
     ],
 );
 
-const N_PARAMS: usize = 10 + 8 + 8 + 7 + 6 + 6 + 6 + 2;
+const SLICES: [ParamDef; 8] = cat::<4, 4, 8>(
+    cat::<1, 3, 4>([checkbox("slices", "Slices", false)], op_controls!("sliceAmount", "sliceSpeed", "sliceSeed", "Slices")),
+    [
+        slider("sliceHeight", "Slices: Height", 24.0, 1.0, 2000.0, 2.0, 200.0, 0),
+        slider("sliceShift", "Slices: Shift", 120.0, 0.0, 4000.0, 0.0, 600.0, 1),
+        slider("sliceShare", "Slices: Share %", 35.0, 0.0, 100.0, 0.0, 100.0, 0),
+        slider("sliceSplit", "Slices: RGB Split %", 20.0, 0.0, 100.0, 0.0, 100.0, 0),
+    ],
+);
+
+/// The controls before Slices (which came later, so it sits at the end of the table).
+const N_FIRST: usize = 10 + 8 + 8 + 7 + 6 + 6 + 6 + 2;
+const N_PARAMS: usize = N_FIRST + 8;
 
 pub const PARAMS: &[ParamDef] = &{
     // Slide first (the operator people reach for), then the master controls, then the rest.
@@ -199,13 +214,14 @@ pub const PARAMS: &[ParamDef] = &{
     let d = cat::<33, 6, 39>(c, LIGHT);
     let e = cat::<39, 6, 45>(d, SCALE);
     let f = cat::<45, 6, 51>(e, TIME);
-    cat::<51, 2, N_PARAMS>(
+    let g = cat::<51, 2, N_FIRST>(
         f,
         [
             popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels"], 1),
             checkbox("everyFrame", "Twitch Every Frame", true),
         ],
-    )
+    );
+    cat::<N_FIRST, 8, N_PARAMS>(g, SLICES)
 };
 
 pub const DEF: EffectDef = EffectDef {
@@ -227,6 +243,7 @@ pub enum Op {
     Scale = 3,
     Slide = 4,
     Time = 5,
+    Slices = 6,
 }
 
 impl Op {
@@ -239,6 +256,7 @@ impl Op {
             Op::Scale => ("scale", "scaleStr", "scaleSpeed", "scaleSeed"),
             Op::Slide => ("slide", "slideAmount", "slideSpeed", "slideSeed"),
             Op::Time => ("time", "timeAmount", "timeSpeed", "timeSeed"),
+            Op::Slices => ("slices", "sliceAmount", "sliceSpeed", "sliceSeed"),
         }
     }
 }
@@ -303,6 +321,7 @@ pub fn twitch(p: &Params, op: Op, t: f64, fps: f64) -> Option<Twitch> {
         let mag = match op {
             Op::Slide => 0.2 + 0.8 * u,
             Op::Scale | Op::Time => u * u,
+            Op::Slices => 0.3 + 0.7 * u,
             _ => u * u * u,
         };
         let sign = if unit(hash32(hv ^ 0x2c1b_3c6d)) < 0.5 { -1.0 } else { 1.0 };
@@ -821,6 +840,34 @@ const PROBES: usize = 16;
 /// Scale, anchor, slide offset and RGB split at one moment (see [`transform`]).
 type Xf = (f32, [f32; 2], [f32; 2], f32);
 
+/// Horizontal strips knocked sideways: `shift` px at most, red and blue `split` of it further
+/// apart, wrapping around the frame.
+fn slices(src: &[Px], w: usize, height: f32, shift: f32, share: f32, split: f32, id: u32) -> Vec<Px> {
+    let mut out = src.to_vec();
+    if w == 0 {
+        return out;
+    }
+    par::rows(&mut out, w, |y0, band| {
+        for (i, orow) in band.chunks_exact_mut(w).enumerate() {
+            let y = y0 + i;
+            // Strips don't sit on a fixed grid: each twitch starts them somewhere else.
+            let strip = ((y as f32 + unit(hash32(id ^ 0x51)) * height) / height) as u32;
+            let h = hash2(strip, id, 0x511ce);
+            if unit(h) >= share {
+                continue;
+            }
+            let d = (unit(hash32(h)) - 0.5) * 2.0 * shift;
+            let at = [d * (1.0 + split), d, d * (1.0 - split)].map(|v| v.round() as i64);
+            let Some(row) = src.get(y * w..y * w + w) else { continue };
+            for (x, o) in orow.iter_mut().enumerate() {
+                let q = at.map(|d| row[(x as i64 - d).rem_euclid(w as i64) as usize]);
+                *o = [q[0][0], q[1][1], q[2][2], q[0][3].max(q[1][3]).max(q[2][3])];
+            }
+        }
+    });
+    out
+}
+
 pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w == 0 || h == 0 {
@@ -878,7 +925,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     let blur = strength(p, Op::Blur, time, fps);
     let col = strength(p, Op::Color, time, fps);
     let light = strength(p, Op::Light, time, fps);
-    if jump.is_none() && !moves && blur.is_none() && col.is_none() && light.is_none() {
+    let cut = strength(p, Op::Slices, time, fps);
+    if jump.is_none() && !moves && blur.is_none() && col.is_none() && light.is_none() && cut.is_none() {
         // Nothing twitches: the frame stays as it is, untouched.
         return Ok(());
     }
@@ -928,6 +976,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             let next = scale_slide(cur.as_deref().unwrap_or(frame.pixels), w, h, &xf, edge);
             cur = Some(next);
         }
+    }
+
+    // Slices.
+    if let Some((k, tw)) = cut {
+        let height = (f("sliceHeight", 24.0, 1.0, 2000.0) * px_scale).max(1.0);
+        let shift = k.abs() * f("sliceShift", 120.0, 0.0, 4000.0) * px_scale;
+        let (share, split) = (f("sliceShare", 35.0, 0.0, 100.0) / 100.0, f("sliceSplit", 20.0, 0.0, 100.0) / 100.0);
+        cur = Some(slices(cur.as_deref().unwrap_or(frame.pixels), w, height, shift, share, split, tw.id));
     }
 
     // Blur.

@@ -22,7 +22,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Shake");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 11);
+    assert_eq!(flat_len(PARAMS), 11 + 16);
 }
 
 #[test]
@@ -58,4 +58,57 @@ fn it_moves_the_picture_and_cover_hides_the_edges() {
     assert!(open.data.iter().any(|p| p[3] < 0.5), "the edge shows without cover");
     let covered = run(&opaque, &[("amplitude", &[30.0]), ("edges", &[0.0]), ("cover", &[1.0])], 0.8);
     assert!(covered.data.iter().all(|p| p[3] > 0.99));
+}
+
+#[test]
+fn axes_waves_styles_and_rates_are_separate() {
+    let at = |set: &[(&str, &[f64])], t: f64| pose_at(set, t);
+    let base = at(&[], 0.7);
+    let x = at(&[("ampY", &[0.0])], 0.7);
+    assert!(x.offset[1] == 0.0 && x.offset[0] == base.offset[0] && x.turn == base.turn);
+    assert_eq!(at(&[("turnFreq", &[300.0])], 0.7).offset, base.offset);
+    assert_ne!(at(&[("turnFreq", &[300.0])], 0.7).turn, base.turn);
+    assert_ne!(at(&[("zoom", &[20.0]), ("zoomFreq", &[300.0])], 0.7).zoom, at(&[("zoom", &[20.0])], 0.7).zoom);
+    // A wave alone: a circle of radius 10.
+    let wave: &[(&str, &[f64])] = &[("amplitude", &[0.0]), ("rotation", &[0.0]), ("waveX", &[10.0]), ("waveY", &[10.0])];
+    for i in 0..8 {
+        let o = at(wave, i as f64 * 0.07).offset;
+        assert!((o[0].hypot(o[1]) - 10.0).abs() < 1e-3, "{o:?}");
+    }
+    assert_eq!(at(&[("phase", &[0.5])], 0.2), at(&[], 0.7));
+    // Jumpy holds, then jumps; Twitchy is quiet part of the time.
+    let jumpy: &[(&str, &[f64])] = &[("style", &[2.0]), ("frequency", &[2.0])];
+    assert_eq!(at(jumpy, 0.05), at(jumpy, 0.45));
+    assert_ne!(at(jumpy, 0.05), at(jumpy, 0.55));
+    let quiet = (0..300).filter(|i| at(&[("style", &[1.0])], f64::from(*i) / 30.0).offset == [0.0, 0.0]).count();
+    assert!(quiet > 40 && quiet < 270, "{quiet}");
+}
+
+#[test]
+fn motion_blur_separation_and_edges() {
+    let mut line = Image::new(128, 64);
+    for (i, p) in line.data.iter_mut().enumerate() {
+        *p = if (62..66).contains(&(i % 128)) { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] };
+    }
+    let set: &[(&str, &[f64])] = &[("amplitude", &[0.0]), ("rotation", &[0.0]), ("waveX", &[30.0]), ("waveFreq", &[2.0])];
+    let lit = |o: &Image| (0..128).filter(|x| o.data[32 * 128 + x][0] > 0.02).count();
+    let sharp = run(&line, set, 0.0);
+    let mut blur = set.to_vec();
+    blur.extend_from_slice(&[("motionBlur", &[1.0][..]), ("blurLength", &[100.0])]);
+    assert!(lit(&run(&line, &blur, 0.0)) > lit(&sharp) + 5);
+    let mut rgb = set.to_vec();
+    rgb.push(("rgbSplit", &[50.0]));
+    let o = run(&line, &rgb, 0.1);
+    assert!(o.data.iter().any(|p| (p[0] - p[2]).abs() > 0.5) && o.data.iter().all(|p| p[3] > 0.99));
+    // Mirror and tile fill what transparent edges leave empty, differently.
+    let card = test_card(false);
+    let shift: &[(&str, &[f64])] = &[("amplitude", &[0.0]), ("rotation", &[0.0]), ("waveX", &[20.0]), ("waveFreq", &[1.0])];
+    let edge = |e: f64| {
+        let v = [e];
+        let mut s = shift.to_vec();
+        s.push(("edges", &v[..]));
+        run(&card, &s, 0.25)
+    };
+    assert_ne!(edge(2.0), edge(1.0));
+    assert_ne!(edge(3.0), edge(2.0));
 }

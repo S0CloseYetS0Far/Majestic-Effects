@@ -27,7 +27,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_ColorTweak");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 17);
+    assert_eq!(flat_len(PARAMS), 17 + 4 + 20);
 }
 
 #[test]
@@ -83,4 +83,35 @@ fn flicker_changes_brightness_over_time_and_colour_flicker_tints() {
     let flat = with(PARAMS, [1.0, 1.0], &[("colorFlicker", &[100.0])]);
     let p = Params::new(PARAMS, &flat);
     assert!((0..20).any(|k| { let g = flicker_gain(&p, k as f64 / 12.0); (g[0] - g[2]).abs() > 0.05 }));
+}
+
+#[test]
+fn per_channel_controls() {
+    let c = [0.2, 0.5, 0.9];
+    assert!(close(one(c, &[("redFrom", &[3.0]), ("greenFrom", &[6.0]), ("blueFrom", &[7.0])]), [0.9, 1.0, 0.0]));
+    assert!(close(one(c, &[("redFrom", &[4.0])]), [1.0, 0.5, 0.9]));
+    assert!(close(one(c, &[("scaleR", &[200.0]), ("offsetG", &[50.0])]), [0.4, 0.75, 0.9]));
+    let g = one([0.25, 0.25, 0.25], &[("gammaB", &[2.0])]);
+    assert!((g[0] - 0.25).abs() < 1e-3 && (g[2] - 0.5).abs() < 2e-3, "{g:?}");
+}
+
+#[test]
+fn keep_luma_invert_modes_posterize_and_solarize_extras() {
+    let c = [0.6, 0.4, 0.3];
+    let l = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    assert!((l(one(c, &[("hue", &[90.0]), ("keepLuma", &[1.0])])) - l(c)).abs() < 2e-3);
+    let b = one(c, &[("invert", &[1.0]), ("invertWhat", &[1.0])]);
+    assert!((l(b) - (1.0 - l(c))).abs() < 2e-3 && ((b[0] - b[1]) - 0.2).abs() < 2e-3);
+    let k = one(c, &[("invert", &[1.0]), ("invertWhat", &[2.0])]);
+    assert!((l(k) - l(c)).abs() < 2e-3 && k[2] > k[0]);
+    let grey = |v: f32, set: &[(&str, &[f64])]| one([v; 3], set)[0];
+    assert_eq!(grey(0.4, &[("levels", &[3.0])]), 0.5);
+    assert!((grey(0.3, &[("levels", &[3.0]), ("posterShift", &[50.0])]) - 0.25).abs() < 2e-3);
+    let soft = grey(0.3, &[("levels", &[3.0]), ("posterSoft", &[100.0])]);
+    assert!(soft > 0.05 && soft < 0.45, "{soft}");
+    let kept = one([0.8, 0.4, 0.4], &[("levels", &[3.0]), ("posterKeep", &[100.0])]);
+    assert!((kept[0] / kept[1] - 2.0).abs() < 2e-2, "{kept:?}");
+    assert!((grey(0.3, &[("solarize", &[50.0]), ("solarBright", &[200.0])]) - 0.6).abs() < 2e-3);
+    let flat = with(PARAMS, [1.0, 1.0], &[("flickerWave", &[50.0]), ("flickerWaveFreq", &[1.0])]);
+    assert!((flicker_gain(&Params::new(PARAMS, &flat), 0.25)[0] - 1.5).abs() < 1e-5);
 }

@@ -50,6 +50,13 @@
 //! `|d| < width/2` (antialiased over one pixel), so the wipe has a visible border. The
 //! threshold margin includes it, so it is gone at 0 % and 100 %.
 
+//!
+//! **More controls.** *Transition* = Wipe On brings the layer in instead. *Width %* stretches the
+//! irises across their direction; *Star Inner %* sets how deep the star's valleys are.
+//! *Gradient %* adds a ramp along *Gradient Angle*, so parallel shapes also sweep. *Grunge* px
+//! roughens the edge with noise (*Grunge Size*, *Grunge Speed*). The edge line has *Opacity*,
+//! *Softness* and *Shift* (off the cut), and *Glow* adds light of *Glow Color* around it.
+
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -61,12 +68,14 @@
 // Tests may unwrap and panic: a failing test is supposed to stop.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::color::{Blend, blend, light_alpha};
 use majestic_core::fast;
+use majestic_core::noise::Gradient;
 use majestic_core::params::{
     AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, point, popup,
     slider,
 };
-use majestic_core::transition::{PROGRESS, keep, progress, threshold};
+use majestic_core::transition::{PROGRESS, bump, keep, progress, threshold};
 use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const SHAPES: &[&str] = &[
@@ -95,6 +104,21 @@ pub const PARAMS: &[ParamDef] = &[
     color("edgeColor", "Edge Color", [1.0, 1.0, 1.0, 1.0]),
     // 1.20.0: Layer pixels.
     slider("diffuse", "Diffuse", 0.0, 0.0, 1000.0, 0.0, 100.0, 1),
+    popup("transition", "Transition", &["Wipe Off", "Wipe On"], 0),
+    slider("aspect", "Width %", 100.0, 10.0, 1000.0, 25.0, 400.0, 0),
+    slider("starInner", "Star Inner %", 50.0, 5.0, 100.0, 5.0, 100.0, 0),
+    slider("gradient", "Gradient %", 0.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    angle("gradientAngle", "Gradient Angle", 90.0),
+    // Layer pixels.
+    slider("grunge", "Grunge", 0.0, 0.0, 1000.0, 0.0, 200.0, 1),
+    slider("grungeSize", "Grunge Size", 40.0, 2.0, 2000.0, 4.0, 300.0, 1),
+    slider("grungeSpeed", "Grunge Speed", 0.0, 0.0, 100.0, 0.0, 10.0, 2),
+    slider("edgeOpacity", "Edge Opacity %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("edgeSoftness", "Edge Softness", 0.0, 0.0, 1000.0, 0.0, 100.0, 1),
+    slider("edgeShift", "Edge Shift", 0.0, -1000.0, 1000.0, -100.0, 100.0, 1),
+    slider("glow", "Edge Glow %", 0.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("glowWidth", "Glow Width", 40.0, 1.0, 2000.0, 1.0, 300.0, 1),
+    color("glowColor", "Glow Color", [1.0, 1.0, 1.0, 1.0]),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -161,9 +185,12 @@ pub struct Wipe {
     star_points: f32,
     star_normal: [f32; 2],
     reverse: bool,
+    /// How much wider the irises are across their direction.
+    stretch: f32,
 }
 
 impl Wipe {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         shape: Shape,
         w: usize,
@@ -172,6 +199,8 @@ impl Wipe {
         direction_deg: f64,
         count: f64,
         reverse: bool,
+        stretch: f32,
+        inner: f64,
     ) -> Wipe {
         let a = direction_deg.to_radians();
         let along = [a.sin() as f32, -a.cos() as f32];
@@ -206,12 +235,13 @@ impl Wipe {
             star_points: 2.0,
             star_normal: [1.0, 0.0],
             reverse,
+            stretch,
         };
         if shape == Shape::Star {
-            const RHO: f64 = 0.5;
+            let rho = inner;
             let n = (count.round().clamp(2.0, 200.0)) as f32;
             let half = std::f64::consts::PI / n as f64;
-            let normal = [RHO * half.sin(), 1.0 - RHO * half.cos()];
+            let normal = [rho * half.sin(), 1.0 - rho * half.cos()];
             // N·P with P = (1, 0).
             let np = normal[0];
             wipe.star_points = n;
@@ -242,10 +272,10 @@ impl Wipe {
     #[inline(always)]
     fn iris(&self, d: [f32; 2]) -> f32 {
         let u = d[0] * self.along[0] + d[1] * self.along[1];
-        let v = d[0] * self.across[0] + d[1] * self.across[1];
+        let v = (d[0] * self.across[0] + d[1] * self.across[1]) / self.stretch;
         match self.shape {
             Shape::Diamond => u.abs() + v.abs(),
-            Shape::Rectangle => fast::max(d[0].abs() / self.half[0], d[1].abs() / self.half[1]),
+            Shape::Rectangle => fast::max(d[0].abs() / (self.half[0] * self.stretch), d[1].abs() / self.half[1]),
             Shape::Star => {
                 let r = (u * u + v * v).sqrt();
                 // Position within the point's sector (0 at a tip, ½ at a valley), folded to
@@ -293,9 +323,9 @@ impl Wipe {
             }
             Shape::Rectangle => {
                 // max(|dx|/W, |dy|/H) changes by 1/W or 1/H per pixel, whichever term wins.
-                let (rx, ry) = (d[0].abs() / self.half[0], d[1].abs() / self.half[1]);
+                let (rx, ry) = (d[0].abs() / (self.half[0] * self.stretch), d[1].abs() / self.half[1]);
                 let (v, per_px) = if rx >= ry {
-                    (rx, 1.0 / self.half[0])
+                    (rx, 1.0 / (self.half[0] * self.stretch))
                 } else {
                     (ry, 1.0 / self.half[1])
                 };
@@ -313,12 +343,17 @@ impl Wipe {
     }
 }
 
-pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
+pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
     }
-    let prog = progress(p.f("progress"));
+    let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
+    let num = |id: &str, d: f64, lo: f64, hi: f64| fin(p.f(id), d).clamp(lo, hi) as f32;
+    let mut prog = progress(p.f("progress"));
+    if p.e("transition") == 1 {
+        prog = 1.0 - prog;
+    }
     if w == 0 || h == 0 || prog <= 0.0 {
         return Ok(());
     }
@@ -340,6 +375,8 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         p.f("direction"),
         p.f("count"),
         p.b("reverse"),
+        num("aspect", 100.0, 10.0, 1000.0) / 100.0,
+        fin(p.f("starInner"), 50.0).clamp(5.0, 100.0) / 100.0,
     );
     let feather = (p.f("feather") * frame.scale) as f32;
     let diffuse = {
@@ -348,58 +385,111 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     };
     let edge = (p.f("edgeWidth") * frame.scale) as f32;
     let ec = p.color("edgeColor");
-    let ea = fast::clamp(ec[3], 0.0, 1.0);
+    let ea = fast::clamp(ec[3], 0.0, 1.0) * num("edgeOpacity", 100.0, 0.0, 100.0) / 100.0;
+    let px = |id: &str, d: f64, lo: f64, hi: f64| (fin(p.f(id) * frame.scale, d).clamp(lo, hi)) as f32;
+    let edge_soft = px("edgeSoftness", 0.0, 0.0, 4000.0);
+    let shift = px("edgeShift", 0.0, -4000.0, 4000.0);
+    let glow = num("glow", 0.0, 0.0, 1000.0) / 100.0;
+    let glow_w = px("glowWidth", 40.0, 1.0, 8000.0);
+    let gc = p.color("glowColor").map(|v| if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 });
+    let gradient = num("gradient", 0.0, 0.0, 1000.0) / 100.0;
+    let ramp = (fin(p.f("gradientAngle"), 90.0) % 360.0).to_radians();
+    let ramp = [ramp.sin() as f32, -ramp.cos() as f32];
+    // The ramp runs 0 to 1 across the frame along its angle.
+    let span = fast::max(ramp[0].abs() * w as f32 + ramp[1].abs() * h as f32, 1.0);
+    let grunge = px("grunge", 0.0, 0.0, 4000.0);
+    let rough = (grunge > 0.0).then(|| {
+        let size = px("grungeSize", 40.0, 2.0, 8000.0).max(2.0);
+        let z = (fin(time, 0.0) * fin(p.f("grungeSpeed"), 0.0).clamp(0.0, 100.0)) % 4096.0;
+        let noise = Gradient::new(0x6a7);
+        majestic_core::fill::coarse_field(w, h, majestic_core::fill::grid_step(size / 4.0), |x, y| {
+            [(noise.fbm(x / size, y / size, z as f32, 3.0, 0.6) * 2.0).clamp(-1.0, 1.0), 0.0, 0.0, 0.0]
+        })
+    });
+    let (cx0, cy0) = (w as f32 / 2.0, h as f32 / 2.0);
+    let extras = gradient > 0.0 || shift != 0.0 || glow > 0.0 || grunge > 0.0;
 
-    majestic_core::par::rows(frame.pixels, w, |y0, band| {
-        for (y, row) in band
-            .chunks_exact_mut(w)
-            .enumerate()
-            .map(|(i, r)| (y0 + i, r))
-        {
-            let yc = y as f64 + 0.5;
-            for (x, o) in row.iter_mut().enumerate() {
-                // Diffuse: each pixel reads the wipe at a random point up to Diffuse px away, so
-                // the edge breaks into scattered pixels (a diffusion wipe).
-                let (jx, jy) = if diffuse > 0.0 {
-                    let hh = majestic_core::noise::hash2(x as u32, y as u32, 0xd1f5);
-                    let r = diffuse * majestic_core::noise::unit(majestic_core::noise::hash32(hh)).sqrt();
-                    let a = majestic_core::noise::unit(hh) * std::f64::consts::TAU as f32;
-                    (f64::from(r * a.cos()), f64::from(r * a.sin()))
-                } else {
-                    (0.0, 0.0)
-                };
-                let (s, rate) = wipe.at(x as f64 + 0.5 + jx, yc + jy);
-                let soft = fast::min(feather * rate, MAX_SOFT);
-                // The edge line, and one pixel to antialias it, in s units.
-                let (half_line, aa) = if edge > 0.0 {
-                    (
-                        fast::min(0.5 * edge * rate, MAX_SOFT),
-                        fast::min(rate, MAX_SOFT),
-                    )
-                } else {
-                    (0.0, 0.0)
-                };
-                let d = s - threshold(prog, 0.5 * soft + half_line + 0.5 * aa);
-                let k = keep(d, soft);
-                let mut out = [o[0] * k, o[1] * k, o[2] * k, o[3] * k];
-                if half_line > 0.0 {
-                    // Coverage of the line: inside |d| < half width, antialiased over a pixel.
-                    let la = keep(half_line - d.abs(), aa) * ea;
-                    if la > 0.0 {
-                        // The line laid over the pixel ("over" compositing, premultiplied).
-                        let inv = 1.0 - la;
-                        out = [
-                            ec[0] * la + out[0] * inv,
-                            ec[1] * la + out[1] * inv,
-                            ec[2] * la + out[2] * inv,
-                            la + out[3] * inv,
-                        ];
+    // The loop is built twice, so the plain wipe pays nothing for the extra controls.
+    macro_rules! wipe_rows {
+        ($extra:literal) => {
+            majestic_core::par::rows(frame.pixels, w, |y0, band| {
+                for (y, row) in band
+                    .chunks_exact_mut(w)
+                    .enumerate()
+                    .map(|(i, r)| (y0 + i, r))
+                {
+                    let yc = y as f64 + 0.5;
+                    for (x, o) in row.iter_mut().enumerate() {
+                        // Diffuse: each pixel reads the wipe at a random point up to Diffuse px away, so
+                        // the edge breaks into scattered pixels (a diffusion wipe).
+                        let (jx, jy) = if diffuse > 0.0 {
+                            let hh = majestic_core::noise::hash2(x as u32, y as u32, 0xd1f5);
+                            let r = diffuse * majestic_core::noise::unit(majestic_core::noise::hash32(hh)).sqrt();
+                            let a = majestic_core::noise::unit(hh) * std::f64::consts::TAU as f32;
+                            (f64::from(r * a.cos()), f64::from(r * a.sin()))
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let (mut s, mut rate) = wipe.at(x as f64 + 0.5 + jx, yc + jy);
+                        if $extra && gradient > 0.0 {
+                            let along = ((x as f32 + 0.5 - cx0) * ramp[0] + (y as f32 + 0.5 - cy0) * ramp[1]) / span + 0.5;
+                            s = (s + gradient * along) / (1.0 + gradient);
+                            rate = (rate + gradient / span) / (1.0 + gradient);
+                        }
+                        let soft = fast::min(feather * rate, MAX_SOFT);
+                        // The edge line, and one pixel to antialias it, in s units.
+                        let (half_line, aa) = if edge > 0.0 {
+                            (
+                                fast::min(0.5 * edge * rate, MAX_SOFT),
+                                fast::min(rate * edge_soft.max(1.0), MAX_SOFT),
+                            )
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let shifted = if $extra { fast::clamp(shift * rate, -MAX_SOFT, MAX_SOFT) } else { 0.0 };
+                        let halo = if $extra && glow > 0.0 { fast::min(glow_w * rate, MAX_SOFT) } else { 0.0 };
+                        let rag = if $extra { fast::min(grunge * rate, MAX_SOFT) } else { 0.0 };
+                        if let (true, Some(f)) = ($extra, &rough) {
+                            s += rag * f.get(y * w + x).map_or(0.0, |v| v[0]);
+                        }
+                        // The threshold reaches past everything drawn, so both ends stay exact.
+                        let extra = if half_line > 0.0 { half_line + 0.5 * aa + shifted.abs() } else { 0.0 };
+                        let extra = if halo > 0.0 { fast::max(extra, halo + shifted.abs()) } else { extra };
+                        let d = s - threshold(prog, 0.5 * soft + extra + rag);
+                        let k = keep(d, soft);
+                        let mut out = [o[0] * k, o[1] * k, o[2] * k, o[3] * k];
+                        if half_line > 0.0 {
+                            // Coverage of the line: inside |d| < half width, antialiased over a pixel.
+                            let la = keep(half_line - (d - shifted).abs(), aa) * ea;
+                            if la > 0.0 {
+                                // The line laid over the pixel ("over" compositing, premultiplied).
+                                let inv = 1.0 - la;
+                                out = [
+                                    ec[0] * la + out[0] * inv,
+                                    ec[1] * la + out[1] * inv,
+                                    ec[2] * la + out[2] * inv,
+                                    la + out[3] * inv,
+                                ];
+                            }
+                        }
+                        if $extra && halo > 0.0 {
+                            let g = bump((d - shifted) / halo) * glow * o[3];
+                            if g > 0.0 {
+                                let l = [gc[0] * g, gc[1] * g, gc[2] * g];
+                                out = blend(out, [l[0], l[1], l[2], light_alpha(l)], Blend::Add);
+                            }
+                        }
+                        *o = out;
                     }
                 }
-                *o = out;
-            }
-        }
-    });
+            });
+        };
+    }
+    if extras {
+        wipe_rows!(true);
+    } else {
+        wipe_rows!(false);
+    }
     Ok(())
 }
 

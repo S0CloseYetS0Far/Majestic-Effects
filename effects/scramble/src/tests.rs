@@ -27,7 +27,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Scramble");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 8);
+    assert_eq!(flat_len(PARAMS), 8 + 11);
 }
 
 #[test]
@@ -62,4 +62,41 @@ fn tiles_move_whole_and_speed_reshuffles() {
     assert_ne!(a, b);
     assert_eq!(run(&card, &[("mode", &[1.0]), ("shuffle", &[0.0])], 0.0), card);
     assert_eq!(run(&card, &[("mix", &[0.0])], 0.0), card);
+}
+
+#[test]
+fn vertical_strips_and_the_extra_controls() {
+    let img = ramp();
+    let strips = |extra: &[(&'static str, &[f64])]| {
+        let mut set: Vec<(&str, &[f64])> = vec![("mode", &[2.0]), ("amount", &[5.0]), ("size", &[10.0])];
+        set.extend_from_slice(extra);
+        run(&img, &set, 0.0)
+    };
+    // Vertical: strip 0 (columns 0-9) slid down, strip 1 up, as before.
+    let v = strips(&[("vertical", &[1.0])]);
+    assert!((v.data[20 * 80 + 5][1] * 40.0 - 15.0).abs() < 1.0, "{}", v.data[20 * 80 + 5][1] * 40.0);
+    assert!((v.data[20 * 80 + 15][1] * 40.0 - 25.0).abs() < 1.0);
+    assert_eq!(strips(&[("progress", &[0.0])]), img);
+    assert_ne!(strips(&[("stripAngle", &[30.0])]), strips(&[]));
+    assert_ne!(strips(&[("sizeVary", &[100.0])]), strips(&[]));
+    let first = strips(&[("order", &[2.0]), ("progress", &[40.0])]);
+    assert!(first.data[5 * 80 + 40] != img.data[5 * 80 + 40] && first.data[35 * 80 + 40] == img.data[35 * 80 + 40]);
+    for o in [1.0, 3.0, 4.0, 5.0] {
+        let v = [o];
+        assert_ne!(strips(&[("order", &v[..])]), img, "{o}");
+    }
+    assert_ne!(strips(&[("stripBlur", &[100.0])]), strips(&[]));
+    let gone = strips(&[("edges", &[1.0])]);
+    assert!(gone.data[5 * 80 + 1][3] < 0.5);
+    assert_ne!(strips(&[("edges", &[2.0])]), strips(&[]));
+    // Diffuse kept to one direction.
+    let flat = run(&img, &[("amount", &[6.0]), ("amountY", &[0.0])], 0.0);
+    assert!(flat.data.iter().zip(&img.data).all(|(a, b)| (a[1] - b[1]).abs() < 1e-5) && flat != img);
+    let tiles = |extra: &[(&'static str, &[f64])]| {
+        let mut set: Vec<(&str, &[f64])> = vec![("mode", &[1.0]), ("size", &[10.0])];
+        set.extend_from_slice(extra);
+        run(&img, &set, 0.0)
+    };
+    assert_ne!(tiles(&[("tileAspect", &[300.0])]), tiles(&[]));
+    assert_ne!(tiles(&[("gridX", &[4.0])]), tiles(&[]));
 }

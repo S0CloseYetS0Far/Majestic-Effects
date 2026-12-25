@@ -18,6 +18,11 @@
 //! * **Bubbles** / **Pointalize**: round holes (big, or small dots) opening at random moments.
 //! * **Flux**: a wipe that flows like liquid (fractal noise folded by more noise).
 //!
+//! *Angle* also turns the grids and fields, and *Width %* stretches them. *Transition* = Wipe On
+//! brings the layer in, *Order* = Reversed runs each pattern backwards, *Gradient %* adds a sweep
+//! along *Gradient Angle*, *Pattern Speed* moves the pattern over time, *Grunge %* roughens the
+//! edge with noise, and the edge line has *Opacity*, *Shift* and a *Glow*.
+//!
 //! The ends are exact: nothing changes at 0 %, nothing is left at 100 %.
 
 #![deny(
@@ -30,6 +35,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::color::{Blend, blend, light_alpha};
 use majestic_core::fast::{atan2_turns, sin_turns};
 use majestic_core::noise::{Gradient, hash2, unit};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, point, popup, slider};
@@ -49,6 +55,19 @@ pub const PARAMS: &[ParamDef] = &[
     slider("edgeWidth", "Edge Width %", 0.0, 0.0, 50.0, 0.0, 20.0, 1),
     color("edgeColor", "Edge Color", [1.0, 0.75, 0.3, 1.0]),
     slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
+    popup("transition", "Transition", &["Wipe Off", "Wipe On"], 0),
+    popup("order", "Order", &["Normal", "Reversed"], 0),
+    slider("aspect", "Width %", 100.0, 10.0, 1000.0, 25.0, 400.0, 0),
+    slider("gradient", "Gradient %", 0.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    angle("gradientAngle", "Gradient Angle", 90.0),
+    slider("patternSpeed", "Pattern Speed", 0.0, -20.0, 20.0, -2.0, 2.0, 2),
+    slider("grunge", "Grunge %", 0.0, 0.0, 100.0, 0.0, 50.0, 1),
+    slider("grungeSize", "Grunge Size", 40.0, 2.0, 2000.0, 4.0, 300.0, 1),
+    slider("edgeOpacity", "Edge Opacity %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("edgeShift", "Edge Shift %", 0.0, -50.0, 50.0, -20.0, 20.0, 1),
+    slider("glow", "Edge Glow %", 0.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("glowWidth", "Glow Width %", 10.0, 0.5, 100.0, 1.0, 50.0, 1),
+    color("glowColor", "Glow Color", [1.0, 1.0, 1.0, 1.0]),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -71,15 +90,39 @@ pub struct Pattern {
     pub size: f32,
     pub seed: u32,
     pub noise: Gradient,
+    /// How wide the pattern is stretched.
+    pub aspect: f32,
+    /// How far the pattern has moved (cells).
+    pub phase: f32,
+    /// Whether [`Pattern::warp`] changes anything.
+    pub warped: bool,
 }
 
 impl Pattern {
+    /// The offset from Center as the pattern sees it: turned, stretched and moved.
+    fn warp(&self, mut dx: f32, mut dy: f32) -> (f32, f32) {
+        // Grids and fields turn with Angle (the wedges and stripes use it themselves).
+        if !matches!(self.kind, 0..=2 | 10) {
+            let (sn, cs) = (sin_turns(self.turn), sin_turns(self.turn + 0.25));
+            (dx, dy) = (dx * cs + dy * sn, dy * cs - dx * sn);
+        }
+        dx /= self.aspect;
+        // Moving patterns drift sideways (wedges turn, rings and stripes travel).
+        if !matches!(self.kind, 0..=3 | 10) {
+            dx += self.phase * self.size;
+        }
+        (dx, dy)
+    }
+
     /// The reveal value of point `p` (buffer pixels), 0–1.
     pub fn reveal(&self, p: [f32; 2]) -> f32 {
-        let (dx, dy) = (p[0] - self.c[0], p[1] - self.c[1]);
+        let (mut dx, mut dy) = (p[0] - self.c[0], p[1] - self.c[1]);
         let s = self.size;
+        if self.warped {
+            (dx, dy) = self.warp(dx, dy);
+        }
         // Angle from straight up, clockwise, in turns, measured from Angle.
-        let ang = || (atan2_turns(dx, -dy) - self.turn).rem_euclid(1.0);
+        let ang = || (atan2_turns(dx, -dy) - self.turn - self.phase).rem_euclid(1.0);
         let v = match self.kind {
             0 => ang(),
             1 => {
@@ -90,7 +133,7 @@ impl Pattern {
                 let a = (ang() * 4.0).fract();
                 a.min(1.0 - a) * 2.0
             }
-            3 => ((dx * dx + dy * dy).sqrt() / s).fract(),
+            3 => ((dx * dx + dy * dy).sqrt() / s - self.phase).rem_euclid(1.0),
             4 => {
                 let (fx, fy) = ((dx / s).rem_euclid(1.0) - 0.5, (dy / s).rem_euclid(1.0) - 0.5);
                 (fx * fx + fy * fy).sqrt() / std::f32::consts::FRAC_1_SQRT_2
@@ -134,7 +177,7 @@ impl Pattern {
             10 => {
                 let (sn, cs) = (sin_turns(self.turn), sin_turns(self.turn + 0.25));
                 let across = dx * cs + dy * sn;
-                (across / s).rem_euclid(1.0)
+                (across / s - self.phase).rem_euclid(1.0)
             }
             11 | 13 => {
                 // Bubbles (or small Pointalize dots): round holes opening at random moments.
@@ -166,12 +209,17 @@ impl Pattern {
     }
 }
 
-pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
+pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
     }
-    let pr = progress(p.f("progress"));
+    let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
+    let num = |id: &str, d: f64, lo: f64, hi: f64| fin(p.f(id), d).clamp(lo, hi) as f32;
+    let mut pr = progress(p.f("progress"));
+    if p.e("transition") == 1 {
+        pr = 1.0 - pr;
+    }
     if w == 0 || h == 0 || pr <= 0.0 {
         return Ok(());
     }
@@ -179,47 +227,106 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         frame.pixels.fill([0.0; 4]);
         return Ok(());
     }
-    let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
     let sc = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale as f32 } else { 1.0 };
     let c = p.point("center", [w as f64, h as f64]);
     let seed = fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32;
-    let pat = Pattern {
+    let mut pat = Pattern {
         kind: p.e("pattern").min(PATTERNS.len() - 1),
         c: [c[0] as f32, c[1] as f32],
         turn: (fin(p.f("angle"), 0.0) / 360.0) as f32,
         size: (fin(p.f("size"), 120.0).max(2.0) as f32 * sc).max(1.0),
         seed,
         noise: Gradient::new(seed),
+        aspect: num("aspect", 100.0, 10.0, 1000.0) / 100.0,
+        phase: ((fin(time, 0.0) * f64::from(num("patternSpeed", 0.0, -20.0, 20.0))) % 4096.0) as f32,
+        warped: false,
     };
+    pat.warped = pat.aspect != 1.0 || pat.phase != 0.0 || (pat.turn != 0.0 && !matches!(pat.kind, 0..=2 | 10));
     let soft = (fin(p.f("softness"), 5.0).clamp(0.0, 100.0) / 100.0) as f32;
     let edge = (fin(p.f("edgeWidth"), 0.0).clamp(0.0, 50.0) / 100.0) as f32;
     let ec = p.color("edgeColor");
-    let th = threshold(pr, soft / 2.0 + edge);
+    let reversed = p.e("order") == 1;
+    let gradient = num("gradient", 0.0, 0.0, 1000.0) / 100.0;
+    let ramp = (fin(p.f("gradientAngle"), 90.0) % 360.0).to_radians();
+    let ramp = [ramp.sin() as f32, -ramp.cos() as f32];
+    let span = (ramp[0].abs() * w as f32 + ramp[1].abs() * h as f32).max(1.0);
+    let (cx0, cy0) = (w as f32 / 2.0, h as f32 / 2.0);
+    let opacity = num("edgeOpacity", 100.0, 0.0, 100.0) / 100.0;
+    let shift = num("edgeShift", 0.0, -50.0, 50.0) / 100.0;
+    let glow = num("glow", 0.0, 0.0, 1000.0) / 100.0;
+    let halo = if glow > 0.0 { num("glowWidth", 10.0, 0.5, 100.0) / 100.0 } else { 0.0 };
+    let gc = p.color("glowColor").map(|v| if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 });
+    let rag = num("grunge", 0.0, 0.0, 100.0) / 100.0;
+    let rough = (rag > 0.0).then(|| {
+        let size = (num("grungeSize", 40.0, 2.0, 8000.0) * sc).max(2.0);
+        let noise = Gradient::new(seed ^ 0x6a7);
+        majestic_core::fill::coarse_field(w, h, majestic_core::fill::grid_step(size / 4.0), |x, y| {
+            [(noise.fbm(x / size, y / size, 0.0, 3.0, 0.6) * 2.0).clamp(-1.0, 1.0), 0.0, 0.0, 0.0]
+        })
+    });
+    // The threshold reaches past everything drawn, so both ends stay exact.
+    let decor = if edge > 0.0 { edge + shift.abs() } else { 0.0 };
+    let decor = if halo > 0.0 { decor.max(halo + shift.abs()) } else { decor };
+    let extras = reversed || gradient > 0.0 || rag > 0.0 || opacity != 1.0 || shift != 0.0 || glow > 0.0;
+    let th = threshold(pr, soft / 2.0 + decor + rag);
     // Blobs, Plasma and Flux are smooth: their reveal values come from a coarse grid.
     let smooth = matches!(pat.kind, 6 | 7 | 12);
     let field = smooth.then(|| {
         majestic_core::fill::coarse_field(w, h, majestic_core::fill::grid_step(pat.size / 4.0), |x, y| [pat.reveal([x, y]), 0.0, 0.0, 0.0])
     });
-    majestic_core::par::rows(frame.pixels, w, |y0, band| {
-        for (i, px) in band.iter_mut().enumerate() {
-            let pt = [(i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5];
-            let sv = match &field {
-                Some(f) => f.get(y0 * w + i).map_or(0.0, |v| v[0]),
-                None => pat.reveal(pt),
-            };
-            let d = sv - th;
-            let k = keep(d, soft);
-            let mut o = px.map(|v| v * k);
-            if edge > 0.0 {
-                // A line of Edge Color just inside the edge.
-                let g = bump((d - edge * 0.5) / (edge * 0.5).max(1e-4)) * k;
-                for c in 0..3 {
-                    o[c] += (ec[c] * o[3] - o[c]) * g;
+    // The loop is built twice, so the plain wipe pays nothing for the extra controls.
+    macro_rules! wipe_rows {
+        ($extra:literal) => {
+            majestic_core::par::rows(frame.pixels, w, |y0, band| {
+                for (i, px) in band.iter_mut().enumerate() {
+                    let pt = [(i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5];
+                    let sv = match &field {
+                        Some(f) => f.get(y0 * w + i).map_or(0.0, |v| v[0]),
+                        None => pat.reveal(pt),
+                    };
+                    let mut sv = if $extra && reversed { 1.0 - sv } else { sv };
+                    if $extra && gradient > 0.0 {
+                        let along = ((pt[0] - cx0) * ramp[0] + (pt[1] - cy0) * ramp[1]) / span + 0.5;
+                        sv = (sv + gradient * along) / (1.0 + gradient);
+                    }
+                    if let (true, Some(f)) = ($extra, &rough) {
+                        sv += rag * f.get(y0 * w + i).map_or(0.0, |v| v[0]);
+                    }
+                    let d = sv - th;
+                    let k = keep(d, soft);
+                    let mut o = px.map(|v| v * k);
+                    if edge > 0.0 {
+                        // A line of Edge Color just inside the edge (or Edge Shift away from it).
+                        let g = bump((d - shift - edge * 0.5) / (edge * 0.5).max(1e-4)) * if $extra { opacity * 1.0 } else { k };
+                        if !$extra {
+                            for c in 0..3 {
+                                o[c] += (ec[c] * o[3] - o[c]) * g;
+                            }
+                        } else if g > 0.0 {
+                            let a = px[3] * keep(d - shift, soft);
+                            for c in 0..3 {
+                                o[c] += (ec[c] * a - o[c]) * g;
+                            }
+                            o[3] += (a - o[3]) * g;
+                        }
+                    }
+                    if $extra && halo > 0.0 {
+                        let g = bump((d - shift) / halo) * glow * px[3];
+                        if g > 0.0 {
+                            let l = [gc[0] * g, gc[1] * g, gc[2] * g];
+                            o = blend(o, [l[0], l[1], l[2], light_alpha(l)], Blend::Add);
+                        }
+                    }
+                    *px = o;
                 }
-            }
-            *px = o;
-        }
-    });
+            });
+        };
+    }
+    if extras {
+        wipe_rows!(true);
+    } else {
+        wipe_rows!(false);
+    }
     Ok(())
 }
 

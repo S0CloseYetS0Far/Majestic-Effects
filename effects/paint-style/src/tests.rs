@@ -17,7 +17,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_PaintStyle");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 10 + 2 * 4);
+    assert_eq!(flat_len(PARAMS), 46);
 }
 
 #[test]
@@ -90,4 +90,56 @@ fn brush_strokes_paint_and_outlines_thicken() {
     let thin = go(&[("mode", &[1.0])]);
     let thick = go(&[("mode", &[1.0]), ("outline", &[2.0])]);
     assert!(ink(&thick) > ink(&thin), "{} vs {}", ink(&thick), ink(&thin));
+}
+
+#[test]
+fn newer_controls_change_their_styles() {
+    let card = test_card(false);
+    let differs = |mode: f64, id: &str, v: f64| {
+        let base = run(&card, &[("mode", &[mode])]);
+        let o = run(&card, &[("mode", &[mode]), (id, &[v])]);
+        assert!(o.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
+        assert_ne!(o, base, "{} {id}", MODES[mode as usize]);
+    };
+    for mode in [0.0, 1.0, 5.0, 6.0, 7.0] {
+        differs(mode, "sharpen", 200.0);
+    }
+    for mode in [4.0, 5.0, 6.0] {
+        differs(mode, "seed", 7.0);
+    }
+    differs(1.0, "outlineStrength", 0.0);
+    differs(1.0, "bandPhase", 40.0);
+    differs(1.0, "bandSoftness", 80.0);
+    differs(2.0, "hatchFirst", 60.0);
+    differs(2.0, "lineWeight", 250.0);
+    differs(2.0, "lineShift", 0.5);
+    differs(3.0, "wave", 0.0);
+    differs(3.0, "waveLength", 2.0);
+    for mode in [2.0, 3.0, 4.0] {
+        differs(mode, "sourceColor", 100.0);
+        differs(mode, "sourcePaper", 100.0);
+        differs(mode, "inkOutlines", 100.0);
+    }
+    // Tint Darks and Lights: both red gives a red picture.
+    let red = run(&card, &[("tintDarks", &[1.0, 0.0, 0.0, 1.0]), ("tintLights", &[1.0, 0.0, 0.0, 1.0])]);
+    assert!(red.data.iter().all(|p| (p[0] - p[3]).abs() < 1e-5 && p[1] == 0.0));
+}
+
+#[test]
+fn jitter_frames_redraws_every_so_often() {
+    let card = test_card(false);
+    let at = |t: f64| {
+        let flat = with(PARAMS, [card.width as f64, card.height as f64], &[("mode", &[6.0]), ("jitterFrames", &[4.0])]);
+        let mut o = card.clone();
+        render(&mut Frame { width: o.width, height: o.height, pixels: &mut o.data, scale: 1.0 }, &Params::new(PARAMS, &flat), t).unwrap();
+        o
+    };
+    assert_eq!(at(0.0), at(3.0 / 24.0));
+    assert_ne!(at(0.0), at(4.0 / 24.0));
+    // Tiny frames and every style.
+    for mode in 0..MODES.len() {
+        for (w, h) in [(1, 1), (2, 7)] {
+            run(&Image { width: w, height: h, data: vec![[0.5; 4]; w * h] }, &[("mode", &[mode as f64]), ("sharpen", &[100.0]), ("outline", &[20.0])]);
+        }
+    }
 }

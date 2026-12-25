@@ -7,7 +7,10 @@
 //! *Shape* tapers the width: **Smooth** (round both ends), **Spear** (a point in front),
 //! **Forward** (widest in front) or **Backward** (widest behind); *Fade Front* / *Fade Back*
 //! dim the ends. *Breakup* breaks it into drifting pulses; *Atmosphere* adds hazy light around
-//! it, as if fired through dust. *Combine*: Screen or Add over the layer, or the beam alone.
+//! it, as if fired through dust. *Shift* moves the whole path, *Core Softness* goes from a
+//! hard-edged core to a hazy one, *Perspective* widens the bolt towards *Stop* (or, negative,
+//! towards *Start*), and *Travel Speed* (% of the path per second) fires it along by itself.
+//! *Combine*: Screen or Add over the layer, or the beam alone.
 //!
 //! Only the pixels within the glow's reach of the bolt are visited.
 
@@ -22,12 +25,13 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use majestic_core::noise::Gradient;
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, point, popup, slider};
+use majestic_core::finish::{LIGHT};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, point, popup, slider, join};
 use majestic_core::{Error, Frame, MAX_PIXELS, fast, par};
 
 pub const SHAPES: &[&str] = &["Smooth", "Spear", "Forward", "Backward"];
 
-pub const PARAMS: &[ParamDef] = &[
+const OWN: &[ParamDef] = &[
     point("start", "Start", [0.15, 0.8]),
     point("stop", "Stop", [0.85, 0.2]),
     slider("position", "Position %", 50.0, -200.0, 300.0, -50.0, 150.0, 1),
@@ -45,8 +49,19 @@ pub const PARAMS: &[ParamDef] = &[
     slider("atmosphere", "Atmosphere %", 0.0, 0.0, 200.0, 0.0, 100.0, 0),
     slider("speed", "Noise Speed", 1.0, 0.0, 50.0, 0.0, 5.0, 2),
     slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
-    popup("combine", "Combine", &["Screen", "Add", "Beam Only"], 0),
+    popup("combine", "Combine", &["Screen", "Add", "Beam Only", "Difference", "Overlay", "Multiply"], 0),
 ];
+// 1.22.0, after the shared controls (their place in saved projects).
+const MORE: &[ParamDef] = &[
+    point("shift", "Shift", [0.5, 0.5]),
+    slider("softness", "Core Softness %", 100.0, 5.0, 400.0, 20.0, 200.0, 0),
+    slider("perspective", "Perspective %", 0.0, -100.0, 100.0, -100.0, 100.0, 0),
+    slider("travel", "Travel Speed %", 0.0, -2000.0, 2000.0, -200.0, 200.0, 1),
+];
+// The shared light controls without their atmosphere: the beam has its own (same ids).
+const LIGHT_A: &[ParamDef] = LIGHT.split_at(4).0;
+const LIGHT_B: &[ParamDef] = LIGHT.split_at(9).1;
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + LIGHT_A.len() + LIGHT_B.len() + MORE.len() }>(&[OWN, LIGHT_A, LIGHT_B, MORE]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.laserbeam",
@@ -72,6 +87,13 @@ pub fn taper(shape: usize, u: f32) -> f32 {
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    // Keep the beam's own Atmosphere from also hazing the shared way.
+    let atmosphere = p.f("atmosphere");
+    let flat = p.flat_with("atmosphere", 0.0);
+    majestic_core::finish::light(frame, &p.with_flat(&flat), time, PARAMS, |f, q, t| draw(f, q, t, atmosphere))
+}
+
+fn draw(frame: &mut Frame, p: &Params, time: f64, atmosphere: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
@@ -91,9 +113,19 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     if !a.iter().chain(&b).all(|v| v.is_finite()) {
         return Ok(());
     }
-    // The visible part of the path, in path fractions.
-    let pos = (fin(p.f("position"), 50.0) / 100.0) as f32;
+    // Shift moves both ends by its distance from the middle of the frame.
+    let moved = p.point("shift", size);
+    let off = [0, 1].map(|i| if moved[i].is_finite() { moved[i] - size[i] * 0.5 } else { 0.0 });
+    let (a, b) = ([a[0] + off[0], a[1] + off[1]], [b[0] + off[0], b[1] + off[1]]);
+    // The visible part of the path, in path fractions. Travel Speed wraps round once the bolt
+    // has left the far end.
     let len = pct("length", 40.0, 200.0);
+    let mut pos = (fin(p.f("position"), 50.0) / 100.0) as f32;
+    let travel = fin(p.f("travel"), 0.0).clamp(-2000.0, 2000.0) / 100.0;
+    if travel != 0.0 {
+        let lap = f64::from(1.0 + len);
+        pos = ((f64::from(pos + len / 2.0) + fin(time, 0.0) * travel).rem_euclid(lap)) as f32 - len / 2.0;
+    }
     let (t0, t1) = ((pos - len / 2.0).max(0.0), (pos + len / 2.0).min(1.0));
     if !(t1 > t0) {
         return Ok(());
@@ -117,11 +149,13 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let shape = p.e("shape").min(SHAPES.len() - 1);
     let (ff, fb) = (pct("fadeFront", 0.0, 100.0), pct("fadeBack", 30.0, 100.0));
     let breakup = pct("breakup", 0.0, 100.0);
-    let atmos = pct("atmosphere", 0.0, 200.0);
+    let atmos = (fin(atmosphere, 0.0).clamp(0.0, 200.0) / 100.0) as f32;
     let z = (fin(time, 0.0) * fin(p.f("speed"), 1.0)) as f32;
     let noise = Gradient::new(fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32);
+    let soft = pct("softness", 100.0, 400.0).max(0.05);
+    let persp = (fin(p.f("perspective"), 0.0).clamp(-100.0, 100.0) / 100.0) as f32 * 0.9;
     // How far the light reaches from the bolt's line.
-    let reach = width * glow * (5.0 + atmos * 4.0);
+    let reach = width * glow * (5.0 + atmos * 4.0) * (1.0 + persp.abs()) * soft.max(1.0);
     let (minx, maxx) = (p0x.min(p0x + ux * seg) - reach, p0x.max(p0x + ux * seg) + reach);
     let (miny, maxy) = (p0y.min(p0y + uy * seg) - reach, p0y.max(p0y + uy * seg) + reach);
     let x0 = minx.floor().clamp(0.0, w as f32) as usize;
@@ -145,7 +179,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let out = if along < 0.0 { -along } else if along > seg { along - seg } else { 0.0 };
             let d = (across * across + out * out).sqrt();
             let u = u0 + (u1 - u0) * t;
-            let wid = width * taper(shape, u) + 0.35;
+            let near = 1.0 + persp * (2.0 * (t0 + (t1 - t0) * t) - 1.0);
+            let wid = width * near * taper(shape, u) + 0.35;
             let mut fade = 1.0;
             if fb > 0.0 {
                 fade *= fast::clamp(u / fb, 0.0, 1.0);
@@ -161,7 +196,9 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 continue;
             }
             let c = d / wid;
-            let k_core = (-c * c * 2.0).exp() * core_k;
+            // Softness bends the core's edge: under 100 % flat then sharp, over it hazy.
+            let c2 = if soft == 1.0 { c * c } else { (c * c).powf(1.0 / soft) };
+            let k_core = (-c2 * 2.0).exp() * core_k;
             let g = d / (wid * glow);
             let mut k_edge = (-g * 2.0).exp() * edge_k;
             if atmos > 0.0 && d < reach {
@@ -211,7 +248,7 @@ mod tests {
         validate(&DEF).unwrap();
         let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
         assert_eq!(v["name"], "M_LaserBeam");
-        assert_eq!(flat_len(PARAMS), 4 + 8 + 14);
+        assert_eq!(flat_len(PARAMS), flat_len(OWN) + flat_len(LIGHT) - 5 + flat_len(MORE));
     }
 
     #[test]
@@ -225,6 +262,35 @@ mod tests {
         assert!(at(&later, 170, 20) > 0.5 && at(&later, 80, 20) < 0.05);
         // Fully off the path: nothing.
         assert!(run(&[("position", &[200.0])]).data.iter().all(|p| p[3] == 0.0));
+    }
+
+    #[test]
+    fn shift_softness_perspective_and_travel() {
+        let base: &[(&str, &[f64])] = &[("fadeBack", &[0.0]), ("shape", &[0.0]), ("length", &[100.0])];
+        let go = |set: &[(&str, &[f64])]| run(&[base, set].concat());
+        let plain = go(&[]);
+        let shifted = go(&[("shift", &[100.0, 30.0])]);
+        assert!(at(&shifted, 100, 30) > 0.5 && at(&plain, 100, 30) < at(&plain, 100, 20) * 0.5);
+        // A harder core is flatter across, a softer one spreads.
+        let soft = go(&[("softness", &[400.0])]);
+        let hard = go(&[("softness", &[25.0])]);
+        assert!(at(&soft, 100, 32) > at(&hard, 100, 32), "{} {}", at(&soft, 100, 32), at(&hard, 100, 32));
+        let near = go(&[("perspective", &[100.0])]);
+        assert!(at(&near, 180, 28) > at(&near, 20, 28) * 1.5);
+        // Travel moves it along by itself (the test renders at 0.3 s).
+        let fired = run(&[("fadeBack", &[0.0]), ("travel", &[100.0])]);
+        assert!(at(&fired, 170, 20) > 0.5, "{}", at(&fired, 170, 20));
+    }
+
+    #[test]
+    fn atmosphere_and_shared_light_controls_work_together() {
+        let go = |set: &[(&str, &[f64])]| run(set);
+        let hazy = go(&[("atmosphere", &[100.0])]);
+        assert_ne!(hazy, go(&[]));
+        // With a shared control in use, the beam's haze is the same, not doubled.
+        let turned = go(&[("atmosphere", &[100.0]), ("affectAlpha", &[99.0])]);
+        assert!((at(&turned, 110, 26) - at(&hazy, 110, 26)).abs() < 0.02);
+        assert_ne!(go(&[("combine", &[5.0])]), go(&[]));
     }
 
     #[test]

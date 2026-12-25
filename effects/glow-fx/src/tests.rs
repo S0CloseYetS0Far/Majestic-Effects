@@ -31,12 +31,12 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_GlowFX");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 15 + 4 * 3);
+    assert_eq!((PARAMS.len(), flat_len(PARAMS)), (46, 58));
 }
 
 #[test]
 fn rainbow_is_red_near_and_blue_far() {
-    let out = run(&light(0.0), &[("radius", &[90.0])], 0.0);
+    let out = run(&light(0.0), &[("radius", &[90.0]), ("rings", &[1.0])], 0.0);
     let row: Vec<[f32; 4]> = (100..200).step_by(5).map(|x| at(&out, x, 100)).collect();
     let near = at(&out, 106, 100);
     let far = at(&out, 120, 100);
@@ -108,4 +108,30 @@ fn aura_ultra_and_halation() {
     let e = at(&hl, 107, 100);
     assert!(e[0] > e[2] * 3.0 && e[0] > 0.01, "{e:?}");
     assert!((at(&hl, 100, 100)[0] - 1.0).abs() < 1e-3);
+}
+
+#[test]
+fn color_rings_repeat_the_spectrum_and_move_with_their_speed() {
+    // Red turning into blue and back, going outwards: count the changes.
+    let changes = |rings: f64| {
+        let out = run(&light(0.0), &[("radius", &[90.0]), ("rings", &[rings]), ("output", &[1.0])], 0.0);
+        let signs: Vec<bool> = (106..150).map(|x| at(&out, x, 100)).map(|q| q[0] > q[2]).collect();
+        signs.windows(2).filter(|w| w[0] != w[1]).count()
+    };
+    assert!(changes(8.0) > changes(1.0) + 2, "{} {}", changes(8.0), changes(1.0));
+    let speed: &[(&str, &[f64])] = &[("ringSpeed", &[0.5])];
+    assert!(run(&light(0.0), speed, 0.0) != run(&light(0.0), speed, 0.7));
+}
+
+#[test]
+fn colour_widths_falloff_darkness_and_noise_amount_work() {
+    let base: &[(&str, &[f64])] = &[("mode", &[5.0]), ("output", &[1.0]), ("radius", &[60.0])];
+    let go = |set: &[(&str, &[f64])]| run(&light(0.0), &[base, set].concat(), 0.0);
+    assert!(go(&[("widthBlue", &[300.0])]) != go(&[]));
+    for (mode, id, v) in [(7.0, "glowFalloff", 90.0), (4.0, "darkness", 0.0), (3.0, "noiseAmp", 0.0), (6.0, "phaseRed", 0.7)] {
+        let img = light(0.5);
+        let a = run(&img, &[("mode", &[mode])], 0.0);
+        let b = run(&img, &[("mode", &[mode]), (id, &[v])], 0.0);
+        assert!(a != b, "{id}");
+    }
 }

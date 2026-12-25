@@ -20,7 +20,8 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Grid");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 9 + 2 + 4);
+    // The original 15 values, then 7 newer controls.
+    assert_eq!(flat_len(PARAMS), 15 + 7);
 }
 
 #[test]
@@ -46,4 +47,47 @@ fn grid_only_is_transparent_between_lines_and_opacity_zero_does_nothing() {
     let o = run(&black(), &[("output", &[1.0]), ("origin", &[0.0, 0.0])]);
     assert_eq!(o.data[50 * 100 + 30][3], 0.0);
     assert_eq!(run(&black(), &[("opacity", &[0.0])]), black());
+}
+
+#[test]
+fn line_weights_major_lines_and_exclusion() {
+    let img = Image { width: 100, height: 100, data: vec![[1.0, 1.0, 1.0, 1.0]; 10_000] };
+    let set: &[(&str, &[f64])] = &[("spacingX", &[20.0]), ("spacingY", &[20.0]), ("origin", &[0.0, 0.0]), ("width", &[2.0])];
+    let empty = Image::new(100, 100);
+    let go = |extra: &[(&str, &[f64])]| run(&empty, &[set, extra].concat());
+    let a = |o: &Image, x: usize, y: usize| o.data[y * 100 + x][3];
+    assert_eq!(a(&go(&[("vWidth", &[0.0])]), 20, 10), 0.0);
+    assert!(a(&go(&[("vWidth", &[0.0])]), 10, 20) > 0.5);
+    assert_eq!(a(&go(&[("hWidth", &[0.0])]), 10, 20), 0.0);
+    let major = go(&[("majorEvery", &[2.0]), ("majorWidth", &[400.0])]);
+    assert!(a(&major, 42, 10) > 0.5 && a(&major, 22, 10) == 0.0, "every second line is thick");
+    let out = run(&img, &[set, &[("output", &[2.0][..])]].concat());
+    assert!(out.data[10 * 100 + 20][0] < 0.6 && out.data[10 * 100 + 10][0] == 1.0, "white lines on white invert");
+}
+
+#[test]
+fn tilt_and_swing_put_the_grid_in_perspective() {
+    let empty = Image::new(200, 200);
+    let set: &[(&str, &[f64])] = &[("style", &[3.0]), ("spacingX", &[20.0]), ("spacingY", &[20.0])];
+    let flat = run(&empty, set);
+    for id in ["tilt", "swing"] {
+        let lean = run(&empty, &[set, &[(id, &[50.0][..])]].concat());
+        assert_ne!(lean, flat, "{id}");
+    }
+    // Tilted back, the cells above the origin and below it differ in size: count the changes
+    // along the middle column in each half.
+    let lean = run(&empty, &[set, &[("tilt", &[60.0][..])]].concat());
+    let changes = |from: usize| (from..from + 60).filter(|&y| (lean.data[y * 200 + 110][3] > 0.5) != (lean.data[(y + 1) * 200 + 110][3] > 0.5)).count();
+    assert_ne!(changes(20), changes(119));
+}
+
+#[test]
+fn hostile_values_do_not_panic() {
+    for d in PARAMS {
+        for v in [f64::NAN, 1e300, -1e300] {
+            let n = majestic_core::params::flat_len(std::slice::from_ref(d));
+            let small = Image { width: 7, height: 5, data: vec![[0.5, 0.5, 0.5, 1.0]; 35] };
+            run(&small, &[(d.id, &[v, v, v, v][..n])]);
+        }
+    }
 }

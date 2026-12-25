@@ -525,3 +525,21 @@ fn dump_every_frame_strip() {
     out.extend_from_slice(&strip);
     std::fs::write(format!("{dir}/glitch_strip.ppm"), out).unwrap();
 }
+
+#[test]
+fn slices_knock_strips_sideways_on_every_frame() {
+    let off: Vec<(&str, &[f64])> = vec![("slide", &[0.0]), ("scale", &[0.0]), ("blur", &[0.0]), ("color", &[0.0]), ("light", &[0.0])];
+    let mut set = off.clone();
+    set.extend_from_slice(&[("everyFrame", &[1.0]), ("slices", &[1.0]), ("sliceHeight", &[4.0]), ("sliceShare", &[60.0]), ("sliceShift", &[20.0]), ("sliceSplit", &[0.0])]);
+    let mut last = None;
+    for i in 0..8 {
+        let t = i as f64 / 30.0;
+        let (out, _) = run_at(t, &set);
+        let still = picture((t * 120.0) as f32);
+        // Some rows move, whole rows at a time, and some stay.
+        let moved: Vec<bool> = (0..H).map(|y| out.data[y * W..(y + 1) * W] != still.data[y * W..(y + 1) * W]).collect();
+        assert!(moved.iter().any(|m| *m) && moved.iter().any(|m| !*m), "{i}: {moved:?}");
+        assert_ne!(last, Some(moved.clone()), "{i}");
+        last = Some(moved);
+    }
+}

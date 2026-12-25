@@ -34,6 +34,16 @@
 //! the restless, overlapping bubbling of water or heat. **Chroma Spread** (any style) moves red
 //! (1 + spread)× and blue (1 − spread)× as far as green, so the warp splits colour at its edges.
 //!
+//! **Shape.** *Size X* stretches the noise cells sideways; *Flow Speed* slides the whole field.
+//!
+//! **Color Smear** (style): no noise; *Smear Steps* copies of the picture from the *From*
+//! transform to the picture transform, tinted *Color 1* → *2* → *3* along the way: colour
+//! fringes that grow away from the centre.
+//!
+//! **Adjustments** (see [`adjust`]): amount per axis and per colour, a turn of the warp's
+//! direction and a zoom, turn and shift of the picture that is read. *Edges* can tile or
+//! reflect the picture.
+//!
 //! ## Bounds
 //!
 //! The warp moves pixels within the layer's buffer. On footage that fills the frame, use
@@ -52,13 +62,18 @@
 
 use majestic_core::noise::Gradient;
 use majestic_core::params::{
-    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider,
+    self, AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, point, popup,
+    slider,
 };
-use majestic_core::sample::{Edge, Padded};
-use majestic_core::{Error, Frame, MAX_PIXELS};
+use majestic_core::sample::Padded;
+use majestic_core::{Error, Frame, MAX_PIXELS, Px};
 
-pub const PARAMS: &[ParamDef] = &[
-    popup("style", "Warp Style", &["Turbulent", "Swirling", "Double Bubble"], 0),
+use majestic_core::adjust::{self, Adjust};
+
+pub const PARAMS: &[ParamDef] = &params::join::<{ OWN.len() + adjust::ADJUST.len() + MORE.len() }>(&[OWN, adjust::ADJUST, MORE]);
+
+const OWN: &[ParamDef] = &[
+    popup("style", "Warp Style", &["Turbulent", "Swirling", "Double Bubble", "Color Smear"], 0),
     // Layer pixels: a typical peak displacement.
     slider("amount", "Amount", 25.0, 0.0, 2000.0, 0.0, 200.0, 1),
     // Layer pixels: the largest octave's cell size.
@@ -70,11 +85,29 @@ pub const PARAMS: &[ParamDef] = &[
     slider("speed", "Evolution Speed", 0.3, -20.0, 20.0, -2.0, 2.0, 2),
     point("offset", "Offset", [0.0, 0.0]),
     slider("seed", "Random Seed", 0.0, 0.0, 100_000.0, 0.0, 1000.0, 0),
-    popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels"], 0),
+    popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels", "Tile", "Reflect"], 3),
     // 1.20.0
     slider("drift", "Drift (Double Bubble)", 40.0, -5000.0, 5000.0, -300.0, 300.0, 1),
     slider("balance", "Balance % (Double Bubble)", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("chroma", "Chroma Spread %", 0.0, 0.0, 100.0, 0.0, 50.0, 1),
+];
+
+/// Added after [`adjust::ADJUST`].
+const MORE: &[ParamDef] = &[
+    slider("sizeX", "Size X %", 100.0, 1.0, 10_000.0, 10.0, 400.0, 0),
+    slider("flowX", "Flow Speed X", 0.0, -10_000.0, 10_000.0, -500.0, 500.0, 1),
+    slider("flowY", "Flow Speed Y", 0.0, -10_000.0, 10_000.0, -500.0, 500.0, 1),
+    slider("sizeB", "Second Size % (Double Bubble)", 100.0, 5.0, 2000.0, 10.0, 400.0, 0),
+    // Color Smear: copies of the picture from one transform (From) to the picture transform.
+    slider("smearSteps", "Smear Steps", 15.0, 3.0, 100.0, 3.0, 40.0, 0),
+    slider("smearAmount", "Smear Amount %", 50.0, 0.0, 400.0, 0.0, 100.0, 0),
+    slider("fromZoom", "Smear From Zoom %", 118.0, 1.0, 10_000.0, 50.0, 200.0, 1),
+    angle("fromRotate", "Smear From Rotate", 0.0),
+    slider("fromShiftX", "Smear From Shift X", 0.0, -100_000.0, 100_000.0, -500.0, 500.0, 1),
+    slider("fromShiftY", "Smear From Shift Y", 0.0, -100_000.0, 100_000.0, -500.0, 500.0, 1),
+    color("color1", "Smear Color 1", [1.0, 0.0, 0.0, 1.0]),
+    color("color2", "Smear Color 2", [0.0, 1.0, 0.0, 1.0]),
+    color("color3", "Smear Color 3", [0.0, 0.0, 1.0, 1.0]),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -333,25 +366,47 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
     }
-    let amount = p.f("amount") * frame.scale;
-    if !(amount.is_finite() && amount > 0.0) || w == 0 || h == 0 {
+    if w == 0 || h == 0 {
         return Ok(());
     }
-    let f = field(p, frame.scale, time);
+    if p.e("style") == 3 {
+        smear(frame, p);
+        return Ok(());
+    }
+    let edges = p.e("edges");
+    let adj = Adjust::new(p, w, h, frame.scale, edges);
+    let mut amount = p.f("amount") * frame.scale;
+    if !(amount.is_finite() && amount > 0.0) {
+        if !adj.moves_picture() {
+            return Ok(());
+        }
+        amount = 0.0;
+    }
+    let mut f = field(p, frame.scale, time);
+    let finite = |id: &str, fb: f64| {
+        let v = p.f(id);
+        if v.is_finite() { v } else { fb }
+    };
+    // The field slides across the picture.
+    let t = if time.is_finite() { time } else { 0.0 };
+    f.offset[0] += finite("flowX", 0.0).clamp(-10_000.0, 10_000.0) * frame.scale * t;
+    f.offset[1] += finite("flowY", 0.0).clamp(-10_000.0, 10_000.0) * frame.scale * t;
     if !(f.z.is_finite() && f.offset.iter().all(|v| v.is_finite())) {
         return Ok(());
     }
     let seed = p.f("seed").round() as u32;
-    let mut d = displacement(&f, w, h, seed);
+    let stretch = finite("sizeX", 100.0).clamp(1.0, 10_000.0) / 100.0;
+    let mut d = stretched(&f, w, h, seed, stretch);
     if p.e("style") == 2 {
         // Two fields drifting past each other.
         let drift = p.f("drift") * frame.scale * time;
         let bal = (p.f("balance") / 100.0).clamp(0.0, 1.0) as f32;
         let bal = if bal.is_finite() { bal } else { 0.5 };
+        let size_b = finite("sizeB", 100.0).clamp(5.0, 2000.0) / 100.0;
         let fa = Field { offset: [f.offset[0] + drift, f.offset[1]], ..f };
-        let fb = Field { offset: [f.offset[0] - drift, f.offset[1] + f.size * 0.37], ..f };
-        let da = displacement(&fa, w, h, seed);
-        let db = displacement(&fb, w, h, seed.wrapping_add(0x9e37));
+        let fb = Field { offset: [f.offset[0] - drift, f.offset[1] + f.size * 0.37], size: f.size * size_b, ..f };
+        let da = stretched(&fa, w, h, seed, stretch);
+        let db = stretched(&fb, w, h, seed.wrapping_add(0x9e37), stretch);
         majestic_core::par::each(&mut d, |i, o| {
             let (x, y) = (da[i], db[i]);
             let (ka, kb) = (bal * 2.0_f32.sqrt(), (1.0 - bal) * 2.0_f32.sqrt());
@@ -360,13 +415,11 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     }
     let chroma = (p.f("chroma") / 100.0).clamp(0.0, 1.0) as f32;
     let chroma = if chroma.is_finite() { chroma } else { 0.0 };
-    let edge = if p.e("edges") == 1 {
-        Edge::Repeat
-    } else {
-        Edge::Transparent
-    };
-    let src = Padded::of(w, h, frame.pixels, edge);
+    let src = Padded::of(w, h, frame.pixels, Adjust::edge(edges));
     let a = amount as f32;
+    let plain = adj.plain() && chroma == 0.0;
+    let wraps = edges >= 2;
+    let spread = [1.0 + chroma, 1.0, 1.0 - chroma];
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (y, row) in band
             .chunks_exact_mut(w)
@@ -379,20 +432,98 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let yc = y as f32 + 0.5;
             let mut xc = 0.5f32;
             for (o, dd) in row.iter_mut().zip(drow) {
-                if chroma > 0.0 {
-                    let (ar, ab) = (a * (1.0 + chroma), a * (1.0 - chroma));
-                    let r = src.at(xc + dd[0] * ar, yc + dd[1] * ar);
-                    let g = src.at(xc + dd[0] * a, yc + dd[1] * a);
-                    let b = src.at(xc + dd[0] * ab, yc + dd[1] * ab);
-                    *o = [r[0], g[1], b[2], (r[3] + g[3] + b[3]) / 3.0];
+                if plain {
+                    let mut q = [xc + dd[0] * a, yc + dd[1] * a];
+                    if wraps {
+                        q = adj.fold(q);
+                    }
+                    *o = src.at(q[0], q[1]);
                 } else {
-                    *o = src.at(xc + dd[0] * a, yc + dd[1] * a);
+                    *o = adj.sample(&src, [xc, yc], [dd[0] * a, dd[1] * a], spread);
                 }
                 xc += 1.0;
             }
         }
     });
     Ok(())
+}
+
+/// [`displacement`] with the noise cells `stretch` times as wide as they are high.
+fn stretched(f: &Field, w: usize, h: usize, seed: u32, stretch: f64) -> Vec<[f32; 2]> {
+    if stretch == 1.0 {
+        return displacement(f, w, h, seed);
+    }
+    // Computed narrower (or wider), then read back stretched.
+    let nw = ((w as f64 / stretch).ceil() as usize).clamp(2, 4 * w.max(2));
+    let kx = nw as f64 / w as f64;
+    let narrow = Field { offset: [f.offset[0] * kx, f.offset[1]], ..*f };
+    let d = displacement(&narrow, nw, h, seed);
+    let kx = kx as f32;
+    majestic_core::par::map(w * h, |i| {
+        let x = ((i % w) as f32 + 0.5) * kx - 0.5;
+        let x0 = (x.max(0.0) as usize).min(nw - 2);
+        let t = (x - x0 as f32).clamp(0.0, 1.0);
+        let row = i / w * nw + x0;
+        match (d.get(row), d.get(row + 1)) {
+            (Some(a), Some(b)) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t],
+            _ => [0.0; 2],
+        }
+    })
+}
+
+/// Color Smear: *Smear Steps* copies of the picture between the *From* transform and the picture
+/// transform, tinted from *Color 1* through *Color 2* to *Color 3* along the way.
+fn smear(frame: &mut Frame, p: &Params) {
+    let (w, h) = (frame.width, frame.height);
+    let finite = |id: &str, fb: f64| {
+        let v = p.f(id);
+        if v.is_finite() { v } else { fb }
+    };
+    let steps = finite("smearSteps", 15.0).clamp(3.0, 100.0).round() as usize;
+    let amount = (finite("smearAmount", 50.0).clamp(0.0, 400.0) / 100.0) as f32;
+    let edges = p.e("edges");
+    let adj = Adjust::new(p, w, h, frame.scale, edges);
+    let sc = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale } else { 1.0 };
+    let zoom = (finite("fromZoom", 118.0).clamp(1.0, 10_000.0) / 100.0) as f32;
+    let turn = finite("fromRotate", 0.0).clamp(-1e7, 1e7).to_radians() as f32;
+    let shift = [finite("fromShiftX", 0.0), finite("fromShiftY", 0.0)].map(|v| (v.clamp(-1e5, 1e5) * sc) as f32);
+    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+    let colors = ["color1", "color2", "color3"].map(|id| p.color(id));
+    let mut total = [0.0f32; 3];
+    // Each step: zoom, sine, cosine, shift and colour.
+    let poses: Vec<(f32, f32, f32, [f32; 2], [f32; 3])> = (0..steps)
+        .map(|i| {
+            let t = i as f32 / (steps - 1) as f32;
+            let part = (1.0 - t) * amount;
+            let u = t * 2.0;
+            let (a, b, u) = if u <= 1.0 { (colors[0], colors[1], u) } else { (colors[1], colors[2], u - 1.0) };
+            let col = [0, 1, 2].map(|c| (a[c] + (b[c] - a[c]) * u).max(0.0));
+            for c in 0..3 {
+                total[c] += col[c];
+            }
+            let (s, co) = (turn * part).sin_cos();
+            (zoom.powf(part), s, co, [shift[0] * part, shift[1] * part], col)
+        })
+        .collect();
+    let inv = total.map(|v| if v > 1e-6 { 1.0 / v } else { 0.0 });
+    let src = Padded::of(w, h, frame.pixels, Adjust::edge(edges));
+    let k = 1.0 / steps as f32;
+    majestic_core::par::rows(frame.pixels, w, |y0, band| {
+        for (i, o) in band.iter_mut().enumerate() {
+            let (x, y) = ((i % w) as f32 + 0.5 - cx, (y0 + i / w) as f32 + 0.5 - cy);
+            let mut acc: Px = [0.0; 4];
+            for &(z, s, c, d, col) in &poses {
+                let (dx, dy) = (x - d[0], y - d[1]);
+                let q = adj.picture([cx + (dx * c + dy * s) / z, cy + (-dx * s + dy * c) / z]);
+                let v = src.at(q[0], q[1]);
+                for ch in 0..3 {
+                    acc[ch] += v[ch] * col[ch];
+                }
+                acc[3] += v[3];
+            }
+            *o = [acc[0] * inv[0], acc[1] * inv[1], acc[2] * inv[2], acc[3] * k];
+        }
+    });
 }
 
 #[cfg(test)]

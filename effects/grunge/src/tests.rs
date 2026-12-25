@@ -20,7 +20,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Grunge");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 6 + 4 + 2);
+    assert_eq!(flat_len(PARAMS), 6 + 4 + 2 + 11 + 4);
 }
 
 #[test]
@@ -32,4 +32,44 @@ fn dirt_only_darkens_and_edges_are_dirtier() {
     assert_eq!(run(&white(), &[("amount", &[0.0])], 0.0), white());
     assert_eq!(o, run(&white(), &[("scale", &[30.0])], 3.0), "still unless Animate");
     assert_ne!(run(&white(), &[("animate", &[1.0])], 0.0), run(&white(), &[("animate", &[1.0])], 0.5));
+}
+
+#[test]
+fn speck_hair_colour_emboss_blink_shake_and_combine() {
+    let grey = Image { width: 160, height: 90, data: vec![[0.5, 0.5, 0.5, 1.0]; 160 * 90] };
+    let base: [(&str, &[f64]); 4] = [("stains", &[0.0]), ("speckles", &[0.0]), ("scratches", &[0.0]), ("edges", &[0.0])];
+    let go = |extra: &[(&'static str, &[f64])], t: f64| {
+        let mut set = base.to_vec();
+        for e in extra {
+            set.retain(|(a, _)| *a != e.0);
+            set.push(*e);
+        }
+        run(&grey, &set, t)
+    };
+    let dark = |o: &Image| o.data.iter().filter(|p| p[0] < 0.45).count();
+    assert_eq!(go(&[], 0.0), grey);
+    let small = go(&[("speckles", &[20.0])], 0.0);
+    assert_ne!(go(&[("speckles", &[20.0]), ("speckleSize", &[8.0])], 0.0), small);
+    assert!(dark(&go(&[("hairs", &[10.0])], 0.0)) > 50);
+    let scr = |v: f64| {
+        let v = [v];
+        let set: [(&str, &[f64]); 1] = [("scratchOpacity", &v)];
+        let mut s = base.to_vec();
+        s[2] = ("scratches", &[20.0]);
+        s.extend_from_slice(&set);
+        run(&grey, &s, 0.0)
+    };
+    assert_eq!(scr(0.0), grey);
+    let st: (&str, &[f64]) = ("stains", &[100.0]);
+    let plain = go(&[st], 0.0);
+    let green = go(&[st, ("dirt2", &[0.0, 1.0, 0.0, 1.0]), ("dirt2Amount", &[100.0])], 0.0);
+    assert!(green.data.iter().any(|p| p[1] > p[0] + 0.05));
+    assert_ne!(go(&[st, ("blurDirt", &[4.0])], 0.0), plain);
+    assert!(go(&[st, ("emboss", &[200.0])], 0.0).data.iter().any(|p| p[0] > 0.55));
+    assert_ne!(go(&[st, ("blink", &[100.0])], 0.0), go(&[st, ("blink", &[100.0])], 0.5));
+    assert_ne!(go(&[st, ("shake", &[20.0])], 0.0), go(&[st, ("shake", &[20.0])], 0.5));
+    for mode in 1..6 {
+        let m = [f64::from(mode)];
+        assert_ne!(go(&[st, ("combine", &m[..])], 0.0), plain, "{mode}");
+    }
 }

@@ -24,7 +24,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_WipeShapes");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 8 + 1 + 4);
+    assert_eq!(flat_len(PARAMS), 8 + 1 + 4 + 12 + 4);
 }
 
 #[test]
@@ -55,4 +55,41 @@ fn wedge_sweeps_clockwise_from_the_angle() {
 fn edge_line_takes_the_edge_colour() {
     let o = run(&white(), &[("progress", &[40.0]), ("edgeWidth", &[10.0]), ("edgeColor", &[1.0, 0.0, 0.0, 1.0]), ("softness", &[0.0])]);
     assert!(o.data.iter().any(|p| p[3] > 0.9 && p[1] < 0.2), "a red edge somewhere");
+}
+
+#[test]
+fn every_extra_setting_changes_the_wipe_and_keeps_the_ends() {
+    let cases: &[(f64, &str, f64)] = &[
+        (4.0, "angle", 30.0),
+        (4.0, "aspect", 250.0),
+        (4.0, "order", 1.0),
+        (4.0, "gradient", 100.0),
+        (4.0, "grunge", 10.0),
+        (0.0, "patternSpeed", 0.3),
+        (3.0, "patternSpeed", 0.3),
+        (6.0, "patternSpeed", 0.3),
+        (10.0, "patternSpeed", 0.3),
+        (10.0, "edgeOpacity", 30.0),
+        (10.0, "edgeShift", 8.0),
+        (10.0, "glow", 100.0),
+    ];
+    let go = |set: &[(&str, &[f64])]| {
+        let img = white();
+        let flat = with(PARAMS, [img.width as f64, img.height as f64], set);
+        let mut out = img.clone();
+        let mut frame = Frame { width: out.width, height: out.height, pixels: &mut out.data, scale: 1.0 };
+        render(&mut frame, &Params::new(PARAMS, &flat), 1.3).unwrap();
+        out
+    };
+    for &(pattern, id, v) in cases {
+        let (pt, val) = ([pattern], [v]);
+        let base: &[(&str, &[f64])] = &[("pattern", &pt), ("size", &[40.0]), ("edgeWidth", &[5.0]), ("edgeColor", &[1.0, 0.0, 0.0, 1.0]), ("progress", &[50.0])];
+        let set = [base, &[(id, &val[..])]].concat();
+        assert!(go(&set) != go(base), "{id} in {}", PATTERNS[pattern as usize]);
+        assert_eq!(go(&[&set[..], &[("progress", &[0.0])]].concat()), white(), "{id}");
+        assert!(go(&[&set[..], &[("progress", &[100.0])]].concat()).data.iter().all(|p| *p == [0.0; 4]), "{id}");
+    }
+    let on: &[(&str, &[f64])] = &[("transition", &[1.0])];
+    assert!(go(&[on, &[("progress", &[0.0])]].concat()).data.iter().all(|p| *p == [0.0; 4]));
+    assert_eq!(go(&[on, &[("progress", &[100.0])]].concat()), white());
 }

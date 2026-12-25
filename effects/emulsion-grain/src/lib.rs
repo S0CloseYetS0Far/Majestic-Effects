@@ -26,6 +26,9 @@
 //!    a smooth curve through *Shadows* at black, 100 % at mid-grey and *Highlights* at white
 //!    (the parabola through those three points, by Lagrange interpolation), measured on the
 //!    pixel's luminance.
+//!    *Midtones* sets the strength in the middle and *Midtone Position* (with a move for each
+//!    channel) where the middle is. *Octaves* adds coarser grain under the fine, *Grain Tint*
+//!    colours it, *Hold Frames* keeps each grain for several frames.
 //! 5. **Apply.** `c' = c + σ · response(L) · n_c` on the straight (un-premultiplied) colour,
 //!    with σ = *Amount* × 0.1, never below 0. Transparent pixels stay transparent.
 
@@ -43,7 +46,7 @@
 use majestic_core::blur;
 use majestic_core::color::{luma, unpremultiply};
 use majestic_core::noise::{gauss, hash2, hash32};
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, popup, slider};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, popup, slider};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS};
 
 pub const PARAMS: &[ParamDef] = &[
@@ -62,6 +65,14 @@ pub const PARAMS: &[ParamDef] = &[
     slider("redSize", "Red Size %", 100.0, 10.0, 400.0, 25.0, 300.0, 0),
     slider("greenSize", "Green Size %", 100.0, 10.0, 400.0, 25.0, 300.0, 0),
     slider("blueSize", "Blue Size %", 100.0, 10.0, 400.0, 25.0, 300.0, 0),
+    slider("mids", "Midtones", 100.0, 0.0, 200.0, 0.0, 150.0, 1),
+    slider("midPos", "Midtone Position %", 50.0, 1.0, 99.0, 5.0, 95.0, 1),
+    slider("redMidPos", "Red Midtone Move %", 0.0, -100.0, 100.0, -40.0, 40.0, 1),
+    slider("greenMidPos", "Green Midtone Move %", 0.0, -100.0, 100.0, -40.0, 40.0, 1),
+    slider("blueMidPos", "Blue Midtone Move %", 0.0, -100.0, 100.0, -40.0, 40.0, 1),
+    slider("octaves", "Octaves", 1.0, 1.0, 6.0, 1.0, 4.0, 0),
+    color("tint", "Grain Tint", [1.0, 1.0, 1.0, 1.0]),
+    slider("hold", "Hold Frames", 1.0, 1.0, 1000.0, 1.0, 12.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -112,6 +123,43 @@ pub fn response(l: f32, shadows: f32, highlights: f32) -> f32 {
     let bm = -4.0 * l * (l - 1.0);
     let b1 = l * (2.0 * l - 1.0);
     (shadows * b0 + bm + highlights * b1).max(0.0)
+}
+
+/// [`response`] with the midtone strength `mids` at luminance `pos`.
+pub fn response_at(l: f32, shadows: f32, mids: f32, highlights: f32, pos: f32) -> f32 {
+    let mut l = l.clamp(0.0, 1.0);
+    if pos != 0.5 {
+        // Bend the scale so that `pos` reads as the middle.
+        l = if l < pos { l * 0.5 / pos } else { 0.5 + (l - pos) * 0.5 / (1.0 - pos) };
+    }
+    if mids == 1.0 {
+        return response(l, shadows, highlights);
+    }
+    let b0 = (2.0 * l - 1.0) * (l - 1.0);
+    let bm = -4.0 * l * (l - 1.0);
+    let b1 = l * (2.0 * l - 1.0);
+    (shadows * b0 + mids * bm + highlights * b1).max(0.0)
+}
+
+/// [`grain`] with `octaves` of it, each twice the size and half as strong, at the same spread.
+fn octave_grain(w: usize, h: usize, size: f64, seed: u32, octaves: usize) -> Image {
+    let mut out = grain(w, h, size, seed);
+    let mut power = 1.0f32;
+    for k in 1..octaves {
+        let amp = 0.5f32.powi(k as i32);
+        let coarse = grain(w, h, size * f64::from(1u32 << k), seed ^ hash32(k as u32));
+        majestic_core::par::each(&mut out.data, |i, o| {
+            for c in 0..4 {
+                o[c] += coarse.data[i][c] * amp;
+            }
+        });
+        power += amp * amp;
+    }
+    if power > 1.0 {
+        let k = 1.0 / power.sqrt();
+        majestic_core::par::each(&mut out.data, |_, o| *o = o.map(|v| v * k));
+    }
+    out
 }
 
 /// The seed of one frame: the Random Seed, and with animation the time in milliseconds (so
@@ -195,8 +243,12 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     if sigma <= 0.0 || w == 0 || h == 0 {
         return Ok(());
     }
+    // Hold Frames: the time of the first frame of the group (24 a second).
+    let hold = p.f("hold").round().clamp(1.0, 1000.0);
+    let time = if hold > 1.0 && time.is_finite() { (time * 24.0 / hold + 1e-6).floor() * hold / 24.0 } else { time };
     let seed = frame_seed(p.f("seed"), time, p.e("animate") == 0);
-    let noise = grain(w, h, p.f("size") * frame.scale, seed);
+    let octaves = p.f("octaves").round().clamp(1.0, 6.0) as usize;
+    let noise = octave_grain(w, h, p.f("size") * frame.scale, seed, octaves);
     // Per channel: the colour grain of each channel at its own size (film's blue layer is
     // typically the coarsest), and each channel's amount.
     let pc = |id: &str| {
@@ -208,7 +260,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let own: Vec<Option<Image>> = sizes
         .iter()
         .enumerate()
-        .map(|(c, k)| ((k - 1.0).abs() > 1e-3).then(|| grain(w, h, p.f("size") * frame.scale * f64::from(k.max(0.1)), seed ^ (0x51 + c as u32))))
+        .map(|(c, k)| ((k - 1.0).abs() > 1e-3).then(|| octave_grain(w, h, p.f("size") * frame.scale * f64::from(k.max(0.1)), seed ^ (0x51 + c as u32), octaves)))
         .collect();
     let k = (p.f("color") / 100.0) as f32;
     let norm = 1.0 / ((1.0 - k) * (1.0 - k) + k * k).sqrt();
@@ -217,6 +269,34 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         (p.f("shadows") / 100.0) as f32,
         (p.f("highlights") / 100.0) as f32,
     );
+    let mids = (p.f("mids") / 100.0) as f32;
+    let middle = p.f("midPos");
+    let pos = ["redMidPos", "greenMidPos", "blueMidPos"].map(|id| ((middle + p.f(id)) / 100.0).clamp(0.01, 0.99) as f32);
+    let same = pos[0] == pos[1] && pos[1] == pos[2];
+    let tint = p.color("tint");
+    let amt = [0, 1, 2].map(|c| amt[c] * tint[c].clamp(0.0, 100.0));
+    let n = Noise { main: &noise, own: &own, amt, wm, wc };
+    if same && mids == 1.0 && pos[0] == 0.5 {
+        apply(frame, &n, |l| [sigma * response(l, sh, hi); 3]);
+    } else {
+        apply(frame, &n, |l| [0, 1, 2].map(|k| sigma * response_at(l, sh, mids, hi, pos[k])));
+    }
+    Ok(())
+}
+
+/// The grain fields and how much of each each channel takes.
+struct Noise<'a> {
+    main: &'a Image,
+    own: &'a [Option<Image>],
+    amt: [f32; 3],
+    wm: f32,
+    wc: f32,
+}
+
+/// Adds the grain, `strength` of it per channel at each brightness.
+fn apply(frame: &mut Frame, grain: &Noise, strength: impl Fn(f32) -> [f32; 3] + Sync) {
+    let Noise { main: noise, own, amt, wm, wc } = *grain;
+    let w = frame.width;
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         let noise_rows = noise.data.get(y0 * w..).unwrap_or_default();
         for (j, (o, n)) in band.iter_mut().zip(noise_rows).enumerate() {
@@ -232,18 +312,18 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 continue;
             }
             let c = unpremultiply(*o);
-            let s = sigma * response(luma(c), sh, hi);
+            let s = strength(luma(c));
             let mono = n[3] * wm;
             let out = [
-                (c[0] + s * amt[0] * (mono + n[0] * wc)).max(0.0),
-                (c[1] + s * amt[1] * (mono + n[1] * wc)).max(0.0),
-                (c[2] + s * amt[2] * (mono + n[2] * wc)).max(0.0),
+                (c[0] + s[0] * amt[0] * (mono + n[0] * wc)).max(0.0),
+                (c[1] + s[1] * amt[1] * (mono + n[1] * wc)).max(0.0),
+                (c[2] + s[2] * amt[2] * (mono + n[2] * wc)).max(0.0),
             ];
             *o = [out[0] * a, out[1] * a, out[2] * a, a];
         }
     });
-    Ok(())
 }
+
 
 #[cfg(test)]
 mod tests;

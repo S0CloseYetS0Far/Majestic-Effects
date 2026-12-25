@@ -43,7 +43,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_ShapeReveal");
     assert_eq!(v["category"], "Majestic VFX");
     // 7 one-value parameters, a point and a colour.
-    assert_eq!(flat_len(PARAMS), 7 + 2 + 4 + 1);
+    assert_eq!(flat_len(PARAMS), 7 + 2 + 4 + 1 + 13 + 4);
 }
 
 #[test]
@@ -419,4 +419,34 @@ fn diffuse_scatters_the_edge_into_loose_pixels() {
     let partial = band.iter().filter(|a| **a < 0.5).count();
     assert!(partial > 2 && partial < 18, "{band:?}");
     assert_eq!(go(&[base, &[("diffuse", &[0.0])]].concat()), go(base));
+}
+
+#[test]
+fn every_extra_setting_changes_the_wipe_and_keeps_the_ends() {
+    let img = test_card(false);
+    let cases: &[(f64, &str, f64)] = &[
+        (2.0, "aspect", 250.0),
+        (4.0, "aspect", 50.0),
+        (5.0, "starInner", 90.0),
+        (6.0, "gradient", 100.0),
+        (6.0, "grunge", 6.0),
+        (0.0, "edgeOpacity", 30.0),
+        (0.0, "edgeSoftness", 6.0),
+        (0.0, "edgeShift", 6.0),
+        (0.0, "glow", 100.0),
+    ];
+    for &(shape, id, v) in cases {
+        let base: &[(&str, &[f64])] = &[("shape", leak(shape)), ("edgeWidth", &[3.0]), ("progress", &[50.0])];
+        let set = [base, &[(id, leak(v))]].concat();
+        assert!(run(&img, &set) != run(&img, base), "{id}");
+        let at = |p: f64| run(&img, &[&set[..], &[("progress", leak(p))]].concat());
+        assert_eq!(at(0.0), img, "{id}");
+        assert!(at(100.0).data.iter().all(|p| *p == [0.0; 4]), "{id}");
+    }
+    let busy: &[(&str, &[f64])] = &[("grunge", &[8.0]), ("glow", &[100.0]), ("edgeShift", &[-5.0]), ("edgeWidth", &[4.0])];
+    let tiny = run(&img, &[busy, &[("progress", &[1e-9])]].concat());
+    assert!(tiny.data.iter().zip(&img.data).all(|(a, b)| (0..4).all(|i| (a[i] - b[i]).abs() < 1e-3)));
+    let on: &[(&str, &[f64])] = &[("transition", &[1.0])];
+    assert!(run(&img, &[on, &[("progress", &[0.0])]].concat()).data.iter().all(|p| *p == [0.0; 4]));
+    assert_eq!(run(&img, &[on, &[("progress", &[100.0])]].concat()), img);
 }

@@ -43,7 +43,11 @@
 //! 6. **Flicker.** The brightness is scaled by `1 − Flicker·n(t)`, where `n` is smooth 1D value
 //!    noise over time: seeded random values at whole steps of `t·Flicker Speed`, joined with
 //!    smoothstep curves.
-//! 7. **Composite.** The flare is light, so it is added (or screened) over the layer like
+//! 7. **Triggers.** A light near a frame edge (*Edge Zone*, on either side of it) or near the
+//!    *Lens Center* (*Center Radius*) can flare brighter and bigger, by the *Edge* and *Center*
+//!    brightness and size.
+//! 8. **Blur.** *Blur Flare* draws the flare averaged into blocks and blurs that.
+//! 9. **Composite.** The flare is light, so it is added (or screened) over the layer like
 //!    M_LightRays' rays; *Flare Only* outputs just the flare.
 //!
 //! ## Bounds
@@ -67,14 +71,14 @@
 use majestic_core::color::{Blend, blend, light_alpha};
 use majestic_core::fast;
 use majestic_core::noise::{hash2, unit};
+use majestic_core::finish::{ADD_FIRST, LIGHT};
 use majestic_core::params::{
-    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, point, popup, slider,
-};
+    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, point, popup, slider, join};
 use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const APERTURES: &[&str] = &["Round", "5 Blades", "6 Blades", "7 Blades", "8 Blades"];
 
-pub const PARAMS: &[ParamDef] = &[
+const OWN: &[ParamDef] = &[
     point("source", "Light Position", [0.3, 0.3]),
     point("center", "Lens Center", [0.5, 0.5]),
     slider(
@@ -152,11 +156,36 @@ pub const PARAMS: &[ParamDef] = &[
         30.0,
         1,
     ),
-    popup("blend", "Blend Mode", &["Add", "Screen"], 0),
+    popup("blend", "Blend Mode", ADD_FIRST, 0),
     popup("output", "Output", &["Composite", "Flare Only"], 0),
     checkbox("track", "Track Brightest Spot", false),
     slider("trackThreshold", "Track Threshold %", 60.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("flickerRandom", "Flicker Randomness %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("gamma", "Flare Gamma", 1.0, 0.1, 10.0, 0.2, 4.0, 2),
+    color("hotspotColor", "Hotspot Color", [1.0, 1.0, 1.0, 1.0]),
+    slider("hotspotSize", "Hotspot Size %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("rayThickness", "Ray Thickness %", 100.0, 0.0, 1000.0, 0.0, 400.0, 0),
+    slider("otherBright", "Other Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    color("otherColor", "Other Color", [1.0, 1.0, 1.0, 1.0]),
+    slider("otherWidth", "Other Width %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("relHeight", "Relative Height %", 100.0, 1.0, 1000.0, 10.0, 300.0, 0),
+    // Percent of the frame width.
+    slider("blurFlare", "Blur Flare %", 0.0, 0.0, 50.0, 0.0, 5.0, 2),
+    slider("edgeBright", "Edge Brightness %", 100.0, 0.0, 1000.0, 0.0, 400.0, 0),
+    slider("edgeScale", "Edge Size %", 100.0, 1.0, 1000.0, 10.0, 300.0, 0),
+    slider("edgeZone", "Edge Zone %", 30.0, 0.0, 200.0, 0.0, 100.0, 1),
+    slider("edgeFalloff", "Edge Falloff", 2.0, 0.01, 20.0, 0.1, 8.0, 2),
+    slider("edgeShift", "Edge Shift Out %", 0.0, -100.0, 100.0, -50.0, 50.0, 1),
+    checkbox("edgeOneWay", "Edge Stays Outside", false),
+    slider("centerBright", "Center Brightness %", 100.0, 0.0, 1000.0, 0.0, 400.0, 0),
+    slider("centerScale", "Center Size %", 100.0, 1.0, 1000.0, 10.0, 300.0, 0),
+    slider("centerRadius", "Center Radius %", 30.0, 0.0, 200.0, 0.0, 100.0, 1),
+    slider("centerFalloff", "Center Falloff", 1.0, 0.01, 20.0, 0.1, 8.0, 2),
+    slider("trackShiftX", "Track Shift X %", 0.0, -200.0, 200.0, -50.0, 50.0, 1),
+    slider("trackShiftY", "Track Shift Y %", 0.0, -200.0, 200.0, -50.0, 50.0, 1),
+    checkbox("trackColor", "Track Color", false),
 ];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + LIGHT.len() }>(&[OWN, LIGHT]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.cameraflare",
@@ -273,6 +302,12 @@ pub struct Flare {
     source: [f32; 2],
     /// Light colour × brightness.
     light: [f32; 3],
+    /// The hot spot's colour × brightness.
+    hot: [f32; 3],
+    /// Whether the hot spot's colour differs from the light's.
+    tinted: bool,
+    /// 1 / relative height: vertical distances are multiplied by it.
+    squash: f32,
     glow: Vec<f32>,
     /// Table entries per buffer pixel of distance; distances past the table are unlit.
     glow_scale: f32,
@@ -321,18 +356,17 @@ pub fn flicker_noise(t: f64, seed: u32) -> f32 {
 impl Flare {
     /// This frame's flare for a `w × h` buffer, or `None` when nothing would be drawn.
     pub fn new(p: &Params, w: usize, h: usize, time: f64) -> Option<Flare> {
-        Flare::with_source(p, w, h, time, None)
+        Flare::with_source(p, w, h, time, None, [1.0; 3])
     }
 
-    /// [`Flare::new`] with the light at `source` (buffer pixels) instead of *Light Position*.
-    pub fn with_source(p: &Params, w: usize, h: usize, time: f64, source: Option<[f64; 2]>) -> Option<Flare> {
+    /// [`Flare::new`] with the light at `source` (buffer pixels) instead of *Light Position*,
+    /// its colour multiplied by `tint`.
+    pub fn with_source(p: &Params, w: usize, h: usize, time: f64, source: Option<[f64; 2]>, tint: [f32; 3]) -> Option<Flare> {
         let (wf, hf) = (w as f64, h as f64);
         let diag = (wf * wf + hf * hf).sqrt();
-        let unit_px = diag / 1000.0 * p.f("size") / 100.0;
-        let u = unit_px as f32;
         let mut s = source.unwrap_or_else(|| p.point("source", [wf, hf]));
         let mut c = p.point("center", [wf, hf]);
-        if !(s.iter().chain(&c).all(|v| v.is_finite())) || u.is_nan() || u <= 0.0 {
+        if !(s.iter().chain(&c).all(|v| v.is_finite())) {
             return None;
         }
         // Keep the points within ten frame diagonals: far enough that the flare is out of
@@ -343,21 +377,37 @@ impl Flare {
         let seed = p.f("seed") as u32;
         let flicker = (p.f("flicker") / 100.0) as f32;
         let flick = if flicker > 0.0 {
-            1.0 - flicker * flicker_noise(time * p.f("flickerSpeed"), seed)
+            let t = time * p.f("flickerSpeed");
+            let random = (p.f("flickerRandom") / 100.0) as f32;
+            // A regular beat, one per change, under the random one.
+            let beat = if t.is_finite() { 0.5 - 0.5 * (std::f64::consts::TAU * t.fract()).cos() as f32 } else { 0.0 };
+            1.0 - flicker * (beat + (flicker_noise(t, seed) - beat) * random)
         } else {
             1.0
         };
-        let gain = (p.f("brightness") / 100.0) as f32 * flick;
+        let (bright_by, size_by) = triggers(p, s, c, wf, hf);
+        let unit_px = diag / 1000.0 * p.f("size") / 100.0 * size_by;
+        let u = unit_px as f32;
+        if u.is_nan() || u <= 0.0 {
+            return None;
+        }
+        let gain = (p.f("brightness") / 100.0) as f32 * flick * bright_by as f32;
         if gain.is_nan() || gain <= 0.0 {
             return None;
         }
         let lc = p.color("color");
-        let light = [lc[0] * gain, lc[1] * gain, lc[2] * gain];
+        let light: [f32; 3] = std::array::from_fn(|i| lc[i] * gain * tint[i]);
+        let hc = p.color("hotspotColor");
+        let hot: [f32; 3] = std::array::from_fn(|i| light[i] * hc[i]);
+        let oc = p.color("otherColor");
+        let ob = (p.f("otherBright") / 100.0) as f32;
+        let other: [f32; 3] = std::array::from_fn(|i| oc[i] * ob);
+        let wide = (p.f("otherWidth") / 100.0) as f32;
 
         // Glow table, in buffer pixels: entry i is distance i / glow_scale.
         let glow_amount = p.f("glow") / 100.0;
-        let reach_px = GLOW_REACH * unit_px;
-        let glow: Vec<f32> = if glow_amount > 0.0 {
+        let reach_px = GLOW_REACH * unit_px * p.f("hotspotSize") / 100.0;
+        let glow: Vec<f32> = if glow_amount > 0.0 && reach_px > 0.0 {
             (0..=GLOW_N)
                 .map(|i| (glow_profile(i as f64 / GLOW_N as f64 * GLOW_REACH) * glow_amount) as f32)
                 .collect()
@@ -371,7 +421,8 @@ impl Flare {
         let ray_strength = (p.f("rayStrength") / 100.0) as f32;
         let ray_len = (p.f("rayLength") / 100.0) as f32 * RAY_LENGTH * u;
         let rot = p.f("rotation").to_radians();
-        let rays = if n_rays > 0 && ray_strength > 0.0 && ray_len > 0.0 {
+        let thick = (p.f("rayThickness") / 100.0) as f32;
+        let rays = if n_rays > 0 && ray_strength > 0.0 && ray_len > 0.0 && thick > 0.0 {
             (0..n_rays)
                 .map(|k| {
                     let a = rot + k as f64 * std::f64::consts::TAU / n_rays as f64;
@@ -387,29 +438,30 @@ impl Flare {
         } else {
             Vec::new()
         };
-        let ray_w = fast::max(RAY_WIDTH * u, MIN_WIDTH);
+        let ray_w = fast::max(RAY_WIDTH * u * thick, MIN_WIDTH);
 
         // Streak.
         let sc = p.color("streakColor");
         let st = (p.f("streak") / 100.0) as f32 * gain * 0.6;
         let streak_len = (p.f("streakLength") / 100.0) as f32 * STREAK_LENGTH * u;
-        let streak = if streak_len > 0.0 {
-            [sc[0] * st, sc[1] * st, sc[2] * st]
+        let streak = if streak_len > 0.0 && wide > 0.0 {
+            std::array::from_fn(|i| sc[i] * st * other[i] * tint[i])
         } else {
             [0.0; 3]
         };
-        let streak_w = fast::max(STREAK_WIDTH * u, MIN_WIDTH);
+        let streak_w = fast::max(STREAK_WIDTH * u * wide, MIN_WIDTH);
 
         // Halo.
         let disp = (p.f("dispersion") / 100.0) as f32;
         let ha = (p.f("halo") / 100.0) as f32 * 0.25;
-        let halo = [light[0] * ha, light[1] * ha, light[2] * ha];
+        let halo: [f32; 3] = if wide > 0.0 { std::array::from_fn(|i| light[i] * ha * other[i]) } else { [0.0; 3] };
+        let halo_w = fast::max(HALO_WIDTH * u * wide, MIN_WIDTH);
         let hr = HALO_RADIUS * u;
         let halo_r = [hr * (1.0 + 0.08 * disp), hr, hr * (1.0 - 0.08 * disp)];
 
         // Ghosts.
         let ga = (p.f("ghosts") / 100.0) as f32;
-        let n_ghosts = if ga > 0.0 {
+        let n_ghosts = if ga > 0.0 && wide > 0.0 {
             p.f("ghostCount").round() as usize
         } else {
             0
@@ -417,16 +469,12 @@ impl Flare {
         let axis = [(c[0] - s[0]) as f32, (c[1] - s[1]) as f32];
         let ghosts = ghost_layout(seed, n_ghosts)
             .into_iter()
-            .map(|(t, size, tint, strength, hollow)| {
+            .map(|(t, size, hue, strength, hollow)| {
                 let k = strength * ga;
                 Ghost {
                     center: [s[0] as f32 + axis[0] * t, s[1] as f32 + axis[1] * t],
-                    radius: fast::max(GHOST_RADIUS * size * u, 0.5),
-                    color: [
-                        light[0] * tint[0] * k,
-                        light[1] * tint[1] * k,
-                        light[2] * tint[2] * k,
-                    ],
+                    radius: fast::max(GHOST_RADIUS * size * u * wide, 0.5),
+                    color: std::array::from_fn(|i| light[i] * hue[i] * other[i] * k),
                     hollow,
                 }
             })
@@ -453,6 +501,9 @@ impl Flare {
         Some(Flare {
             source: [s[0] as f32, s[1] as f32],
             light,
+            hot,
+            tinted: hot != light,
+            squash: (100.0 / p.f("relHeight").max(1.0)) as f32,
             glow,
             glow_scale,
             rays,
@@ -471,8 +522,8 @@ impl Flare {
             has_halo: halo.iter().any(|c| *c != 0.0),
             halo,
             halo_r,
-            halo_inv_w: 1.0 / fast::max(HALO_WIDTH * u, MIN_WIDTH),
-            halo_extent: fast::max(HALO_WIDTH * u, MIN_WIDTH) + 0.08 * disp * hr,
+            halo_inv_w: 1.0 / halo_w,
+            halo_extent: halo_w + 0.08 * disp * hr,
             ghosts,
             normals,
             inv_apothem,
@@ -484,6 +535,14 @@ impl Flare {
     /// The flare's light (linear RGB) at buffer point (`x`, `y`).
     pub fn at(&self, x: f32, y: f32) -> [f32; 3] {
         let mut out = self.base_at(x, y);
+        if self.tinted {
+            let (dx, dy) = (x - self.source[0], (y - self.source[1]) * self.squash);
+            if let Some(&g) = self.glow.get(((dx * dx + dy * dy).sqrt() * self.glow_scale) as usize) {
+                for ((o, hot), light) in out.iter_mut().zip(self.hot).zip(self.light) {
+                    *o += (hot - light) * g;
+                }
+            }
+        }
         for g in &self.ghosts {
             self.add_ghost(g, x, y, &mut out);
         }
@@ -493,7 +552,7 @@ impl Flare {
     /// Everything but the ghosts at (`x`, `y`).
     #[inline(always)]
     pub fn base_at(&self, x: f32, y: f32) -> [f32; 3] {
-        let (dx, dy) = (x - self.source[0], y - self.source[1]);
+        let (dx, dy) = (x - self.source[0], (y - self.source[1]) * self.squash);
         let r2 = dx * dx + dy * dy;
         let r = r2.sqrt();
         let mut k = 0.0f32;
@@ -553,7 +612,7 @@ impl Flare {
     #[inline(always)]
     fn add_ghost(&self, g: &Ghost, x: f32, y: f32, out: &mut [f32; 3]) {
         {
-            let (gx, gy) = (x - g.center[0], y - g.center[1]);
+            let (gx, gy) = (x - g.center[0], (y - g.center[1]) * self.squash);
             let reach = g.radius * self.ghost_reach;
             if gx * gx + gy * gy >= reach * reach {
                 return;
@@ -585,6 +644,23 @@ impl Flare {
         }
     }
 
+    /// Gives the hot spot its own colour along one row: nothing to do when it has the light's.
+    #[inline(never)]
+    fn tint_spot_row(&self, yc: f32, line: &mut [[f32; 3]]) {
+        if !self.tinted {
+            return;
+        }
+        let dy = (yc - self.source[1]) * self.squash;
+        for (x, o) in line.iter_mut().enumerate() {
+            let dx = x as f32 + 0.5 - self.source[0];
+            if let Some(&g) = self.glow.get(((dx * dx + dy * dy).sqrt() * self.glow_scale) as usize) {
+                for ((o, hot), light) in o.iter_mut().zip(self.hot).zip(self.light) {
+                    *o += (hot - light) * g;
+                }
+            }
+        }
+    }
+
     /// Adds the ghosts to one row of light, `line` (row centre `yc`): each ghost only over the
     /// pixels its bounding circle covers, so a ghost costs in proportion to its area rather
     /// than to the frame.
@@ -592,7 +668,7 @@ impl Flare {
         let w = line.len() as f32;
         for g in &self.ghosts {
             let reach = g.radius * self.ghost_reach;
-            let gy = yc - g.center[1];
+            let gy = (yc - g.center[1]) * self.squash;
             let half2 = reach * reach - gy * gy;
             if half2.is_nan() || half2 <= 0.0 {
                 continue;
@@ -611,6 +687,10 @@ impl Flare {
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    majestic_core::finish::light(frame, p, time, PARAMS, draw)
+}
+
+fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
@@ -620,14 +700,19 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     }
     let only = p.e("output") == 1;
     // Auto-track: the light sits on the brightest spot, and fades out below the threshold.
-    let (mut source, mut fade) = (None, 1.0f32);
+    let (mut source, mut fade, mut tint) = (None, 1.0f32, [1.0f32; 3]);
     if p.b("track") {
-        let (spot, level) = brightest_spot(frame.pixels, w, h);
+        let (mut spot, level) = brightest_spot(frame.pixels, w, h);
         let thr = (p.f("trackThreshold").clamp(0.0, 100.0) / 100.0) as f32;
         fade = fast::clamp((level - thr) / 0.1 + 1.0, 0.0, 1.0);
+        if p.b("trackColor") {
+            tint = spot_color(frame.pixels, w, h, spot);
+        }
+        spot[0] += p.f("trackShiftX") / 100.0 * w as f64;
+        spot[1] += p.f("trackShiftY") / 100.0 * h as f64;
         source = Some(spot);
     }
-    let flare = if fade > 0.0 { Flare::with_source(p, w, h, time, source) } else { None };
+    let flare = if fade > 0.0 { Flare::with_source(p, w, h, time, source, tint) } else { None };
     let Some(flare) = flare else {
         if only {
             frame.pixels.fill([0.0; 4]);
@@ -639,6 +724,12 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     } else {
         Blend::Add
     };
+    let inv_gamma = (1.0 / p.f("gamma").max(0.1)) as f32;
+    let sigma = p.f("blurFlare") / 100.0 * w as f64;
+    if inv_gamma != 1.0 || sigma > 0.25 {
+        graded(frame, &flare, mode, only, fade, inv_gamma, sigma);
+        return Ok(());
+    }
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         let mut line = vec![[0.0f32; 3]; w];
         for (y, row) in band
@@ -651,6 +742,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 *l = flare.base_at(x as f32 + 0.5, yc);
             }
             flare.add_ghosts_row(yc, &mut line);
+            flare.tint_spot_row(yc, &mut line);
             for (o, l) in row.iter_mut().zip(&line) {
                 let l = [l[0] * fade, l[1] * fade, l[2] * fade];
                 let light = [l[0], l[1], l[2], light_alpha(l)];
@@ -660,6 +752,107 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         }
     });
     Ok(())
+}
+
+/// [`draw`]'s compositing with *Flare Gamma* and *Blur Flare*.
+#[inline(never)]
+fn graded(frame: &mut Frame, flare: &Flare, mode: Blend, only: bool, fade: f32, inv_gamma: f32, sigma: f64) {
+    let (w, h) = (frame.width, frame.height);
+    let lay = |o: &mut majestic_core::Px, l: [f32; 3]| {
+        let mut l = [l[0] * fade, l[1] * fade, l[2] * fade];
+        if inv_gamma != 1.0 {
+            l = l.map(|v| if v > 0.0 { v.powf(inv_gamma) } else { 0.0 });
+        }
+        let light = [l[0], l[1], l[2], light_alpha(l)];
+        let under = if only { [0.0; 4] } else { *o };
+        *o = blend(under, light, mode);
+    };
+    let line_at = |yc: f32, line: &mut [[f32; 3]]| {
+        for (x, l) in line.iter_mut().enumerate() {
+            *l = flare.base_at(x as f32 + 0.5, yc);
+        }
+        flare.add_ghosts_row(yc, line);
+        flare.tint_spot_row(yc, line);
+    };
+    if sigma > 0.25 {
+        let (step, soft) = blurred(w, h, sigma, line_at);
+        let (inv, sw, sh) = (1.0 / step as f64, soft.width as f64, soft.height as f64);
+        majestic_core::par::each(frame.pixels, |i, o| {
+            let at = |v: usize, n: f64| ((v as f64 + 0.5) * inv).clamp(0.5, n - 0.5);
+            let l = majestic_core::sample::bilinear(&soft, at(i % w, sw), at(i / w, sh));
+            lay(o, [l[0], l[1], l[2]]);
+        });
+        return;
+    }
+    majestic_core::par::rows(frame.pixels, w, |y0, band| {
+        let mut line = vec![[0.0f32; 3]; w];
+        for (i, row) in band.chunks_exact_mut(w).enumerate() {
+            line_at((y0 + i) as f32 + 0.5, &mut line);
+            for (o, l) in row.iter_mut().zip(&line) {
+                lay(o, *l);
+            }
+        }
+    });
+}
+
+/// The flare averaged over `step × step` blocks and blurred by `sigma` pixels, with `step`.
+fn blurred(w: usize, h: usize, sigma: f64, line_at: impl Fn(f32, &mut [[f32; 3]]) + Sync) -> (usize, majestic_core::Image) {
+    let step = ((sigma / 2.0) as usize).clamp(1, 16);
+    let mut small = majestic_core::Image::new(w.div_ceil(step), h.div_ceil(step));
+    let sw = small.width;
+    majestic_core::par::rows(&mut small.data, sw, |y0, band| {
+        let mut line = vec![[0.0f32; 3]; w];
+        for (i, row) in band.chunks_exact_mut(sw).enumerate() {
+            let top = (y0 + i) * step;
+            let bottom = (top + step).min(h);
+            for y in top..bottom {
+                line_at(y as f32 + 0.5, &mut line);
+                for (o, block) in row.iter_mut().zip(line.chunks(step)) {
+                    let k = 1.0 / (block.len() * (bottom - top)) as f32;
+                    for l in block {
+                        o[0] += l[0] * k;
+                        o[1] += l[1] * k;
+                        o[2] += l[2] * k;
+                    }
+                }
+            }
+        }
+    });
+    let s = sigma / step as f64;
+    let soft = majestic_core::blur::gaussian_edges(&small, s, s, majestic_core::sample::Edge::Repeat);
+    (step, soft)
+}
+
+/// How much brighter and bigger the flare is with the light at `s`: near the frame's edges
+/// (*Edge* controls) and near the lens centre `c` (*Center* controls).
+fn triggers(p: &Params, s: [f64; 2], c: [f64; 2], w: f64, h: f64) -> (f64, f64) {
+    let near = |d: f64, zone: &str, falloff: &str| {
+        let z = p.f(zone) / 100.0;
+        if z > 0.0 { (1.0 - d / z).clamp(0.0, 1.0).powf(p.f(falloff)) } else { 0.0 }
+    };
+    // Distance inside the nearest edge, in frame widths (negative outside).
+    let inside = s[0].min(w - s[0]).min(s[1]).min(h - s[1]) / w + p.f("edgeShift") / 100.0;
+    let edge = near(if p.b("edgeOneWay") { inside.max(0.0) } else { inside.abs() }, "edgeZone", "edgeFalloff");
+    let center = near((s[0] - c[0]).hypot(s[1] - c[1]) / w, "centerRadius", "centerFalloff");
+    let by = |id: &str, amount: f64| 1.0 + (p.f(id) / 100.0 - 1.0) * amount;
+    (by("edgeBright", edge) * by("centerBright", center), by("edgeScale", edge) * by("centerScale", center))
+}
+
+/// The colour of the picture around `spot`, its largest channel at 1.
+fn spot_color(px: &[majestic_core::Px], w: usize, h: usize, spot: [f64; 2]) -> [f32; 3] {
+    let mut sum = [0.0f32; 3];
+    let (x0, y0) = ((spot[0].max(0.0) as usize).saturating_sub(4), (spot[1].max(0.0) as usize).saturating_sub(4));
+    for y in y0..(y0 + 9).min(h) {
+        for x in x0..(x0 + 9).min(w) {
+            if let Some(p) = px.get(y * w + x) {
+                for c in 0..3 {
+                    sum[c] += fast::max(p[c], 0.0);
+                }
+            }
+        }
+    }
+    let top = fast::max(fast::max(sum[0], sum[1]), sum[2]);
+    if top > 0.0 && top.is_finite() { sum.map(|v| v / top) } else { [1.0; 3] }
 }
 
 /// The centre of the brightest spot of the picture (buffer pixels) and its brightness (the

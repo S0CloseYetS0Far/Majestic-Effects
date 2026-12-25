@@ -55,3 +55,10 @@ fn luminance_invert_and_matte_output() {
     let m = run(&img, &[("matte", &[1.0]), ("invert", &[1.0]), ("output", &[1.0])]);
     assert!((m.data[0][0] - 1.0).abs() < 1e-5 && m.data[9][0] < 1e-5 && m.data[0][3] == 1.0);
 }
+
+#[test]
+fn the_matte_can_come_out_as_alpha() {
+    let o = run(&square(), &[("output", &[2.0])]);
+    assert_eq!(o.data[20 * 80 + 40], [1.0; 4]);
+    assert_eq!(o.data[0], [0.0; 4]);
+}

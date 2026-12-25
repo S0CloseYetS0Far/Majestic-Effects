@@ -24,7 +24,8 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Sparkles");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 10 + 4);
+    // 11 + 15 own values, the blend popup and 11 light values; 1 + 1 colours.
+    assert_eq!(flat_len(PARAMS), (10 + 15 + 1 + 11) + 4 * 2);
 }
 
 #[test]
@@ -58,4 +59,24 @@ fn twinkle_is_mostly_dark_with_flashes() {
     let dark = samples.iter().filter(|v| **v < 0.05).count();
     assert!(dark > 450, "{dark}");
     assert!(samples.iter().cloned().fold(0.0, f32::max) > 0.99);
+}
+
+#[test]
+fn layout_axes_channel_sizes_and_movement_act() {
+    let go = |set: &[(&str, &[f64])]| {
+        let mut v: Vec<(&str, &[f64])> = vec![("layout", &[1.0])];
+        v.extend_from_slice(set);
+        run(&black(), &v, 0.3)
+    };
+    let base = go(&[]);
+    for id in ["brightX", "brightY", "brightD1", "brightD2", "sizeX", "sizeY", "sizeD1", "sizeD2"] {
+        assert_ne!(go(&[(id, &[200.0])]), base, "{id}");
+    }
+    for id in ["sizeRed", "sizeGreen", "sizeBlue", "moveX", "moveY", "spikeTurn"] {
+        assert_ne!(go(&[(id, &[30.0])]), base, "{id}");
+    }
+    assert_ne!(base, run(&black(), &[], 0.3), "the layout itself");
+    for (w, h) in [(0, 0), (1, 1), (1, 9)] {
+        run(&Image::new(w, h), &[("layout", &[1.0]), ("moveX", &[4000.0]), ("sizeRed", &[400.0])], 5.0);
+    }
 }

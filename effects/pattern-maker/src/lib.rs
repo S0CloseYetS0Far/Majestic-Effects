@@ -45,6 +45,11 @@
 //!    Color* to *High Color*.
 //! 5. **Composite.** Replace, Fill Layer Shape, Multiply, Screen or Overlay, with *Opacity*.
 //!
+//! *Bubbles* is a fourth cellular look: a round dome around every point. *Relative Y
+//! Frequency*, *Rotate*, *Shift Speed* and *Point Scatter* (how far the points stray from a regular
+//! grid) shape the pattern, *Fold Above* turns bright tones back down, and a middle colour,
+//! saturation and hue colour it.
+//!
 //! *Evolution* (an angle: one turn = one noise cell along the third dimension) plus
 //! *Evolution Speed* × time moves through the noise, so the texture changes shape smoothly
 //! and loops back only after very long times.
@@ -66,7 +71,8 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use majestic_core::fast;
-use majestic_core::fill::{COMPOSITE_OPTIONS, Composite, composite};
+use majestic_core::fill::{Composite, MODES, combine, composite};
+use majestic_core::finish::hue_sat;
 use majestic_core::noise::{Gradient, hash2, unit};
 use majestic_core::params::{
     AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, point, popup,
@@ -82,6 +88,7 @@ pub const PATTERNS: &[&str] = &[
     "Wood",
     "Cells",
     "Cracks",
+    "Bubbles",
 ];
 
 pub const PARAMS: &[ParamDef] = &[
@@ -121,8 +128,20 @@ pub const PARAMS: &[ParamDef] = &[
     slider("seed", "Seed", 1.0, 0.0, 100_000.0, 0.0, 1000.0, 0),
     color("lowColor", "Low Color", [0.0, 0.0, 0.0, 1.0]),
     color("highColor", "High Color", [1.0, 1.0, 1.0, 1.0]),
-    popup("composite", "Composite", COMPOSITE_OPTIONS, 0),
+    popup("composite", "Composite", MODES, 0),
     slider("opacity", "Opacity", 100.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("freqY", "Relative Y Frequency", 1.0, 0.01, 100.0, 0.1, 10.0, 2),
+    angle("rotate", "Rotate", 0.0),
+    // Noise cells per second.
+    slider("shiftX", "Shift Speed X", 0.0, -100.0, 100.0, -5.0, 5.0, 2),
+    slider("shiftY", "Shift Speed Y", 0.0, -100.0, 100.0, -5.0, 5.0, 2),
+    slider("pointScatter", "Point Scatter %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("fold", "Fold Above %", 100.0, 0.0, 100.0, 0.0, 100.0, 1),
+    checkbox("useMiddle", "Use Middle Color", false),
+    color("middleColor", "Middle Color", [0.5, 0.25, 0.1, 1.0]),
+    slider("saturation", "Saturation %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
+    angle("hue", "Hue Shift", 0.0),
+    slider("bgBrightness", "Background Brightness %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -146,6 +165,7 @@ pub enum Pattern {
     Wood,
     Cells,
     Cracks,
+    Bubbles,
 }
 
 impl Pattern {
@@ -157,12 +177,13 @@ impl Pattern {
             4 => Pattern::Wood,
             5 => Pattern::Cells,
             6 => Pattern::Cracks,
+            7 => Pattern::Bubbles,
             _ => Pattern::Clouds,
         }
     }
 
     fn cellular(self) -> bool {
-        matches!(self, Pattern::Cells | Pattern::Cracks)
+        matches!(self, Pattern::Cells | Pattern::Cracks | Pattern::Bubbles)
     }
 }
 
@@ -248,6 +269,22 @@ pub fn worley_row(
     cache: &mut Vec<[f32; 2]>,
     out: &mut [[f32; 2]],
 ) {
+    worley_row_vary(x0, step, y, seed, phase, 1.0, need_f2, cache, out);
+}
+
+/// [`worley_row`] with the points `vary` (0–1) of the way from a regular grid to their places.
+#[allow(clippy::too_many_arguments)]
+pub fn worley_row_vary(
+    x0: f64,
+    step: f64,
+    y: f64,
+    seed: u32,
+    phase: f32,
+    vary: f32,
+    need_f2: bool,
+    cache: &mut Vec<[f32; 2]>,
+    out: &mut [[f32; 2]],
+) {
     if !(x0.is_finite() && step.is_finite() && y.is_finite()) || out.is_empty() {
         out.fill([1.0, 1.0]);
         return;
@@ -276,6 +313,10 @@ pub fn worley_row(
             );
             let h = hash2(i, j, seed);
             let (mut px, mut py) = (unit(h), unit(hash2(h, 0x632b_e5ab, seed)));
+            if vary != 1.0 {
+                px = 0.5 + (px - 0.5) * vary;
+                py = 0.5 + (py - 0.5) * vary;
+            }
             let a = phase + unit(hash2(h, 0x4f1b_bcdc, seed));
             px += ORBIT * fast::sin_turns(a + 0.25);
             py += ORBIT * fast::sin_turns(a);
@@ -377,6 +418,10 @@ pub struct Texture {
     /// Bands per buffer pixel, and Distortion.
     bands: f32,
     distortion: f32,
+    freq_y: f64,
+    /// How far the pattern has shifted (buffer pixels).
+    shift: [f64; 2],
+    vary: f32,
 }
 
 /// Scratch buffers for one row.
@@ -407,7 +452,15 @@ impl Texture {
         let z = p.f("evolution") / 360.0 + p.f("speed") * time;
         let c = p.point("center", [w as f64, h as f64]);
         let seed = p.f("seed") as u32;
+        let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
+        let shift = ["shiftX", "shiftY"].map(|id| {
+            let v = fin(p.f(id), 0.0).clamp(-100.0, 100.0) * fin(time, 0.0) * cell;
+            if v.is_finite() { v } else { 0.0 }
+        });
         Texture {
+            freq_y: fin(p.f("freqY"), 1.0).clamp(0.01, 100.0),
+            shift,
+            vary: (fin(p.f("pointScatter"), 100.0).clamp(0.0, 100.0) / 100.0) as f32,
             pattern,
             noise: Gradient::new(seed),
             seed,
@@ -428,8 +481,8 @@ impl Texture {
     /// The raw pattern value (about 0–1) of row `y` (buffer pixels), into `out`.
     pub fn row(&self, y: usize, out: &mut [f32], s: &mut Scratch) {
         let w = out.len();
-        let dy = y as f64 + 0.5 - self.center[1];
-        let x_first = 0.5 - self.center[0];
+        let dy = (y as f64 + 0.5 - self.center[1] - self.shift[1]) * self.freq_y;
+        let x_first = 0.5 - self.center[0] - self.shift[0];
         s.a.clear();
         s.a.resize(w, 0.0);
         if self.pattern.cellular() {
@@ -438,16 +491,24 @@ impl Texture {
             let phase = (self.z - self.z.floor()) as f32;
             for (o, oct) in self.octaves.iter().enumerate() {
                 let seed = self.seed.wrapping_add((o as u32).wrapping_mul(0x9e37_79b9));
-                worley_row(
+                worley_row_vary(
                     x_first * oct.freq + oct.shift,
                     oct.freq,
                     dy * oct.freq - oct.shift,
                     seed,
                     phase,
+                    self.vary,
                     self.pattern == Pattern::Cracks,
                     &mut s.cache,
                     &mut s.cells,
                 );
+                if self.pattern == Pattern::Bubbles {
+                    // A round dome around every point.
+                    for (a, f) in s.a.iter_mut().zip(&s.cells) {
+                        *a += oct.weight * fast::max(1.0 - f[0] * f[0] * 1.8, 0.0).sqrt();
+                    }
+                    continue;
+                }
                 for (a, f) in s.a.iter_mut().zip(&s.cells) {
                     *a += oct.weight
                         * if self.pattern == Pattern::Cells {
@@ -457,10 +518,10 @@ impl Texture {
                         };
                 }
             }
-            let (scale, lo) = if self.pattern == Pattern::Cells {
-                (CELLS_SCALE, CELLS_LO)
-            } else {
-                (CRACKS_SCALE, CRACKS_LO)
+            let (scale, lo) = match self.pattern {
+                Pattern::Cells => (CELLS_SCALE, CELLS_LO),
+                Pattern::Bubbles => (1.0, 0.0),
+                _ => (CRACKS_SCALE, CRACKS_LO),
             };
             let k = scale / self.norm_sum;
             for (o, a) in out.iter_mut().zip(&s.a) {
@@ -533,7 +594,7 @@ impl Texture {
                     };
                 }
             }
-            Pattern::Cells | Pattern::Cracks => {}
+            Pattern::Cells | Pattern::Cracks | Pattern::Bubbles => {}
         }
     }
 }
@@ -547,7 +608,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     if w == 0 || h == 0 || opacity <= 0.0 {
         return Ok(());
     }
-    let tex = Texture::new(p, w, h, frame.scale, time);
+    let mut tex = Texture::new(p, w, h, frame.scale, time);
+    let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
     let contrast = (p.f("contrast") / 100.0) as f32;
     let bright = (p.f("brightness") / 100.0) as f32;
     let invert = p.b("invert");
@@ -555,8 +617,52 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let a = fast::clamp(c[3], 0.0, 1.0);
         [c[0] * a, c[1] * a, c[2] * a, a]
     };
-    let (lo, hi) = (pre(p.color("lowColor")), pre(p.color("highColor")));
-    let mode = Composite::from_index(p.e("composite"));
+    let sat = (fin(p.f("saturation"), 100.0).clamp(0.0, 800.0) / 100.0) as f32;
+    let hue = fin(p.f("hue"), 0.0) % 360.0;
+    let turned = (sat != 1.0 || hue != 0.0).then(|| hue_sat(hue, sat));
+    let graded = |mut c: [f32; 4]| {
+        if let Some(m) = &turned {
+            let v = [c[0], c[1], c[2]];
+            for i in 0..3 {
+                c[i] = fast::max(m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2], 0.0);
+            }
+        }
+        pre(c)
+    };
+    let (lo, hi) = (graded(p.color("lowColor")), graded(p.color("highColor")));
+    let mid = p.b("useMiddle").then(|| graded(p.color("middleColor")));
+    let fold = (fin(p.f("fold"), 100.0).clamp(0.0, 100.0) / 100.0) as f32;
+    let mode = p.e("composite").min(MODES.len() - 1);
+    let under = (fin(p.f("bgBrightness"), 100.0).clamp(0.0, 1000.0) / 100.0) as f32;
+
+    // Rotated: the pattern is drawn unturned over the box the turned frame covers, then read
+    // back through the turn.
+    let turn = (fin(p.f("rotate"), 0.0) % 360.0 / 360.0) as f32;
+    let turned_field = if turn == 0.0 {
+        None
+    } else {
+        let (sn, cs) = (f64::from(fast::sin_turns(turn)), f64::from(fast::sin_turns(turn + 0.25)));
+        let c = tex.center;
+        let back = move |x: f64, y: f64| [(x - c[0]) * cs + (y - c[1]) * sn, (y - c[1]) * cs - (x - c[0]) * sn];
+        let corners = [back(0.0, 0.0), back(w as f64, 0.0), back(0.0, h as f64), back(w as f64, h as f64)];
+        let edge = |i: usize, f: fn(f64, f64) -> f64| corners.iter().fold(corners[0][i], |a, q| f(a, q[i]));
+        let min = [edge(0, f64::min) - 1.0, edge(1, f64::min) - 1.0];
+        let bw = (edge(0, f64::max) - min[0]).ceil() as usize + 2;
+        let bh = (edge(1, f64::max) - min[1]).ceil() as usize + 2;
+        if bw.saturating_mul(bh) > MAX_PIXELS.saturating_mul(2) {
+            return Err(Error::TooLarge);
+        }
+        tex.center = [-min[0], -min[1]];
+        let mut field = vec![0.0f32; bw * bh];
+        majestic_core::par::rows(&mut field, bw, |y0, band| {
+            let mut scratch = Scratch::default();
+            for (i, row) in band.chunks_exact_mut(bw).enumerate() {
+                tex.row(y0 + i, row, &mut scratch);
+            }
+        });
+        Some((field, bw, bh, back, min))
+    };
+    let plain = (mid.is_none() && fold >= 1.0 && mode < 5 && under == 1.0).then(|| Composite::from_index(mode));
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         let mut values = vec![0.0f32; w];
         let mut scratch = Scratch::default();
@@ -565,20 +671,60 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             .enumerate()
             .map(|(i, r)| (y0 + i, r))
         {
-            tex.row(y, &mut values, &mut scratch);
+            match &turned_field {
+                None => tex.row(y, &mut values, &mut scratch),
+                Some((field, bw, bh, back, min)) => {
+                    for (x, v) in values.iter_mut().enumerate() {
+                        let q = back(x as f64 + 0.5, y as f64 + 0.5);
+                        let fx = fast::clamp((q[0] - min[0] - 0.5) as f32, 0.0, (*bw - 2) as f32);
+                        let fy = fast::clamp((q[1] - min[1] - 0.5) as f32, 0.0, (*bh - 2) as f32);
+                        let (x0, y0) = (fx as usize, fy as usize);
+                        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+                        let at = |x: usize, y: usize| field.get(y * bw + x).copied().unwrap_or(0.0);
+                        let top = at(x0, y0) * (1.0 - tx) + at(x0 + 1, y0) * tx;
+                        let bottom = at(x0, y0 + 1) * (1.0 - tx) + at(x0 + 1, y0 + 1) * tx;
+                        *v = top * (1.0 - ty) + bottom * ty;
+                    }
+                }
+            }
+            if let Some(mode) = plain {
+                for (o, v) in row.iter_mut().zip(&values) {
+                    let mut t = fast::clamp((v - 0.5) * contrast + 0.5 + bright, 0.0, 1.0);
+                    if invert {
+                        t = 1.0 - t;
+                    }
+                    let c = [
+                        lo[0] + (hi[0] - lo[0]) * t,
+                        lo[1] + (hi[1] - lo[1]) * t,
+                        lo[2] + (hi[2] - lo[2]) * t,
+                        lo[3] + (hi[3] - lo[3]) * t,
+                    ];
+                    let ia = if c[3] > 0.0 { 1.0 / c[3] } else { 0.0 };
+                    *o = composite(*o, [c[0] * ia, c[1] * ia, c[2] * ia, c[3]], mode, opacity);
+                }
+                continue;
+            }
             for (o, v) in row.iter_mut().zip(&values) {
                 let mut t = fast::clamp((v - 0.5) * contrast + 0.5 + bright, 0.0, 1.0);
+                if t > fold {
+                    t = fast::max(2.0 * fold - t, 0.0);
+                }
                 if invert {
                     t = 1.0 - t;
                 }
+                let (a, b, f) = match mid {
+                    Some(m) if t < 0.5 => (lo, m, t * 2.0),
+                    Some(m) => (m, hi, t * 2.0 - 1.0),
+                    None => (lo, hi, t),
+                };
                 let c = [
-                    lo[0] + (hi[0] - lo[0]) * t,
-                    lo[1] + (hi[1] - lo[1]) * t,
-                    lo[2] + (hi[2] - lo[2]) * t,
-                    lo[3] + (hi[3] - lo[3]) * t,
+                    a[0] + (b[0] - a[0]) * f,
+                    a[1] + (b[1] - a[1]) * f,
+                    a[2] + (b[2] - a[2]) * f,
+                    a[3] + (b[3] - a[3]) * f,
                 ];
                 let ia = if c[3] > 0.0 { 1.0 / c[3] } else { 0.0 };
-                *o = composite(*o, [c[0] * ia, c[1] * ia, c[2] * ia, c[3]], mode, opacity);
+                *o = combine(*o, [c[0] * ia, c[1] * ia, c[2] * ia, c[3]], mode, opacity, under);
             }
         }
     });

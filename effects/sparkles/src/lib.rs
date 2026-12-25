@@ -10,6 +10,10 @@
 //! * is drawn as a soft core plus *Spikes* thin rays `(1 − d/R)² · exp(−(across/w)²)`;
 //! * is *Color*, or with *Color Variety* a random hue around it.
 //!
+//! *Axis Star* replaces the randomly turned spikes by an eight-pointed star with its own
+//! length and strength per direction; red, green and blue can have their own sizes, and the
+//! whole field can move.
+//!
 //! Added over the layer (or alone with *Output*).
 
 #![deny(
@@ -25,10 +29,11 @@
 use majestic_core::color::LUMA_709;
 use majestic_core::fast::sin_turns;
 use majestic_core::noise::{hash2, hash32, unit};
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, popup, slider};
+use majestic_core::finish::{BLEND, LIGHT};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, popup, slider, join};
 use majestic_core::{Error, Frame, MAX_PIXELS, par};
 
-pub const PARAMS: &[ParamDef] = &[
+const OWN: &[ParamDef] = &[
     slider("count", "Count", 120.0, 0.0, 5000.0, 0.0, 600.0, 0),
     slider("size", "Size", 16.0, 1.0, 1000.0, 2.0, 120.0, 1),
     slider("spikes", "Spikes", 4.0, 0.0, 12.0, 0.0, 8.0, 0),
@@ -40,7 +45,24 @@ pub const PARAMS: &[ParamDef] = &[
     slider("threshold", "Threshold %", 70.0, 0.0, 100.0, 0.0, 100.0, 1),
     slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
     popup("output", "Output", &["Over the Layer", "Sparkles Only"], 0),
+    popup("layout", "Spike Layout", &["Random Turn", "Axis Star"], 0),
+    angle("spikeTurn", "Rotate Spikes", 0.0),
+    slider("brightX", "Brightness Horizontal %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("brightY", "Brightness Vertical %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("brightD1", "Brightness Diagonal 1 %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("brightD2", "Brightness Diagonal 2 %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("sizeX", "Size Horizontal %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("sizeY", "Size Vertical %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("sizeD1", "Size Diagonal 1 %", 50.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("sizeD2", "Size Diagonal 2 %", 50.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("sizeRed", "Size Red %", 100.0, 1.0, 400.0, 10.0, 200.0, 0),
+    slider("sizeGreen", "Size Green %", 100.0, 1.0, 400.0, 10.0, 200.0, 0),
+    slider("sizeBlue", "Size Blue %", 100.0, 1.0, 400.0, 10.0, 200.0, 0),
+    // Pixels per second.
+    slider("moveX", "Move Speed X", 0.0, -4000.0, 4000.0, -300.0, 300.0, 1),
+    slider("moveY", "Move Speed Y", 0.0, -4000.0, 4000.0, -300.0, 300.0, 1),
 ];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + LIGHT.len() + 1 }>(&[OWN, &[BLEND], LIGHT]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.sparkles",
@@ -74,6 +96,10 @@ pub fn twinkle(rate: f32, phase: f32, t: f32) -> f32 {
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    majestic_core::finish::light(frame, p, time, PARAMS, draw)
+}
+
+fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
@@ -95,6 +121,15 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let seed = fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32;
     let t = fin(time, 0.0) as f32;
     let (wf, hf) = (w as f32, h as f32);
+    let pct = |id: &str| (p.f(id) / 100.0) as f32;
+    let axis = p.e("layout") == 1;
+    let turned = (p.f("spikeTurn") / 360.0).rem_euclid(1.0) as f32;
+    let shift = [p.f("moveX") as f32 * s * t, p.f("moveY") as f32 * s * t];
+    // Axis Star: horizontal, vertical and the two diagonals, each with its own length and strength.
+    let star: [(f32, f32, f32); 4] = [(0.0, pct("sizeX"), pct("brightX")), (0.25, pct("sizeY"), pct("brightY")), (0.125, pct("sizeD1"), pct("brightD1")), (0.375, pct("sizeD2"), pct("brightD2"))];
+    let channels = ["sizeRed", "sizeGreen", "sizeBlue"].map(pct);
+    let even = channels[0] == channels[1] && channels[1] == channels[2];
+    let widest = channels[0].max(channels[1]).max(channels[2]) * if axis { star.iter().fold(1.0f32, |m, a| m.max(a.1)) } else { 1.0 };
     let lum = |x: f32, y: f32| -> f32 {
         let (xi, yi) = ((x as usize).min(w - 1), (y as usize).min(h - 1));
         frame.pixels.get(yi * w + xi).map_or(0.0, |q| {
@@ -115,7 +150,10 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 break;
             }
         }
-        let Some([cx, cy]) = pos else { continue };
+        let Some([mut cx, mut cy]) = pos else { continue };
+        if shift != [0.0; 2] {
+            (cx, cy) = ((cx + shift[0]).rem_euclid(wf), (cy + shift[1]).rem_euclid(hf));
+        }
         let rate = speed * (0.5 + unit(hash32(id ^ 1)));
         let k = twinkle(rate, unit(hash32(id ^ 2)), t) * bright;
         if k <= 1e-4 {
@@ -129,10 +167,12 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         } else {
             [col[0], col[1], col[2]]
         };
-        let dirs: Vec<[f32; 2]> = (0..spikes).map(|j| {
-            let tt = turn + j as f32 / spikes as f32 * 0.5;
-            [sin_turns(tt + 0.25), sin_turns(tt)]
-        }).collect();
+        let dir = |tt: f32, len: f32, gain: f32| (sin_turns(tt + 0.25), sin_turns(tt), len, gain);
+        let dirs: Vec<(f32, f32, f32, f32)> = if axis {
+            star.iter().filter(|a| a.1 > 0.0 && a.2 > 0.0).map(|a| dir(a.0 + turned, a.1, a.2)).collect()
+        } else {
+            (0..spikes).map(|j| dir(turn + turned + j as f32 / spikes as f32 * 0.5, 1.0, 1.0)).collect()
+        };
         sparkles.push((cx, cy, r, k, c, dirs));
     }
     let mut light = vec![[0.0f32; 3]; w * h];
@@ -142,23 +182,29 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let (cx, cy, r, k) = (*cx, *cy, *r, *k);
             let core = (r * 0.12).max(0.6);
             let thin = (r * 0.04).max(0.5);
-            let (x0, x1) = ((cx - r).floor().max(0.0) as usize, ((cx + r).ceil() as usize).min(w));
-            let (y0, y1) = ((cy - r).floor().max(0.0) as usize, ((cy + r).ceil() as usize).min(h));
+            let reach = r * widest;
+            let (x0, x1) = ((cx - reach).floor().max(0.0) as usize, ((cx + reach).ceil().max(0.0) as usize).min(w));
+            let (y0, y1) = ((cy - reach).floor().max(0.0) as usize, ((cy + reach).ceil().max(0.0) as usize).min(h));
             for y in y0.max(by)..y1.min(end) {
                 for x in x0..x1 {
                     let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
                     let d2 = dx * dx + dy * dy;
-                    let mut v = (-d2 / (2.0 * core * core)).exp();
-                    for d in dirs {
-                        // Each direction is a ray both ways (a spike pair).
-                        let along = (dx * d[0] + dy * d[1]).abs();
-                        let across = dx * d[1] - dy * d[0];
-                        let f = (1.0 - along / r).max(0.0);
-                        v += f * f * (-(across / thin).powi(2)).exp() * 0.8;
-                    }
+                    let value = |scale: f32| {
+                        let core = core * scale;
+                        let mut v = (-d2 / (2.0 * core * core)).exp();
+                        for d in dirs {
+                            // Each direction is a ray both ways (a spike pair).
+                            let along = (dx * d.0 + dy * d.1).abs();
+                            let across = dx * d.1 - dy * d.0;
+                            let f = (1.0 - along / (r * scale * d.2)).max(0.0);
+                            v += f * f * (-(across / thin).powi(2)).exp() * 0.8 * d.3;
+                        }
+                        v
+                    };
+                    let v = if even { [value(channels[0]); 3] } else { channels.map(value) };
                     if let Some(o) = band.get_mut((y - by) * w + x) {
                         for j in 0..3 {
-                            o[j] += v * k * c[j];
+                            o[j] += v[j] * k * c[j];
                         }
                     }
                 }

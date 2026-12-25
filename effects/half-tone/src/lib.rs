@@ -19,6 +19,11 @@
 //!   *Angle* + 15°, + 75° and + 0°, the angles printers use to avoid moiré, multiplied
 //!   together on *Paper* (subtractive mixing).
 //! * **Picture Colors**: dots in the cell's own colour on *Paper*.
+//! * **RGB**: red, green and blue dots of light on black.
+//!
+//! *Paper Dots* draws paper dots on ink, sized by the light. *Dot Width* stretches the screen,
+//! *Lighten* thins or fattens the marks, *Smooth Source* softens what the cells read, *Shift*
+//! moves the screen (and each colour's screen, in cells), *Ring Phase* moves the rings.
 
 #![deny(
     clippy::unwrap_used,
@@ -30,16 +35,18 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::finish::FILTER;
+use majestic_core::blur::gaussian_edges;
 use majestic_core::color::luma;
 use majestic_core::fast::sin_turns;
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, point, popup, slider};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, join, point, popup, slider};
 use majestic_core::sample::{Edge, Padded};
-use majestic_core::{Error, Frame, MAX_PIXELS, Px};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px};
 
 pub const PATTERNS: &[&str] = &["Dots", "Lines", "Rings"];
-pub const INKS: &[&str] = &["One Ink", "CMY", "Picture Colors"];
+pub const INKS: &[&str] = &["One Ink", "CMY", "Picture Colors", "RGB"];
 
-pub const PARAMS: &[ParamDef] = &[
+const OWN: &[ParamDef] = &[
     popup("pattern", "Pattern", PATTERNS, 0),
     popup("ink", "Ink", INKS, 0),
     slider("size", "Size", 12.0, 2.0, 2000.0, 3.0, 80.0, 1),
@@ -49,7 +56,21 @@ pub const PARAMS: &[ParamDef] = &[
     color("inkColor", "Ink Color", [0.02, 0.02, 0.03, 1.0]),
     color("paper", "Paper Color", [1.0, 0.98, 0.93, 1.0]),
     slider("mix", "Mix", 100.0, 0.0, 100.0, 0.0, 100.0, 1),
+    popup("dots", "Marks", &["Ink Marks", "Paper Marks"], 0),
+    slider("width", "Dot Width %", 100.0, 5.0, 1000.0, 25.0, 400.0, 0),
+    slider("lighten", "Lighten %", 0.0, -100.0, 100.0, -50.0, 50.0, 0),
+    slider("smooth", "Smooth Source", 0.0, 0.0, 500.0, 0.0, 30.0, 1),
+    slider("shiftX", "Shift X", 0.0, -30000.0, 30000.0, -200.0, 200.0, 1),
+    slider("shiftY", "Shift Y", 0.0, -30000.0, 30000.0, -200.0, 200.0, 1),
+    slider("redShiftX", "Red Shift X", 0.0, -100.0, 100.0, -1.0, 1.0, 2),
+    slider("redShiftY", "Red Shift Y", 0.0, -100.0, 100.0, -1.0, 1.0, 2),
+    slider("greenShiftX", "Green Shift X", 0.0, -100.0, 100.0, -1.0, 1.0, 2),
+    slider("greenShiftY", "Green Shift Y", 0.0, -100.0, 100.0, -1.0, 1.0, 2),
+    slider("blueShiftX", "Blue Shift X", 0.0, -100.0, 100.0, -1.0, 1.0, 2),
+    slider("blueShiftY", "Blue Shift Y", 0.0, -100.0, 100.0, -1.0, 1.0, 2),
+    slider("ringPhase", "Ring Phase", 0.0, -1000.0, 1000.0, 0.0, 1.0, 2),
 ];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.halftone",
@@ -72,6 +93,12 @@ pub struct Screen {
     pub pattern: usize,
     pub center: [f32; 2],
     pub soft: f32,
+    /// Cell width relative to its height.
+    pub wide: f32,
+    /// How far the screen is moved (pixels).
+    pub shift: [f32; 2],
+    /// Ring phase (in rings).
+    pub phase: f32,
 }
 
 impl Screen {
@@ -84,6 +111,9 @@ impl Screen {
             center,
             // Anti-aliasing half-width in pixels: at least half a pixel.
             soft: 0.5 + softness * size * 0.15,
+            wide: 1.0,
+            shift: [0.0; 2],
+            phase: 0.0,
         }
     }
 
@@ -91,17 +121,21 @@ impl Screen {
     /// dots the distance to the cell centre, for lines and rings the distance across.
     pub fn cell(&self, p: [f32; 2]) -> ([f32; 2], f32) {
         let s = self.size;
+        let p = [p[0] - self.shift[0], p[1] - self.shift[1]];
+        let back_to = |q: [f32; 2]| [q[0] + self.shift[0], q[1] + self.shift[1]];
         if self.pattern == 2 {
             let d = [p[0] - self.center[0], p[1] - self.center[1]];
             let r = (d[0] * d[0] + d[1] * d[1]).sqrt();
-            let ring = (r / s).floor() + 0.5;
+            let ring = (r / s - self.phase).floor() + 0.5 + self.phase;
             let k = if r > 1e-4 { ring * s / r } else { 0.0 };
-            return ([self.center[0] + d[0] * k, self.center[1] + d[1] * k], (r - ring * s).abs());
+            return (back_to([self.center[0] + d[0] * k, self.center[1] + d[1] * k]), (r - ring * s).abs());
         }
         // Into screen coordinates (turned by −angle).
         let u = [p[0] * self.cos + p[1] * self.sin, -p[0] * self.sin + p[1] * self.cos];
+        let u = [u[0] / self.wide, u[1]];
         let cu = [((u[0] / s).floor() + 0.5) * s, ((u[1] / s).floor() + 0.5) * s];
-        let back = [cu[0] * self.cos - cu[1] * self.sin, cu[0] * self.sin + cu[1] * self.cos];
+        let wu = cu[0] * self.wide;
+        let back = back_to([wu * self.cos - cu[1] * self.sin, wu * self.sin + cu[1] * self.cos]);
         let dist = if self.pattern == 1 {
             (u[1] - cu[1]).abs()
         } else {
@@ -133,7 +167,11 @@ fn straight(p: Px) -> [f32; 3] {
     if p[3] <= 1e-6 { [1.0; 3] } else { [p[0] / p[3], p[1] / p[3], p[2] / p[3]] }
 }
 
-pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
+pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    majestic_core::finish::filter(frame, p, time, draw)
+}
+
+fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
@@ -153,12 +191,31 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let ink_mode = p.e("ink");
     let ink = p.color("inkColor");
     let paper = p.color("paper");
-    let screens = if ink_mode == 1 {
+    let mut screens = if ink_mode == 1 || ink_mode == 3 {
         [turns + 15.0 / 360.0, turns + 75.0 / 360.0, turns].map(|t| Screen::new(size, t, pattern, center, soft))
     } else {
         [Screen::new(size, turns, pattern, center, soft); 3]
     };
-    let src = Padded::of(w, h, frame.pixels, Edge::Repeat);
+    let num = |id: &str, d: f64| fin(p.f(id), d) as f32;
+    let wide = (num("width", 100.0) / 100.0).clamp(0.05, 10.0);
+    let moved = [num("shiftX", 0.0) * s as f32, num("shiftY", 0.0) * s as f32];
+    let own = [["redShiftX", "redShiftY"], ["greenShiftX", "greenShiftY"], ["blueShiftX", "blueShiftY"]];
+    for (screen, ids) in screens.iter_mut().zip(own) {
+        screen.wide = wide;
+        screen.phase = num("ringPhase", 0.0).rem_euclid(1.0);
+        screen.shift = [0, 1].map(|k| moved[k] + if ink_mode == 1 || ink_mode == 3 { num(ids[k], 0.0).clamp(-100.0, 100.0) * size } else { 0.0 });
+    }
+    let lighten = num("lighten", 0.0).clamp(-100.0, 100.0) / 100.0;
+    let reverse = p.e("dots") == 1;
+    let soften = fin(p.f("smooth"), 0.0).clamp(0.0, 500.0) * s / 2.0;
+    let src = if soften > 0.0 {
+        let b = gaussian_edges(&Image::from_pixels(w, h, frame.pixels), soften, soften, Edge::Repeat);
+        Padded::new(&b, Edge::Repeat)
+    } else {
+        Padded::of(w, h, frame.pixels, Edge::Repeat)
+    };
+    // The size of a mark for a tone `l` (0 black to 1 white).
+    let tone = move |l: f32| (if reverse { l } else { 1.0 - l }) - lighten;
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (i, px) in band.iter_mut().enumerate() {
             let pt = [(i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5];
@@ -169,17 +226,26 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                     let mut o = [paper[0], paper[1], paper[2]];
                     for ch in 0..3 {
                         let (at, dist) = screens[ch].cell(pt);
-                        let k = 1.0 - straight(src.at(at[0], at[1]))[ch];
-                        o[ch] *= 1.0 - screens[ch].coverage(k, dist);
+                        let k = tone(straight(src.at(at[0], at[1]))[ch]);
+                        let cov = screens[ch].coverage(k, dist);
+                        // (Paper marks: what the mark covers stays, the rest is inked.)
+                        o[ch] *= if reverse { cov } else { 1.0 - cov };
                     }
                     o
                 }
+                3 => [0, 1, 2].map(|ch| {
+                    let (at, dist) = screens[ch].cell(pt);
+                    let v = straight(src.at(at[0], at[1]))[ch];
+                    // Dots of light, as big as the channel is bright.
+                    screens[ch].coverage(if reverse { 1.0 - v } else { v } - lighten, dist)
+                }),
                 m => {
                     let (at, dist) = screens[0].cell(pt);
                     let rgb = straight(src.at(at[0], at[1]));
-                    let cov = screens[0].coverage(1.0 - luma(rgb).clamp(0.0, 1.0), dist);
+                    let cov = screens[0].coverage(tone(luma(rgb).clamp(0.0, 1.0)), dist);
                     let inkc = if m == 2 { rgb } else { [ink[0], ink[1], ink[2]] };
-                    [0, 1, 2].map(|k| paper[k] + (inkc[k] - paper[k]) * cov)
+                    let (mark, ground) = if reverse { ([paper[0], paper[1], paper[2]], inkc) } else { (inkc, [paper[0], paper[1], paper[2]]) };
+                    [0, 1, 2].map(|k| ground[k] + (mark[k] - ground[k]) * cov)
                 }
             };
             let before = straight(orig);

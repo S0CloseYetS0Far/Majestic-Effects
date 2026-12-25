@@ -29,8 +29,14 @@
 //! edge, that pixel shows red at red's coverage. Because pixels are premultiplied, each colour
 //! value is ≤ its own sample's alpha ≤ the output alpha, so the result stays a valid pixel.
 //!
-//! *Edges* chooses what lies outside the frame: transparent (text, shapes, logos) or the
-//! nearest border pixel (footage that fills the frame, so the borders don't get coloured gaps).
+//! *Edges* chooses what lies outside the frame: transparent (text, shapes, logos), the
+//! nearest border pixel (footage that fills the frame, so the borders don't get coloured gaps),
+//! or the picture again, tiled or mirrored.
+//!
+//! *Red / Green / Blue Shift Extra* add to each colour's share of the shift, *Rotate Shift*
+//! turns every shift vector (a lens fringe becomes a swirl), *Amount X / Y* scale it each way,
+//! *Brightness Warp* pushes the colours along the slopes of the picture's own brightness
+//! (glassy edges), and *Spectrum Steps* smears a whole rainbow between red and blue.
 
 #![deny(
     clippy::unwrap_used,
@@ -47,7 +53,8 @@ use majestic_core::color::mix;
 use majestic_core::params::{
     AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider,
 };
-use majestic_core::sample::{Edge, Padded};
+use majestic_core::color::luma;
+use majestic_core::sample::{Edge, Padded, Wrap};
 use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const PARAMS: &[ParamDef] = &[
@@ -71,8 +78,17 @@ pub const PARAMS: &[ParamDef] = &[
         &["Red / Blue", "Green / Magenta"],
         0,
     ),
-    popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels"], 0),
+    popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels", "Tile", "Reflect"], 0),
     slider("mix", "Mix", 100.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("redExtra", "Red Shift Extra %", 0.0, -1000.0, 1000.0, -200.0, 200.0, 0),
+    slider("greenExtra", "Green Shift Extra %", 0.0, -1000.0, 1000.0, -200.0, 200.0, 0),
+    slider("blueExtra", "Blue Shift Extra %", 0.0, -1000.0, 1000.0, -200.0, 200.0, 0),
+    angle("shiftRotate", "Rotate Shift", 0.0),
+    slider("amountX", "Amount X %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("amountY", "Amount Y %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("lumaWarp", "Brightness Warp", 0.0, -1000.0, 1000.0, -60.0, 60.0, 1),
+    slider("warpSmooth", "Brightness Warp Smoothness", 12.0, 0.5, 500.0, 1.0, 60.0, 1),
+    slider("steps", "Spectrum Steps", 1.0, 1.0, 32.0, 1.0, 16.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -162,19 +178,34 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let amount = (p.f("mix") / 100.0) as f32;
     let offset = p.f("offsetDistance") * frame.scale;
     let fringe = p.f("fringe") * frame.scale;
-    if amount <= 0.0 || (offset == 0.0 && fringe == 0.0) {
+    let num = |id: &str, fb: f64, lo: f64, hi: f64| {
+        let v = p.f(id);
+        if v.is_finite() { v.clamp(lo, hi) } else { fb }
+    };
+    let luma_warp = (num("lumaWarp", 0.0, -1000.0, 1000.0) * frame.scale) as f32;
+    if amount <= 0.0 || (offset == 0.0 && fringe == 0.0 && luma_warp == 0.0) {
         return Ok(());
     }
     let dir = direction(p.f("offsetAngle"));
     let v = [dir[0] * offset, dir[1] * offset];
     let c = p.point("center", [w as f64, h as f64]);
     let falloff = p.f("falloff");
-    let weights = channel_weights(p.e("spectrum"));
-    let edge = if p.e("edges") == 1 {
-        Edge::Repeat
-    } else {
-        Edge::Transparent
+    let mut weights = channel_weights(p.e("spectrum"));
+    for (wt, id) in weights.iter_mut().zip(["redExtra", "greenExtra", "blueExtra"]) {
+        *wt += num(id, 0.0, -1000.0, 1000.0) / 100.0;
+    }
+    let edges = p.e("edges");
+    let edge = if edges == 0 { Edge::Transparent } else { Edge::Repeat };
+    let wrap = match edges {
+        2 => Wrap::Tile,
+        3 => Wrap::Reflect,
+        _ => Wrap::No,
     };
+    let turn = (num("shiftRotate", 0.0, -1e9, 1e9) % 360.0).to_radians();
+    let (tsn, tcs) = (turn.sin() as f32, turn.cos() as f32);
+    let (ax, ay) = ((num("amountX", 100.0, 0.0, 1000.0) / 100.0) as f32, (num("amountY", 100.0, 0.0, 1000.0) / 100.0) as f32);
+    let reshaped = tsn != 0.0 || tcs != 1.0 || ax != 1.0 || ay != 1.0;
+    let steps = num("steps", 1.0, 1.0, 32.0).round() as usize;
     // The farthest corner from the centre: the lens shift reaches Fringe Size there.
     let r_max = [
         [0.0, 0.0],
@@ -204,6 +235,75 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     if w == 0 {
         return Ok(());
     }
+    // Brightness Warp: the slope of the picture's blurred brightness.
+    let lens = (luma_warp != 0.0).then(|| {
+        let sigma = num("warpSmooth", 12.0, 0.5, 500.0) * frame.scale;
+        let px = &*frame.pixels;
+        let mut l: Vec<f32> = majestic_core::par::map(px.len(), |i| luma([px[i][0], px[i][1], px[i][2]]));
+        majestic_core::blur::gaussian1(&mut l, w, h, sigma, sigma);
+        (l, (sigma * 2.5) as f32)
+    });
+    // The spectrum: where each step sits between the red, green and blue shifts, and how much
+    // it counts in each colour.
+    let spectrum: Vec<(f32, [f32; 3])> = if steps < 3 {
+        Vec::new()
+    } else {
+        let at = |i: usize| {
+            let t = i as f32 / (steps - 1) as f32;
+            let shift = if t < 0.5 { wt[0] + (wt[1] - wt[0]) * 2.0 * t } else { wt[1] + (wt[2] - wt[1]) * (2.0 * t - 1.0) };
+            (shift, [(1.0 - 2.0 * t).max(0.0), 1.0 - (2.0 * t - 1.0).abs(), (2.0 * t - 1.0).max(0.0)])
+        };
+        let mut all: Vec<(f32, [f32; 3])> = (0..steps).map(at).collect();
+        for c in 0..3 {
+            let sum: f32 = all.iter().map(|s| s.1[c]).sum();
+            all.iter_mut().for_each(|s| s.1[c] /= sum.max(1e-6));
+        }
+        all
+    };
+    // Nothing but the two shifts: the short loop.
+    if lens.is_none() && !reshaped && wrap == Wrap::No && spectrum.is_empty() {
+        majestic_core::par::rows(frame.pixels, w, |y0, band| {
+            for (y, row) in band
+                .chunks_exact_mut(w)
+                .enumerate()
+                .map(|(i, r)| (y0 + i, r))
+            {
+                let py = y as f32 + 0.5;
+                let dy = py - cy;
+                for (x, o) in row.iter_mut().enumerate() {
+                    let px = x as f32 + 0.5;
+                    let dx = px - cx;
+                    // The lens shift (see `radial_shift`): along (dx, dy) / r, of length
+                    // fringe · (r / r_max)^falloff, with the curve from the table.
+                    let r = (dx * dx + dy * dy).sqrt();
+                    let u = if r > 1e-6 {
+                        fr * curve.at(r * inv_r_max) / r
+                    } else {
+                        0.0
+                    };
+                    let (sx, sy) = (vx + dx * u, vy + dy * u);
+                    let mut out = [0.0f32; 4];
+                    for ch in 0..3 {
+                        // Moving channel `ch` by `wt · shift` means reading it at p − wt · shift.
+                        let s = src.at(px - wt[ch] * sx, py - wt[ch] * sy);
+                        out[ch] = s[ch];
+                        out[3] = out[3].max(s[3]);
+                    }
+                    *o = if amount >= 1.0 {
+                        out
+                    } else {
+                        mix(*o, out, amount)
+                    };
+                }
+            }
+        });
+        return Ok(());
+    }
+    let (wf, hf) = (w as f32, h as f32);
+    let sample = |x: f32, y: f32| match wrap {
+        Wrap::No => src.at(x, y),
+        _ => src.at(wrap.fold(x, wf), wrap.fold(y, hf)),
+    };
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (y, row) in band
             .chunks_exact_mut(w)
@@ -223,13 +323,33 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 } else {
                     0.0
                 };
-                let (sx, sy) = (vx + dx * u, vy + dy * u);
+                let (mut sx, mut sy) = (vx + dx * u, vy + dy * u);
+                if let Some((l, gain)) = &lens {
+                    let at = |x: usize, y: usize| l.get(y.min(h - 1) * w + x.min(w - 1)).copied().unwrap_or(0.0);
+                    let gx = (at(x + 1, y) - at(x.saturating_sub(1), y)) * 0.5 * gain;
+                    let gy = (at(x, y + 1) - at(x, y.saturating_sub(1))) * 0.5 * gain;
+                    sx += gx.clamp(-1.0, 1.0) * luma_warp;
+                    sy += gy.clamp(-1.0, 1.0) * luma_warp;
+                }
+                if reshaped {
+                    (sx, sy) = ((sx * tcs - sy * tsn) * ax, (sx * tsn + sy * tcs) * ay);
+                }
                 let mut out = [0.0f32; 4];
-                for ch in 0..3 {
-                    // Moving channel `ch` by `wt · shift` means reading it at p − wt · shift.
-                    let s = src.at(px - wt[ch] * sx, py - wt[ch] * sy);
-                    out[ch] = s[ch];
-                    out[3] = out[3].max(s[3]);
+                if spectrum.is_empty() {
+                    for ch in 0..3 {
+                        // Moving channel `ch` by `wt · shift` means reading it at p − wt · shift.
+                        let s = sample(px - wt[ch] * sx, py - wt[ch] * sy);
+                        out[ch] = s[ch];
+                        out[3] = out[3].max(s[3]);
+                    }
+                } else {
+                    for (k, share) in &spectrum {
+                        let s = sample(px - k * sx, py - k * sy);
+                        for ch in 0..3 {
+                            out[ch] += s[ch] * share[ch];
+                        }
+                        out[3] = out[3].max(s[3]);
+                    }
                 }
                 *o = if amount >= 1.0 {
                     out

@@ -35,7 +35,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_EdgeBlur");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 5);
+    assert_eq!(flat_len(PARAMS), 5 + 11 + 3 + 4);
 }
 
 #[test]
@@ -65,4 +65,42 @@ fn edge_blur_softens_only_the_edge_and_deband_dithers() {
     assert!(d.data.iter().any(|p| (p[0] - 0.5).abs() > 1e-4), "dithered");
     assert!(d.data.iter().all(|p| (p[0] - 0.5).abs() < 2.0 / 255.0));
     assert_eq!(run(&img, &[("amount", &[0.0])]), img);
+}
+
+#[test]
+fn widths_edge_controls_and_smooth_luma_chroma() {
+    let img = noisy_step();
+    let across = run(&img, &[("radius", &[4.0]), ("keep", &[15.0]), ("widthX", &[0.0]), ("widthY", &[0.0])]);
+    assert!(across.data.iter().zip(&img.data).all(|(a, b)| (a[0] - b[0]).abs() < 1e-5));
+    let changed = |o: &Image| o.data.iter().zip(&img.data).filter(|(a, b)| (a[0] - b[0]).abs() > 0.005).count();
+    let base: &[(&str, &[f64])] = &[("mode", &[1.0]), ("radius", &[6.0]), ("keep", &[5.0]), ("edgeThreshold", &[10.0])];
+    let plain = run(&img, base);
+    let wide = run(&img, &[base, &[("edgeWidth", &[6.0])]].concat());
+    assert!(changed(&wide) > changed(&plain), "{} {}", changed(&wide), changed(&plain));
+    assert_eq!(changed(&run(&img, &[base, &[("edgeThreshold", &[100.0])]].concat())), 0);
+    assert_eq!(changed(&run(&img, &[base, &[("edgeStrength", &[0.0])]].concat())), 0);
+    let matte = run(&img, &[base, &[("show", &[1.0])]].concat());
+    assert!(matte.data[15 * 60 + 30][0] > 0.5 && matte.data[15 * 60 + 5][0] < 0.5);
+    // Grey noise is all luma: none of it goes without Smooth Luma.
+    let kept = run(&img, &[("radius", &[4.0]), ("keep", &[15.0]), ("smoothLuma", &[0.0])]);
+    assert_eq!(changed(&kept), 0);
+}
+
+#[test]
+fn skin_smooth_works_only_on_skin() {
+    let (w, h) = (40, 20);
+    let mut img = Image::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let n = ((x * 7 + y * 13) % 5) as f32 * 0.02 - 0.04;
+            let c = if x < 20 { [0.749, 0.498, 0.345] } else { [0.1, 0.3, 0.8] };
+            img.data[y * w + x] = [c[0] + n, c[1] + n, c[2] + n, 1.0];
+        }
+    }
+    let o = run(&img, &[("mode", &[3.0]), ("radius", &[4.0]), ("texture", &[0.0])]);
+    let rough = |img: &Image, x0: usize| (x0..x0 + 8).map(|x| (img.data[10 * w + x + 1][0] - img.data[10 * w + x][0]).abs()).sum::<f32>();
+    assert!(rough(&o, 5) < rough(&img, 5) * 0.5, "skin smoothed");
+    assert!((rough(&o, 28) - rough(&img, 28)).abs() < 1e-4, "blue untouched");
+    let tex = run(&img, &[("mode", &[3.0]), ("radius", &[4.0]), ("texture", &[100.0])]);
+    assert!(rough(&tex, 5) > rough(&o, 5));
 }

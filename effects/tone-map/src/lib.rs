@@ -14,7 +14,12 @@
 //!
 //! Brightness is Rec. 709 luma of the straight colour, clamped to 0–1, then shaped by
 //! **Balance** (a gamma: positive pushes more of the picture towards the light colours) and
-//! **Contrast** (an S-curve about the middle). The map itself is a 1024-entry table, so each
+//! **Contrast** (an S-curve about the middle). Before that: the brightness can be measured
+//! with other red, green and blue weights, scaled by *Brightness*, turned round (*Invert*) and
+//! *Threshold* picks which level lands in the middle. *Band Softness* hardens the steps of any
+//! mode but Pseudo Color, which has *Repeats* (the spectrum several times over) and *Hue
+//! Shift*. *Keep Source Color* puts some of the original colour back over the mapped one.
+//! The map itself is a 1024-entry table, so each
 //! pixel costs one look-up. *Mix* blends with the original; alpha is kept.
 
 #![deny(
@@ -27,13 +32,14 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::finish::FILTER;
 use majestic_core::color::luma;
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, popup, slider};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, join, popup, slider};
 use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const TONES: &[&str] = &["Monochrome", "Duotone", "Tritone", "Quadtone", "Pseudo Color", "Multitone"];
 
-pub const PARAMS: &[ParamDef] = &[
+const OWN: &[ParamDef] = &[
     popup("tones", "Tones", TONES, 1),
     color("color1", "Color 1 (Darks)", [0.04, 0.05, 0.22, 1.0]),
     color("color2", "Color 2", [0.95, 0.5, 0.18, 1.0]),
@@ -57,7 +63,17 @@ pub const PARAMS: &[ParamDef] = &[
     slider("at7", "Color 7 At %", 80.0, 0.0, 100.0, 0.0, 100.0, 1),
     slider("at8", "Color 8 At %", 100.0, 0.0, 100.0, 0.0, 100.0, 1),
     slider("softness", "Band Softness %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
+    checkbox("invert", "Invert Brightness", false),
+    slider("threshold", "Threshold %", 50.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("weightR", "Red Weight %", 21.26, -100.0, 200.0, 0.0, 100.0, 2),
+    slider("weightG", "Green Weight %", 71.52, -100.0, 200.0, 0.0, 100.0, 2),
+    slider("weightB", "Blue Weight %", 7.22, -100.0, 200.0, 0.0, 100.0, 2),
+    slider("brightness", "Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("cycles", "Pseudo Color Repeats", 1.0, 0.1, 50.0, 0.5, 8.0, 2),
+    angle("hueShift", "Pseudo Color Hue Shift", 0.0),
+    slider("keepColor", "Keep Source Color %", 0.0, -200.0, 400.0, 0.0, 100.0, 0),
 ];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.tonemap",
@@ -137,7 +153,11 @@ pub fn placed(stops: &[(f32, [f32; 3])], t: f32, soft: f32) -> [f32; 3] {
 
 const N: usize = 1024;
 
-pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
+pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    majestic_core::finish::filter(frame, p, time, draw)
+}
+
+fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     if frame.width.saturating_mul(frame.height) > MAX_PIXELS {
         return Err(Error::TooLarge);
     }
@@ -152,33 +172,96 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let st = stops(p.e("tones"), [col("color1"), col("color2"), col("color3"), col("color4")]);
     let fin = |v: f64| if v.is_finite() { v.clamp(-100.0, 100.0) as f32 } else { 0.0 };
     let (bal, con) = (fin(p.f("balance")), fin(p.f("contrast")) / 100.0);
-    let table: Vec<[f32; 3]> = if p.e("tones") == 5 {
+    let num = |id: &str, fb: f64, lo: f64, hi: f64| {
+        let v = p.f(id);
+        (if v.is_finite() { v.clamp(lo, hi) } else { fb }) as f32
+    };
+    let soft = num("softness", 100.0, 0.0, 100.0) / 100.0;
+    let mode = p.e("tones");
+    let table: Vec<[f32; 3]> = if mode == 4 {
+        let cycles = num("cycles", 1.0, 0.1, 50.0);
+        let turn = num("hueShift", 0.0, -1e6, 1e6);
+        let m = majestic_core::finish::hue_sat(f64::from(turn), 1.0);
+        (0..=N)
+            .map(|i| {
+                let t = shape(i as f32 / N as f32, bal, con) * cycles;
+                // Repeats run there and back, so the spectrum has no seam.
+                let t = if cycles == 1.0 { t } else { 1.0 - (t.rem_euclid(2.0) - 1.0).abs() };
+                let c = along(&st, t);
+                if turn == 0.0 { c } else { m.map(|r| (r[0] * c[0] + r[1] * c[1] + r[2] * c[2]).max(0.0)) }
+            })
+            .collect()
+    } else if mode < 4 && soft < 1.0 {
+        let n = st.len();
+        let st: Vec<(f32, [f32; 3])> = st.iter().enumerate().map(|(i, c)| (i as f32 / (n - 1).max(1) as f32, *c)).collect();
+        (0..=N).map(|i| placed(&st, shape(i as f32 / N as f32, bal, con), soft)).collect()
+    } else if mode == 5 {
         let pos = |k: usize| {
             let v = p.f(&format!("at{k}"));
             if v.is_finite() { (v.clamp(0.0, 100.0) / 100.0) as f32 } else { (k - 1) as f32 / 7.0 }
         };
         let st: Vec<(f32, [f32; 3])> = (1..=8).map(|k| (pos(k), col(&format!("color{k}")))).collect();
-        let soft = p.f("softness");
-        let soft = if soft.is_finite() { (soft.clamp(0.0, 100.0) / 100.0) as f32 } else { 1.0 };
         (0..=N).map(|i| placed(&st, shape(i as f32 / N as f32, bal, con), soft)).collect()
     } else {
         (0..=N).map(|i| along(&st, shape(i as f32 / N as f32, bal, con))).collect()
     };
+    let weights = [num("weightR", 21.26, -100.0, 200.0), num("weightG", 71.52, -100.0, 200.0), num("weightB", 7.22, -100.0, 200.0)];
+    let own = weights != [21.26, 71.52, 7.22];
+    let bright = num("brightness", 100.0, 0.0, 1000.0) / 100.0;
+    let invert = p.b("invert");
+    let th = (num("threshold", 50.0, 0.0, 100.0) / 100.0).clamp(1e-3, 1.0 - 1e-3);
+    let keep = num("keepColor", 0.0, -200.0, 400.0) / 100.0;
+    let plain = !own && bright == 1.0 && !invert && th == 0.5 && keep == 0.0;
+    // Brightness before the map, when any control of it is set.
+    let level = |rgb: [f32; 3], grey: f32| {
+        let mut l = if own { (rgb[0] * weights[0] + rgb[1] * weights[1] + rgb[2] * weights[2]) / 100.0 } else { grey } * bright;
+        if invert {
+            l = 1.0 - l.clamp(0.0, 1.0);
+        }
+        if th != 0.5 {
+            let v = l.clamp(0.0, 1.0);
+            l = if v < th { 0.5 * v / th } else { 0.5 + 0.5 * (v - th) / (1.0 - th) };
+        }
+        l
+    };
+    let at = |l: f32| -> [f32; 3] {
+        let x = if l.is_finite() { l.clamp(0.0, 1.0) * N as f32 } else { 0.0 };
+        let i = (x as usize).min(N - 1);
+        let f = x - i as f32;
+        let (c0, c1) = (table[i], table[i + 1]);
+        [0, 1, 2].map(|k| c0[k] + (c1[k] - c0[k]) * f)
+    };
     majestic_core::par::rows(frame.pixels, frame.width, |_, band| {
+        if plain {
+            for px in band.iter_mut() {
+                let a = px[3];
+                if a <= 1e-6 {
+                    continue;
+                }
+                let rgb = [px[0] / a, px[1] / a, px[2] / a];
+                let l = luma(rgb);
+                let x = if l.is_finite() { l.clamp(0.0, 1.0) * N as f32 } else { 0.0 };
+                let i = (x as usize).min(N - 1);
+                let f = x - i as f32;
+                let (c0, c1) = (table[i], table[i + 1]);
+                for k in 0..3 {
+                    let m = c0[k] + (c1[k] - c0[k]) * f;
+                    px[k] = (rgb[k] + (m - rgb[k]) * mix) * a;
+                }
+            }
+            return;
+        }
         for px in band.iter_mut() {
             let a = px[3];
             if a <= 1e-6 {
                 continue;
             }
             let rgb = [px[0] / a, px[1] / a, px[2] / a];
-            let l = luma(rgb);
-            let x = if l.is_finite() { l.clamp(0.0, 1.0) * N as f32 } else { 0.0 };
-            let i = (x as usize).min(N - 1);
-            let f = x - i as f32;
-            let (c0, c1) = (table[i], table[i + 1]);
+            let grey = luma(rgb);
+            let m = at(level(rgb, grey));
             for k in 0..3 {
-                let m = c0[k] + (c1[k] - c0[k]) * f;
-                px[k] = (rgb[k] + (m - rgb[k]) * mix) * a;
+                let v = (m[k] + (rgb[k] - grey) * keep).max(0.0);
+                px[k] = (rgb[k] + (v - rgb[k]) * mix) * a;
             }
         }
     });

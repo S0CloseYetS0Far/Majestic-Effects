@@ -22,7 +22,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_WarpTools");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 1 + 4 * 2 + 3 + 2 + 2 + 1 + 2 + 2 + 5);
+    assert_eq!(flat_len(PARAMS), 26 + 21 + 2);
 }
 
 #[test]
@@ -79,4 +79,30 @@ fn parallax_strips_slide_each_strip_its_own_way() {
     let (a, b) = (go(0.0), go(0.5));
     assert_ne!(a, card);
     assert_ne!(a, b, "strips drift");
+}
+
+#[test]
+fn picture_transform_wrap_and_new_controls_change_the_warps() {
+    let card = test_card(false);
+    let change = |mode: f64, id: &str, v: &[f64]| {
+        let base = run(&card, &[("mode", &[mode])], 0.3);
+        assert_ne!(run(&card, &[("mode", &[mode]), (id, v)], 0.3), base, "{id} in mode {mode}");
+    };
+    for mode in 0..8 {
+        change(f64::from(mode), "picShiftX", &[9.0]);
+        change(f64::from(mode), "picZoom", &[150.0]);
+    }
+    for (mode, id) in [(0.0, "bulgeX"), (1.0, "roll"), (2.0, "shearX"), (2.0, "scaleY"), (5.0, "twist"), (6.0, "stripAngle"), (6.0, "stripDepth"), (7.0, "fromRotate"), (7.0, "echoBias")] {
+        change(mode, id, &[30.0]);
+    }
+    change(5.0, "zoomCenter", &[20.0, 20.0]);
+    // Wrap: tiled corner pin fills the frame, a transform too; No empties what Repeat fills.
+    for mode in [0.0, 2.0] {
+        let tiled = run(&card, &[("mode", &[mode]), ("wrapMode", &[3.0])], 0.0);
+        let plain = run(&card, &[("mode", &[mode])], 0.0);
+        let empty = |o: &Image| o.data.iter().filter(|p| p[3] == 0.0).count();
+        assert!(empty(&tiled) < empty(&plain), "mode {mode}: {} {}", empty(&tiled), empty(&plain));
+    }
+    run(&Image::new(1, 1), &[("mode", &[7.0]), ("fromZoom", &[f64::NAN]), ("steps", &[1e300])], 0.0);
+    run(&Image::new(0, 0), &[("mode", &[5.0]), ("twist", &[1e300])], 0.0);
 }

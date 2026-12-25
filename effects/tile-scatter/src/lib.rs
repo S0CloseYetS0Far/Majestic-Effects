@@ -78,6 +78,9 @@ pub const PARAMS: &[ParamDef] = &[
     slider("duration", "Tile Duration", 40.0, 1.0, 100.0, 1.0, 100.0, 1),
     angle("rotation", "Rotation", 90.0),
     slider("seed", "Seed", 1.0, 0.0, 100_000.0, 0.0, 1000.0, 0),
+    popup("transition", "Transition", &["Tiles Leave", "Tiles Arrive"], 0),
+    slider("tileHeight", "Tile Height %", 100.0, 5.0, 1000.0, 10.0, 400.0, 0),
+    slider("slow", "Slow In / Out %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -126,7 +129,16 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
     }
-    let prog = progress(p.f("progress"));
+    let mut prog = progress(p.f("progress"));
+    // Arriving is leaving played backwards: the tiles gather until the layer is whole.
+    if p.e("transition") == 1 {
+        prog = 1.0 - prog;
+    }
+    let slow = p.f("slow");
+    if slow.is_finite() && slow > 0.0 {
+        let k = (slow.min(100.0) / 100.0) as f32;
+        prog += (prog * prog * (3.0 - 2.0 * prog) - prog) * k;
+    }
     if w == 0 || h == 0 || prog <= 0.0 {
         return Ok(());
     }
@@ -144,7 +156,9 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
 
     // Grid with whole-pixel edges.
     let cols = (p.f("columns").round() as usize).clamp(1, w);
-    let rows = ((h as f64 * cols as f64 / w as f64).round() as usize).clamp(1, h.min(4000));
+    let tall = p.f("tileHeight");
+    let tall = if tall.is_finite() { tall.clamp(5.0, 1000.0) / 100.0 } else { 1.0 };
+    let rows = ((h as f64 * cols as f64 / w as f64 / tall).round() as usize).clamp(1, h.min(4000));
     let xb: Vec<usize> = (0..=cols).map(|i| i * w / cols).collect();
     let yb: Vec<usize> = (0..=rows).map(|j| j * h / rows).collect();
 

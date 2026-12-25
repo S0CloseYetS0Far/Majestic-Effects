@@ -21,7 +21,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_SwishPan");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 8);
+    assert_eq!(flat_len(PARAMS), 16);
 }
 
 #[test]
@@ -107,6 +107,50 @@ fn shifted_rows_match_bilinear_samples() {
         for c in 0..4 {
             let want = offsets.iter().map(|o| src.at(x + o[0], y + o[1])[c]).sum::<f32>() / offsets.len() as f32;
             assert!((g[c] - want).abs() < 1e-4, "pixel {i}: {} is not {want}", g[c]);
+        }
+    }
+}
+
+#[test]
+fn whip_on_edges_blur_angle_brightness_and_slow_ends_work() {
+    let white = Image { width: 100, height: 50, data: vec![[1.0; 4]; 5000] };
+    let on: &[f64] = &[1.0];
+    assert!(run(&white, &[("transition", on), ("progress", &[0.0])]).data.iter().all(|p| *p == [0.0; 4]));
+    assert_eq!(run(&white, &[("transition", on), ("progress", &[100.0])]), white);
+    let still: &[f64] = &[0.0];
+    let at = |set: &[(&str, &[f64])]| {
+        let mut all = vec![("progress", &[40.0][..]), ("blur", still)];
+        all.extend_from_slice(set);
+        run(&white, &all)
+    };
+    // Repeated edges fill what the pan uncovers.
+    assert!(coverage(&at(&[])) < 0.8);
+    for w in [1.0, 2.0] {
+        assert!(coverage(&at(&[("edges", &[w])])) > 0.99);
+    }
+    // Slow ends hold the layer back early on.
+    assert!(coverage(&at(&[("slowIn", &[100.0])])) > coverage(&at(&[])) + 0.01);
+    // A blur turned across a sideways pan smears the top and bottom edges, not the leading one.
+    let across = run(&white, &[("progress", &[50.0]), ("blurAngle", &[90.0]), ("blur", &[20.0])]);
+    assert!(across.data[2 * 100 + 90][3] < 0.9 && across.data[25 * 100 + 90][3] > 0.99);
+    assert!(across.data[25 * 100 + 45][3] < 0.01);
+    let bright = at(&[("brightness", &[200.0])]);
+    assert!(bright.data[25 * 100 + 90][0] > 1.5);
+    // Center changes where a turn pivots.
+    let turned: &[f64] = &[90.0];
+    assert!(at(&[("rotate", turned)]) != at(&[("rotate", turned), ("center", &[0.0, 0.0])]));
+}
+
+#[test]
+fn odd_sizes_and_values_do_not_panic() {
+    for (w, h) in [(0, 0), (1, 1), (9, 1), (1, 9)] {
+        let img = Image { width: w, height: h, data: vec![[0.5, 0.5, 0.5, 1.0]; w * h] };
+        for v in [f64::NAN, 1e30, -1e30] {
+            let val = [v];
+            let mut set: Vec<(&str, &[f64])> = PARAMS.iter().skip(1).filter(|d| d.id != "center").map(|d| (d.id, val.as_slice())).collect();
+            set.push(("progress", &[50.0]));
+            run(&img, &set);
+            run(&img, &[("progress", &[50.0]), ("edges", &[2.0]), ("blur", &val), ("blurAngle", &val)]);
         }
     }
 }

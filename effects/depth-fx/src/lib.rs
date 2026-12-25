@@ -26,6 +26,11 @@
 //! Shaped blurs gather taps of the shape scaled to each blur size, on a smaller copy of the
 //! picture for large sizes (at most 13 × 13 taps), then scaled back up.
 //!
+//! *Near Size* / *Far Size* scale the blur in front of and behind the focus, *Near Fog* / *Far
+//! Fog* lay *Fog Color* over the out-of-focus parts of Depth Blur and Defocus, *Rel Height*
+//! squeezes the lens shape and *Roundness* rounds its corners. *Glow Color* tints Depth Glow.
+//! *Depth From* reads the map's brightness or its alpha.
+//!
 //! *Show Depth* shows the distance as grey (near white) to check the map.
 
 #![deny(
@@ -72,6 +77,14 @@ pub const PARAMS: &[ParamDef] = &[
     slider("blades", "Blades", 6.0, 3.0, 16.0, 3.0, 12.0, 0),
     angle("bokehRotate", "Bokeh Rotate", 0.0),
     layer("kernel", "Kernel Layer"),
+    slider("nearSize", "Near Size %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("farSize", "Far Size %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("nearFog", "Near Fog %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("farFog", "Far Fog %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("relHeight", "Rel Height %", 100.0, 10.0, 400.0, 25.0, 200.0, 0),
+    slider("roundness", "Roundness %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    color("glowColor", "Glow Color", [1.0, 1.0, 1.0, 1.0]),
+    popup("depthFrom", "Depth From", &["Brightness", "Alpha"], 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -122,13 +135,22 @@ impl Kernel {
 
     /// A round disc, or a polygon of `blades` sides turned by `turn` radians.
     pub fn shape(blades: Option<u32>, turn: f32) -> Kernel {
-        Kernel::from_fn(|u, v| {
+        Kernel::lens(blades, turn, 0.0, 1.0)
+    }
+
+    /// [`Kernel::shape`] with a polygon's sides bent towards the circle by `round` (0–1) and the
+    /// whole shape `tall` times as high as wide (at most as large as the grid).
+    pub fn lens(blades: Option<u32>, turn: f32, round: f32, tall: f32) -> Kernel {
+        let (wide, high) = if tall > 1.0 { (1.0 / tall, 1.0) } else { (1.0, tall) };
+        Kernel::from_fn(move |u, v| {
+            let (u, v) = (u / wide, v / high);
             let r = (u * u + v * v).sqrt();
             let edge = match blades {
                 Some(n) if n >= 3 => {
                     let seg = std::f32::consts::TAU / n as f32;
                     let t = (v.atan2(u) - turn).rem_euclid(seg) - seg / 2.0;
-                    (seg / 2.0).cos() / t.cos()
+                    let flat = (seg / 2.0).cos() / t.cos();
+                    flat + (1.0 - flat) * round
                 }
                 _ => 1.0,
             };
@@ -324,7 +346,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         return Ok(());
     };
     let near_black = p.b("nearBlack");
-    let z = distances(&depth, near_black);
+    let z = if p.e("depthFrom") == 1 {
+        par::map(depth.len(), |i| {
+            let a = depth[i][3].clamp(0.0, 1.0);
+            if near_black { a } else { 1.0 - a }
+        })
+    } else {
+        distances(&depth, near_black)
+    };
     if p.b("showDepth") {
         par::each(frame.pixels, |i, px| {
             let v = 1.0 - z[i];
@@ -345,7 +374,15 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             if sigma <= 0.05 {
                 return Ok(());
             }
-            let amount: Vec<f32> = par::map(z.len(), |i| band(z[i]).min(1.0));
+            let big = |id: &str| (fin(p.f(id), 100.0).clamp(0.0, 1000.0) / 100.0) as f32;
+            let (near, far) = (big("nearSize"), big("farSize"));
+            // The stack reaches the larger of the two; each side takes its share of it.
+            let most = near.max(far);
+            if most <= 0.0 {
+                return Ok(());
+            }
+            let sigma = sigma * f64::from(most);
+            let amount: Vec<f32> = par::map(z.len(), |i| band(z[i]).min(1.0) * if z[i] < focus { near } else { far } / most);
             let boosted = (mode == 1).then(|| {
                 let thr = pct("hiThreshold", 75.0);
                 let boost = (fin(p.f("boost"), 300.0).clamp(0.0, 5000.0) / 100.0) as f32;
@@ -358,9 +395,10 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
                     [q[0] * g, q[1] * g, q[2] * g, q[3]]
                 })
             });
+            let tall = (fin(p.f("relHeight"), 100.0).clamp(10.0, 400.0) / 100.0) as f32;
             let kernel = match p.e("bokeh") {
-                1 => Some(Kernel::shape(None, 0.0)),
-                2 => Some(Kernel::shape(Some(fin(p.f("blades"), 6.0).clamp(3.0, 16.0) as u32), fin(p.f("bokehRotate"), 0.0).to_radians() as f32)),
+                1 => Some(Kernel::lens(None, 0.0, 0.0, tall)),
+                2 => Some(Kernel::lens(Some(fin(p.f("blades"), 6.0).clamp(3.0, 16.0) as u32), fin(p.f("bokehRotate"), 0.0).to_radians() as f32, pct("roundness", 0.0), tall)),
                 3 => {
                     if p.layer("kernel").is_none() {
                         return Err(Error::Message("pick a Kernel Layer (Bokeh Shape: Kernel Layer)"));
@@ -375,6 +413,17 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             };
             let out = depth_blur_shaped(frame.pixels, boosted.as_deref(), w, h, &amount, sigma, kernel.as_ref());
             par::copy(frame.pixels, &out);
+            // Haze over what is out of focus, by side.
+            let (near_fog, far_fog) = (pct("nearFog", 0.0), pct("farFog", 0.0));
+            if near_fog > 0.0 || far_fog > 0.0 {
+                let c = p.color("fogColor");
+                par::each(frame.pixels, |i, px| {
+                    let f = band(z[i]).min(1.0) * if z[i] < focus { near_fog } else { far_fog } * c[3];
+                    for ch in 0..3 {
+                        px[ch] += (c[ch] * px[3] - px[ch]) * f;
+                    }
+                });
+            }
         }
         2 | 3 => {
             let c = p.color("fogColor");
@@ -399,6 +448,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             let thr = pct("hiThreshold", 75.0);
             let k = (fin(p.f("glowStrength"), 100.0).clamp(0.0, 2000.0) / 100.0) as f32;
             let sigma = fin(p.f("glowRadius"), 40.0).clamp(0.0, 2000.0) * s / 2.0;
+            let tint = p.color("glowColor").map(|v| v.clamp(0.0, 100.0));
             let mut light = Image::new(w, h);
             let src: &[Px] = frame.pixels;
             par::each(&mut light.data, |i, o| {
@@ -410,7 +460,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
                 let inside = (1.0 - band(z[i]) * 10.0).clamp(0.0, 1.0);
                 let b = Brightness::MaxChannel.of([q[0] / a, q[1] / a, q[2] / a]);
                 let g = soft_threshold(b, thr, 0.05) * inside * k;
-                *o = [q[0] * g, q[1] * g, q[2] * g, 0.0];
+                *o = [q[0] * g * tint[0], q[1] * g * tint[1], q[2] * g * tint[2], 0.0];
             });
             if sigma > 0.05 {
                 blur::gaussian(&mut light, sigma, sigma);

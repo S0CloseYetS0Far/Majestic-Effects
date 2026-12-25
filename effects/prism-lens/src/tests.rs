@@ -29,7 +29,8 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_PrismLens");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 20);
+    // 18 own values and two points, then 18 values, 3 colours and 3 points; then the light controls.
+    assert_eq!(flat_len(PARAMS), 20 + (18 + 3 * 4 + 3 * 2) + 11 + 4);
 }
 
 #[test]
@@ -59,4 +60,46 @@ fn linear_and_radial_make_copies_and_only_shows_them_alone() {
     assert!(count(&line) > count(&single), "{} vs {}", count(&line), count(&single));
     assert!(count(&ring) > 0);
     assert_eq!(single.data[0][3], 0.0, "reflections only: transparent elsewhere");
+}
+
+#[test]
+fn each_later_control_changes_the_reflections() {
+    let go = |mode: f64, set: &[(&str, &[f64])]| {
+        let m = [mode];
+        let mut v: Vec<(&str, &[f64])> = vec![("mode", &m), ("position", &[65.0, 40.0]), ("size", &[30.0])];
+        v.extend_from_slice(set);
+        run(&v)
+    };
+    let sets: [(f64, &str, &[f64]); 14] = [
+        (0.0, "relWidth", &[40.0]),
+        (0.0, "reflectionOpacity", &[40.0]),
+        (0.0, "sourceRotate", &[70.0]),
+        (0.0, "flipX", &[1.0]),
+        (0.0, "flipY", &[1.0]),
+        (0.0, "blurSource", &[6.0]),
+        (0.0, "brightness", &[60.0]),
+        (0.0, "gradient", &[100.0]),
+        (1.0, "startOffset", &[20.0]),
+        (1.0, "bothWays", &[1.0]),
+        (1.0, "rows", &[2.0]),
+        (2.0, "startAngle", &[30.0]),
+        (2.0, "totalAngle", &[120.0]),
+        (0.0, "zoom", &[60.0]),
+    ];
+    for (mode, id, v) in sets {
+        assert_ne!(go(mode, &[(id, v)]), go(mode, &[]), "{id}");
+    }
+    // A softer threshold only shows on light near it: here the spot sits right on it.
+    let knee = |k: f64| go(0.0, &[("threshold", &[100.0]), ("thresholdSoft", &[k])]);
+    assert_ne!(knee(0.0), knee(50.0), "thresholdSoft");
+    let tiled = |w: f64| go(0.0, &[("zoom", &[20.0]), ("wrap", &[w])]);
+    assert_ne!(tiled(0.0), tiled(1.0), "wrap");
+    let glow = go(0.0, &[("glow", &[300.0]), ("glowThreshold", &[0.0])]);
+    assert_ne!(glow, go(0.0, &[]), "glow");
+    for (w, h) in [(0, 0), (1, 1), (1, 9)] {
+        let mut img = Image::new(w, h);
+        let flat = with(PARAMS, [w as f64, h as f64], &[("blurSource", &[50.0]), ("glow", &[100.0]), ("gradient", &[100.0]), ("wrap", &[1.0])]);
+        let mut frame = Frame { width: w, height: h, pixels: &mut img.data, scale: 1.0 };
+        render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
+    }
 }

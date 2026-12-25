@@ -34,7 +34,8 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_ColorRamp");
     assert_eq!(v["category"], "Majestic VFX");
     // 9 one-value parameters, 2 points and 3 colours.
-    assert_eq!(flat_len(PARAMS), 9 + 4 + 12);
+    // The original 25 values, then 9 newer controls.
+    assert_eq!(flat_len(PARAMS), 25 + 9);
 }
 
 #[test]
@@ -257,3 +258,40 @@ const GOLDEN: &[(&str, &str)] = &[
         "0b0615ff0e0615ff110614ff150714ff190714ff1e0714ff240814ff2a0813ff2f0813ff350813ff1c040a80000000000b0619ff0e0619ffa6a2a8ffa7a2a8ff190718ff1e0718ff240817ff950e0fff980f0fff360817ff1d040b80000000000a061dff494455ffffffffffffffffff514555ff1d071cff25081bffff1507ffff1507ff39091aff1e040d80000000000a0621ff0c0621ffa5a1acffa6a1acff140621ff1a0620ff29081eff990f13ff9b1013ff3b091dff1f050f8000000000090526ff0b0526ff0d0526ff0f0526ff100526ff0e0527ff350a20ff360a20ff3a0920ff3e0921ff210510800000000008052aff0f3f2cff14782dff14782eff13782eff0f772fff497f25ff414424ff3d0a23ff410a24ff2205128000000000060422bf092123bf0c3d24bf0c3d24bf0b3d25bf0a3d25bf33421dbf31251dbf30081dbf32071dbf1a040f600000000007042ddf08042ddf09042ddf09042ddf09042edf09032edf330924df360924df390924df3c0925df1f04137000000000",
     ),
 ];
+
+#[test]
+fn the_new_controls_work() {
+    let img = Image::new(64, 48);
+    let radial: &[(&str, &[f64])] = &[("shape", &[1.0]), ("start", &[32.0, 24.0]), ("end", &[32.0, 48.0]), ("dither", &[0.0])];
+    let go = |extra: &[(&str, &[f64])]| run(&img, &[radial, extra].concat());
+    let at = |o: &Image, x: usize, y: usize| o.data[y * 64 + x];
+    let plain = go(&[]);
+    let inner = go(&[("inner", &[50.0])]);
+    assert!((at(&inner, 32, 34)[0] - 0.06).abs() < 1e-5, "inside the inner radius: the start colour");
+    let wide = go(&[("relWidth", &[200.0])]);
+    assert!(at(&wide, 52, 24)[0] < at(&plain, 52, 24)[0] - 0.1);
+    assert!((at(&wide, 32, 40)[0] - at(&plain, 32, 40)[0]).abs() < 1e-3, "along the axis (half a pixel off it) unchanged");
+    let swapped = go(&[("swapColors", &[1.0])]);
+    assert!((at(&swapped, 32, 24)[0] - at(&plain, 32, 47)[0]).abs() < 0.03);
+    for (id, v) in [("brightness", 50.0), ("darks", 50.0), ("saturation", 0.0), ("hue", 90.0), ("noise", 50.0)] {
+        assert_ne!(go(&[(id, &[v])]), plain, "{id}");
+    }
+    let grey = Image { width: 4, height: 4, data: vec![[0.25, 0.25, 0.25, 1.0]; 16] };
+    let white = [1.0, 1.0, 1.0, 1.0];
+    let px = |m: f64, bg: f64| {
+        run(&grey, &[("startColor", &white), ("endColor", &white), ("dither", &[0.0]), ("composite", &[m]), ("bgBrightness", &[bg])]).data[0][0]
+    };
+    assert!((px(5.0, 100.0) - 1.25).abs() < 1e-5 && (px(6.0, 100.0) - 0.75).abs() < 1e-5 && (px(5.0, 0.0) - 1.0).abs() < 1e-5);
+}
+
+
+#[test]
+fn every_control_survives_hostile_values() {
+    for d in PARAMS {
+        for v in [f64::NAN, 1e300, -1e300] {
+            let n = majestic_core::params::flat_len(std::slice::from_ref(d));
+            let small = Image { width: 7, height: 5, data: vec![[0.5, 0.5, 0.5, 1.0]; 35] };
+            run(&small, &[(d.id, &[v, v, v, v][..n])]);
+        }
+    }
+}

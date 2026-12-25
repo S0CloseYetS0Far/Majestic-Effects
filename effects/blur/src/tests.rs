@@ -22,7 +22,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Blur");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 11);
+    assert_eq!(flat_len(PARAMS), 18);
 }
 
 #[test]
@@ -80,4 +80,38 @@ fn soft_focus_keeps_detail_and_adds_a_halo() {
     assert!(o.data[10 * 60 + 33][0] > 0.01, "halo");
     let none = run(&img, &[("mode", &[3.0]), ("size", &[8.0]), ("softAmount", &[0.0])]);
     assert_eq!(none, img);
+}
+
+#[test]
+fn widths_filters_edges_and_luma_size() {
+    let mut dot = Image::new(41, 41);
+    dot.data[20 * 41 + 20] = [1.0; 4];
+    // Width Y 0: only across.
+    let o = run(&dot, &[("size", &[10.0]), ("widthY", &[0.0])]);
+    assert!(o.data[20 * 41 + 24][3] > 0.001 && o.data[24 * 41 + 20][3] == 0.0);
+    // A box is flat in the middle and ends sooner than a Gaussian of the same spread.
+    let g = run(&dot, &[("size", &[10.0]), ("edges", &[0.0])]);
+    let b = run(&dot, &[("size", &[10.0]), ("edges", &[0.0]), ("filter", &[2.0])]);
+    assert!((b.data[20 * 41 + 24][3] - b.data[20 * 41 + 20][3]).abs() < 1e-6);
+    assert!(g.data[20 * 41 + 24][3] < g.data[20 * 41 + 20][3] * 0.8);
+    assert!(b.data[20 * 41 + 32][3] == 0.0 && g.data[20 * 41 + 32][3] > 0.0);
+    // Mirrored and repeated edges keep a flat picture flat, with every filter.
+    let flat = Image { width: 9, height: 7, data: vec![[0.3, 0.5, 0.7, 1.0]; 63] };
+    for f in 0..3 {
+        for e in 1..3 {
+            let o = run(&flat, &[("size", &[30.0]), ("edges", &[e as f64]), ("filter", &[f as f64])]);
+            assert!(o.data.iter().all(|p| (p[0] - 0.3).abs() < 1e-4 && (p[3] - 1.0).abs() < 1e-4), "{f} {e}");
+        }
+    }
+    let card = test_card(false);
+    assert_ne!(run(&card, &[("edges", &[2.0])]), run(&card, &[("edges", &[1.0])]));
+    // Luma Size softens the brightness in Chroma Only.
+    let mut stripes = Image::new(32, 8);
+    for (i, p) in stripes.data.iter_mut().enumerate() {
+        let v = if i % 32 % 8 < 4 { 0.2 } else { 0.8 };
+        *p = [v, v, v, 1.0];
+    }
+    let sharp = run(&stripes, &[("mode", &[2.0])]);
+    let soft = run(&stripes, &[("mode", &[2.0]), ("lumaSize", &[12.0])]);
+    assert!(detail(&soft, 1) < detail(&sharp, 1) * 0.2);
 }

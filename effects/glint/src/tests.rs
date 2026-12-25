@@ -1,5 +1,5 @@
 use super::*;
-use majestic_core::params::{flat_len, manifest_json, validate, with};
+use majestic_core::params::{manifest_json, validate, with};
 
 fn run(img: &Image, set: &[(&str, &[f64])]) -> Image {
     let flat = with(PARAMS, [img.width as f64, img.height as f64], set);
@@ -26,14 +26,15 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Glint");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 11 + 4);
+    assert_eq!(PARAMS.len(), OWN.len() + LIGHT.len());
+    assert_eq!(OWN.len(), 25);
 }
 
 #[test]
 fn a_bright_dot_throws_spikes_along_the_angles_only() {
     let img = dot(120, 120);
     // Two spikes, horizontal: a streak.
-    let out = run(&img, &[("spikes", &[2.0]), ("angle", &[90.0]), ("length", &[40.0])]);
+    let out = run(&img, &[("spikes", &[2.0]), ("angle", &[90.0]), ("length", &[40.0]), ("sizeRed", &[100.0]), ("sizeBlue", &[100.0])]);
     let c = 60;
     let on = out.data[c * 120 + c + 20][0];
     let off = out.data[(c + 20) * 120 + c][0];
@@ -113,4 +114,66 @@ fn glare_halo_rings_the_light_in_rainbow_colours() {
     // Off the spike's line, the halo adds coloured light around the point.
     let ring: f32 = (0..w * h).map(|i| (halo.data[i][0] - plain.data[i][0]).abs() + (halo.data[i][2] - plain.data[i][2]).abs()).sum();
     assert!(ring > 0.5, "{ring}");
+}
+
+/// Red (channel 0..3 = `ch`) light added at (`dx`, `dy`) from a dot, on black, glints only.
+fn arm(set: &[(&str, &[f64])], dx: isize, dy: isize, ch: usize) -> f32 {
+    let mut img = dot(160, 160);
+    img.data.iter_mut().filter(|p| p[0] < 1.0).for_each(|p| *p = [0.0, 0.0, 0.0, 1.0]);
+    let base: &[(&str, &[f64])] = &[("output", &[1.0]), ("length", &[50.0]), ("tint", &[1.0, 1.0, 1.0, 1.0])];
+    let o = run(&img, &[base, set].concat());
+    // The 3x3 around the point, so a diagonal's thin line is not missed.
+    let (x, y) = (80 + dx, 80 + dy);
+    (-1..=1).flat_map(|j| (-1..=1).map(move |i| (i, j))).map(|(i, j)| o.data[((y + j) * 160 + x + i) as usize][ch]).sum()
+}
+
+#[test]
+fn eight_spikes_by_default_with_shorter_diagonals() {
+    let (h, v, d) = (arm(&[], 30, 0, 1), arm(&[], 0, -30, 1), arm(&[], 21, -21, 1));
+    assert!(h > 0.1 && v > 0.1, "{h} {v}");
+    // 30 px out is near the end of a 75 % diagonal, so it is dimmer than the main arms.
+    assert!(d > 0.0 && d < h * 0.7, "{d} vs {h}");
+    // Between the arms there is nothing.
+    assert!(arm(&[], 28, -11, 1) < 0.01);
+}
+
+#[test]
+fn size_and_brightness_work_per_direction() {
+    let zero_x: &[(&str, &[f64])] = &[("sizeX", &[0.0])];
+    assert!(arm(zero_x, 30, 0, 1) < 0.01 && arm(zero_x, 0, -30, 1) > 0.1);
+    assert!(arm(&[("brightY", &[0.0])], 0, -30, 1) < 0.01);
+    assert!(arm(&[("sizeY", &[200.0])], 0, -60, 1) > 0.05 && arm(&[], 0, -60, 1) < 0.01);
+    assert!(arm(&[("brightDiag1", &[300.0])], 15, -15, 1) > 2.0 * arm(&[], 15, -15, 1));
+    assert!(arm(&[("brightDiag1", &[0.0])], 15, -15, 1) < 0.01 && arm(&[("brightDiag1", &[0.0])], -15, -15, 1) > 0.05);
+    // Halfway between two named directions takes half of each.
+    let v = [1.0, 2.0, 3.0, 4.0];
+    assert_eq!(by_direction(v, 1.0 / 16.0), 1.5);
+    assert_eq!(by_direction(v, 15.0 / 16.0), 2.5);
+}
+
+#[test]
+fn each_colour_has_its_own_length() {
+    // Red stops at 25 px, blue reaches 75 px: white core, blue tips.
+    let near = (arm(&[], 0, -8, 0), arm(&[], 0, -8, 2));
+    assert!(near.0 > 0.1 && near.1 > near.0 * 0.8, "{near:?}");
+    assert!(arm(&[], 0, -40, 0) < 0.01 && arm(&[], 0, -40, 2) > 0.05);
+    assert!(arm(&[("sizeRed", &[150.0])], 0, -40, 0) > 0.05);
+}
+
+#[test]
+fn threshold_blur_and_glint_blur_soften() {
+    let beside = |set: &[(&str, &[f64])]| arm(set, 7, -20, 1);
+    assert!(beside(&[]) < 0.01);
+    assert!(beside(&[("glintBlur", &[6.0])]) > 0.02);
+    assert!(beside(&[("thresholdBlur", &[6.0])]) > 0.02);
+}
+
+#[test]
+fn odd_sizes_and_wild_values_do_not_panic() {
+    for (w, h) in [(0, 0), (1, 1), (3, 500)] {
+        let img = Image { width: w, height: h, data: vec![[1.0; 4]; w * h] };
+        for v in [f64::NAN, 1e30, -1e30] {
+            run(&img, &[("length", &[v]), ("sizeX", &[v]), ("sizeRed", &[v]), ("brightY", &[v]), ("thresholdBlur", &[v]), ("glintBlur", &[v])]);
+        }
+    }
 }

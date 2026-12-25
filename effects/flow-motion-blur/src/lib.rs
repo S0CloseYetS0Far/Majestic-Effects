@@ -65,6 +65,8 @@
 //! | `view` | View | Motion Blur | or Motion Vectors |
 //! | `source` | Motion Source | None | the layer the vectors are tracked on (None = this layer) |
 //! | `paths` | Motion Paths | Curved | Curved reads both neighbouring frames; Straight only the next one |
+//! | `offset` | Shutter Offset % | 0 | moves the shutter later (+) or earlier (−); ±100 % opens or closes on this frame |
+//! | `mixSource` | Mix With Source % | 0 | the sharp picture blended back |
 //!
 //! **Motion Paths.** Most of a frame's cost is EffectCraft rendering the neighbouring frames
 //! for the effect (at 4K about as long as the frame itself, each). *Curved* reads both and
@@ -118,6 +120,8 @@ pub const PARAMS: &[ParamDef] = &[
         &["Curved (Both Frames)", "Straight (Next Frame, Faster)"],
         0,
     ),
+    slider("offset", "Shutter Offset %", 0.0, -100.0, 100.0, -100.0, 100.0, 0),
+    slider("mixSource", "Mix With Source %", 0.0, 0.0, 100.0, 0.0, 100.0, 1),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -279,10 +283,21 @@ pub fn blur(
     } else {
         Edge::Transparent
     };
+    let keep = (p.f("mixSource") / 100.0).clamp(0.0, 1.0) as f32;
+    if keep >= 1.0 {
+        return Ok(());
+    }
+    // A shutter moved later spends more of its time on the motion ahead.
+    let late = (p.f("offset") / 100.0).clamp(-1.0, 1.0) as f32;
+    let (ahead, behind) = if late == 0.0 { (ahead, behind) } else { (ahead.scaled(1.0 + late), behind.scaled(1.0 - late)) };
     let img = Image::from_pixels(w, h, frame.pixels);
     let samples = p.f("samples").round().clamp(2.0, 128.0) as usize;
     let out = flow::path_blur(&img, &ahead, &behind, shutter, samples, edge);
-    majestic_core::par::copy(frame.pixels, &out);
+    if keep > 0.0 {
+        majestic_core::par::each(frame.pixels, |i, px| *px = majestic_core::color::mix(out[i], *px, keep));
+    } else {
+        majestic_core::par::copy(frame.pixels, &out);
+    }
     Ok(())
 }
 

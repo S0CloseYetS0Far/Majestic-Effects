@@ -165,6 +165,23 @@ pub const fn color(id: &'static str, name: &'static str, default: [f64; 4]) -> P
     }
 }
 
+/// Several parameter tables as one, in order (`N` is their total length).
+pub const fn join<const N: usize>(parts: &[&[ParamDef]]) -> [ParamDef; N] {
+    let mut out = [checkbox("", "", false); N];
+    let (mut n, mut i) = (0, 0);
+    while i < parts.len() {
+        let mut j = 0;
+        while j < parts[i].len() {
+            out[n] = parts[i][j];
+            n += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    assert!(n == N, "join: N is not the total length");
+    out
+}
+
 /// The effect itself.
 #[derive(Clone, Copy, Debug)]
 pub struct EffectDef {
@@ -407,6 +424,29 @@ impl<'a> Params<'a> {
             }
         }
         ""
+    }
+
+    /// The values with the first one of `id` replaced (see [`Params::with_flat`]).
+    pub fn flat_with(&self, id: &str, value: f64) -> Vec<f64> {
+        let mut v = self.flat.to_vec();
+        if let Some(o) = self.find(id).and_then(|(_, at)| v.get_mut(at)) {
+            *o = value;
+        }
+        v
+    }
+
+    /// The values with point `id` moved to `to` (buffer pixels).
+    pub fn flat_with_point(&self, id: &str, to: [f64; 2]) -> Vec<f64> {
+        let mut v = self.flat.to_vec();
+        if let Some(o) = self.find(id).and_then(|(_, at)| v.get_mut(at..at + 2)) {
+            o.copy_from_slice(&to);
+        }
+        v
+    }
+
+    /// The same parameters with other values.
+    pub fn with_flat<'b>(&'b self, flat: &'b [f64]) -> Params<'b> {
+        Params { defs: self.defs, flat, texts: self.texts }
     }
 
     /// The definition of `id` and the index of its first value.

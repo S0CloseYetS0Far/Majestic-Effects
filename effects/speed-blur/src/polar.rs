@@ -212,7 +212,7 @@ pub fn points(motion: Motion, w: usize, h: usize) -> f64 {
     let (c, spin) = match motion {
         Motion::Spin(c) => (c, true),
         Motion::Zoom(c) => (c, false),
-        Motion::Directional(_) => return f64::INFINITY,
+        Motion::Directional(_) | Motion::Spiral(..) => return f64::INFINITY,
     };
     let (r_min, r_max) = radii(c, w as f64, h as f64);
     // A centre millions of pixels away: the estimate below would lose all precision.
@@ -377,7 +377,7 @@ pub fn blur(img: &Image, motion: Motion, lo: f64, hi: f64, edge: Edge) -> Image 
                 }
             });
         }
-        Motion::Directional(_) => return img.clone(),
+        Motion::Directional(_) | Motion::Spiral(..) => return img.clone(),
     }
     finish(&cells, img)
 }

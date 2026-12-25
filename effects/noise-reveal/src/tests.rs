@@ -42,8 +42,8 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_NoiseReveal");
     assert_eq!(v["category"], "Majestic VFX");
-    // 14 one-value parameters, a point and a colour.
-    assert_eq!(flat_len(PARAMS), 14 + 2 + 4);
+    // 19 one-value parameters, a point and a colour.
+    assert_eq!(flat_len(PARAMS), 19 + 2 + 4);
 }
 
 #[test]
@@ -59,7 +59,7 @@ fn the_normal_cdf_table_is_right() {
 #[test]
 fn every_style_starts_untouched_and_ends_empty() {
     let card = test_card(false);
-    for style in 0..3 {
+    for style in 0..4 {
         for bias in 0..3 {
             let set = |p: f64| {
                 vec![
@@ -338,3 +338,21 @@ const GOLDEN: &[(&str, &str)] = &[
         "06040c6205030a4e0502083d0d06118c0301041e000000001005107d040104200201021000000001000000000000000003020830000000002322253f0100020a0502072b0000000000000000000000003d07085d0a02093c0000000000000000060514731010111732323232474747472e213cd913061ea116071fa9240402241502011518061a910a020a380000000003020c3e00000000030107210f0d1434130724b01b092fe5210a34fe1f040a44000000000802092d14041770000000000000000003010824130936ed170a38f415082dc70201041108020d3a200933df0401061800000000010002070000000003020f3703020b2c1a5e31b2091812440301082000000000164e237c1c402faf000000000000000004010514000000000a0732b507041d690e22247d111c2b970303081d00000000030f05101d2435bb0501092007020c2b0e031751000000000a083abf0402123d120943dc100735ae000000000301091e000000000b03164906020b2610041c5d1304206900000000",
     ),
 ];
+
+#[test]
+fn every_extra_setting_changes_the_reveal() {
+    let card = test_card(false);
+    let base: &[(&str, &[f64])] = &[("progress", &[50.0]), ("size", &[14.0])];
+    for (id, v) in [("edgeStyle", 3.0), ("stretch", 300.0), ("driftX", 2.0), ("driftY", 2.0), ("edgeShift", 8.0)] {
+        let set = [base, &[(id, leak(v))]].concat();
+        assert!(run(&card, &set) != run(&card, base), "{id}");
+        assert_eq!(run(&card, &[&set[..], &[("progress", leak(0.0))]].concat()), card, "{id}");
+        assert!(run(&card, &[&set[..], &[("progress", leak(100.0))]].concat()).data.iter().all(|p| *p == [0.0; 4]), "{id}");
+    }
+    let on: &[(&str, &[f64])] = &[("transition", &[1.0])];
+    assert!(run(&card, &[on, &[("progress", leak(0.0))]].concat()).data.iter().all(|p| *p == [0.0; 4]));
+    assert_eq!(run(&card, &[on, &[("progress", leak(100.0))]].concat()), card);
+    // The line border is solid Edge Color.
+    let line = run(&grey(200, 200), &[base, &[("edgeStyle", &[3.0]), ("size", &[40.0]), ("edgeColor", &[0.0, 1.0, 0.0, 1.0])]].concat());
+    assert!(line.data.contains(&[0.0, 1.0, 0.0, 1.0]));
+}

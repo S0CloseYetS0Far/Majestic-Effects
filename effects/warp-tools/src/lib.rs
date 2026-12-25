@@ -21,7 +21,14 @@
 //! * **Parallax Strips** (1.20.0): the picture cut into strips *Strip Size* px wide (rows, or
 //!   columns with *Strip Axis*), each slid along by a random *Strip Offset* and drifting at its
 //!   own random fraction (20–100 %) of *Strip Speed* px/s, wrapped round by *Repeat*: the
-//!   layered sliding of a parallax scroll.
+//!   layered sliding of a parallax scroll. *Strip Angle* slants them, *Strip Depth* brings some
+//!   nearer.
+//! * **Echo Repeat**: copies of the picture stepped from the *Echo From* zoom, turn and shift to
+//!   its place, averaged.
+//!
+//! *Picture Zoom / Rotate / Shift* move what any warp reads; *Wrap* tiles or reflects it past
+//! its edges (or shows nothing there). Transform and Repeat also take *Scale X/Y* and *Shear*,
+//! Corner Pin *Bulge*, Perspective *Roll*, Infinite Zoom *Zoom Center* and *Twist*.
 
 #![deny(
     clippy::unwrap_used,
@@ -34,10 +41,10 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider};
-use majestic_core::sample::{Edge, Padded};
+use majestic_core::sample::{Edge, Padded, Wrap};
 use majestic_core::{Error, Frame, MAX_PIXELS};
 
-pub const MODES: &[&str] = &["Corner Pin", "Perspective", "Transform", "Repeat", "Stretch Edges", "Infinite Zoom", "Parallax Strips"];
+pub const MODES: &[&str] = &["Corner Pin", "Perspective", "Transform", "Repeat", "Stretch Edges", "Infinite Zoom", "Parallax Strips", "Echo Repeat"];
 
 pub const PARAMS: &[ParamDef] = &[
     popup("mode", "Warp", MODES, 0),
@@ -62,6 +69,30 @@ pub const PARAMS: &[ParamDef] = &[
     slider("stripOffset", "Strip Offset", 60.0, 0.0, 10_000.0, 0.0, 500.0, 1),
     slider("stripSpeed", "Strip Speed", 120.0, -10_000.0, 10_000.0, -1000.0, 1000.0, 1),
     slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
+    // Added after 1.20.0.
+    popup("wrapMode", "Wrap", &["Warp Default", "No", "Tile", "Reflect"], 0),
+    slider("picZoom", "Picture Zoom %", 100.0, 1.0, 10_000.0, 25.0, 400.0, 1),
+    angle("picRotate", "Picture Rotate", 0.0),
+    slider("picShiftX", "Picture Shift X", 0.0, -100_000.0, 100_000.0, -1000.0, 1000.0, 1),
+    slider("picShiftY", "Picture Shift Y", 0.0, -100_000.0, 100_000.0, -1000.0, 1000.0, 1),
+    slider("scaleX", "Scale X %", 100.0, 1.0, 1000.0, 5.0, 300.0, 1),
+    slider("scaleY", "Scale Y %", 100.0, 1.0, 1000.0, 5.0, 300.0, 1),
+    slider("shearX", "Shear X %", 0.0, -500.0, 500.0, -100.0, 100.0, 1),
+    slider("shearY", "Shear Y %", 0.0, -500.0, 500.0, -100.0, 100.0, 1),
+    slider("bulgeX", "Bulge X % (Corner Pin)", 0.0, -100.0, 100.0, -100.0, 100.0, 1),
+    slider("bulgeY", "Bulge Y % (Corner Pin)", 0.0, -100.0, 100.0, -100.0, 100.0, 1),
+    angle("roll", "Roll (Perspective)", 0.0),
+    point("zoomCenter", "Zoom Center", [0.5, 0.5]),
+    angle("twist", "Twist (per level)", 0.0),
+    angle("stripAngle", "Strip Angle", 0.0),
+    slider("stripDepth", "Strip Depth %", 0.0, 0.0, 200.0, 0.0, 100.0, 0),
+    // Echo Repeat: copies of the picture between the From transform and the picture transform.
+    slider("steps", "Echo Steps", 3.0, 2.0, 100.0, 2.0, 30.0, 0),
+    slider("fromZoom", "Echo From Zoom %", 67.0, 1.0, 10_000.0, 25.0, 200.0, 1),
+    angle("fromRotate", "Echo From Rotate", 0.0),
+    slider("fromShiftX", "Echo From Shift X", 0.0, -100_000.0, 100_000.0, -1000.0, 1000.0, 1),
+    slider("fromShiftY", "Echo From Shift Y", 0.0, -100_000.0, 100_000.0, -1000.0, 1000.0, 1),
+    slider("echoBias", "Echo Exposure Bias %", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -160,7 +191,39 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         }
         _ => None,
     };
-    let edge = if mode >= 3 { Edge::Repeat } else { Edge::Transparent };
+    let sc = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale as f32 } else { 1.0 };
+    let wrap_to = match p.e("wrapMode") {
+        1 => Some(Wrap::No),
+        2 => Some(Wrap::Tile),
+        3 => Some(Wrap::Reflect),
+        _ => None,
+    };
+    let folds = matches!(wrap_to, Some(Wrap::Tile | Wrap::Reflect));
+    // The picture transform, applied to the point read.
+    let num = |id: &str, fb: f64, lo: f64, hi: f64| fin(p.f(id), fb).clamp(lo, hi) as f32;
+    let pic_zoom = num("picZoom", 100.0, 1.0, 10_000.0) / 100.0;
+    let (ps, pc) = fin(p.f("picRotate"), 0.0).to_radians().sin_cos();
+    let (ps, pc) = (ps as f32, pc as f32);
+    let pic_shift = [num("picShiftX", 0.0, -1e5, 1e5) * sc, num("picShiftY", 0.0, -1e5, 1e5) * sc];
+    let moved = pic_zoom != 1.0 || ps != 0.0 || pc != 1.0 || pic_shift != [0.0, 0.0];
+    let (mx, my) = (w as f32 / 2.0, h as f32 / 2.0);
+    let picture = |q: [f32; 2]| {
+        if !moved {
+            return q;
+        }
+        let (x, y) = (q[0] - mx - pic_shift[0], q[1] - my - pic_shift[1]);
+        [mx + (x * pc + y * ps) / pic_zoom, my + (-x * ps + y * pc) / pic_zoom]
+    };
+    if mode == 7 {
+        echo_repeat(frame, p, wrap_to.unwrap_or(Wrap::No), picture);
+        return Ok(());
+    }
+    let edge = match wrap_to {
+        Some(Wrap::No) => Edge::Transparent,
+        Some(_) => Edge::Repeat,
+        None if mode >= 3 => Edge::Repeat,
+        None => Edge::Transparent,
+    };
     let src = Padded::of(w, h, frame.pixels, edge);
     let pos = p.point("position", size);
     let scale = (fin(p.f("scale"), 50.0).clamp(1.0, 1000.0) / 100.0) as f32;
@@ -173,33 +236,79 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let phase = (fin(time, 0.0) * fin(p.f("speed"), 0.25)).rem_euclid(1.0) as f32;
     let (wf, hf) = (w as f32, h as f32);
     let (cx, cy) = (wf / 2.0, hf / 2.0);
-    let sc = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale as f32 } else { 1.0 };
     let strip = (fin(p.f("stripSize"), 40.0).clamp(1.0, 5000.0) as f32 * sc).max(1.0);
     let cols = p.e("stripAxis") == 1;
     let s_off = fin(p.f("stripOffset"), 60.0).clamp(0.0, 10_000.0) as f32 * sc;
     let s_move = (fin(p.f("stripSpeed"), 120.0) * fin(time, 0.0)) as f32 * sc;
     let seed = fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32;
+    let axes = [num("scaleX", 100.0, 1.0, 1000.0) / 100.0, num("scaleY", 100.0, 1.0, 1000.0) / 100.0];
+    let shear = [num("shearX", 0.0, -500.0, 500.0) / 100.0, num("shearY", 0.0, -500.0, 500.0) / 100.0];
+    let skewed = axes != [1.0, 1.0] || shear != [0.0, 0.0];
+    let unshear = 1.0 - shear[0] * shear[1];
+    let unshear = if unshear.abs() < 1e-3 { 1e-3 } else { unshear };
+    let bulge = [num("bulgeX", 0.0, -100.0, 100.0) / 100.0, num("bulgeY", 0.0, -100.0, 100.0) / 100.0];
+    let (rs, rc) = fin(p.f("roll"), 0.0).to_radians().sin_cos();
+    let (rs, rc) = (rs as f32, rc as f32);
+    let rolled = mode == 1 && (rs != 0.0 || rc != 1.0);
+    let zc = p.point("zoomCenter", size);
+    let zc = [(fin(zc[0], size[0] / 2.0) as f32).clamp(0.0, wf), (fin(zc[1], size[1] / 2.0) as f32).clamp(0.0, hf)];
+    let twist = num("twist", 0.0, -36_000.0, 36_000.0).to_radians();
+    let (ss, sa) = fin(p.f("stripAngle"), 0.0).to_radians().sin_cos();
+    let (ss, sa) = (ss as f32, sa as f32);
+    let slanted = ss != 0.0 || sa != 1.0;
+    let depth = num("stripDepth", 0.0, 0.0, 200.0) / 100.0;
+    // Corner Pin and Perspective as they are: a loop of their own.
+    if mode <= 1 && !moved && !rolled && wrap_to.is_none() && (mode == 1 || bulge == [0.0, 0.0]) {
+        let Some(m) = inv else {
+            frame.pixels.fill([0.0; 4]);
+            return Ok(());
+        };
+        majestic_core::par::rows(frame.pixels, w, |y0, band| {
+            for (i, px) in band.iter_mut().enumerate() {
+                let (xd, yd) = ((i % w) as f64 + 0.5, (y0 + i / w) as f64 + 0.5);
+                let zz = m[6] * xd + m[7] * yd + m[8];
+                let u = (m[0] * xd + m[1] * yd + m[2]) / zz;
+                let v = (m[3] * xd + m[4] * yd + m[5]) / zz;
+                let inside = zz.abs() >= 1e-12 && zz > 0.0 && (-0.001..=1.001).contains(&u) && (-0.001..=1.001).contains(&v);
+                *px = if inside { src.at((u * f64::from(wf)) as f32, (v * f64::from(hf)) as f32) } else { [0.0; 4] };
+            }
+        });
+        return Ok(());
+    }
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (i, px) in band.iter_mut().enumerate() {
             let (x, y) = ((i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
             let q: Option<[f32; 2]> = match mode {
                 0 | 1 => inv.and_then(|m| {
-                    let (xd, yd) = (f64::from(x), f64::from(y));
+                    let (mut xd, mut yd) = (f64::from(x), f64::from(y));
+                    if rolled {
+                        let (dx, dy) = (x - cx, y - cy);
+                        (xd, yd) = (f64::from(cx + dx * rc + dy * rs), f64::from(cy - dx * rs + dy * rc));
+                    }
                     let zz = m[6] * xd + m[7] * yd + m[8];
                     if zz.abs() < 1e-12 {
                         return None;
                     }
-                    let u = (m[0] * xd + m[1] * yd + m[2]) / zz;
-                    let v = (m[3] * xd + m[4] * yd + m[5]) / zz;
-                    (zz > 0.0 && (-0.001..=1.001).contains(&u) && (-0.001..=1.001).contains(&v)).then(|| [(u * f64::from(wf)) as f32, (v * f64::from(hf)) as f32])
+                    let mut u = (m[0] * xd + m[1] * yd + m[2]) / zz;
+                    let mut v = (m[3] * xd + m[4] * yd + m[5]) / zz;
+                    if mode == 0 && bulge != [0.0, 0.0] {
+                        // The sides bow out (or in) the most half way along them.
+                        let (bu, bv) = (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+                        u = (u - 0.5) / (1.0 + f64::from(bulge[0]) * 2.0 * bv * (1.0 - bv)).max(0.05) + 0.5;
+                        v = (v - 0.5) / (1.0 + f64::from(bulge[1]) * 2.0 * bu * (1.0 - bu)).max(0.05) + 0.5;
+                    }
+                    (zz > 0.0 && (folds || ((-0.001..=1.001).contains(&u) && (-0.001..=1.001).contains(&v)))).then(|| [(u * f64::from(wf)) as f32, (v * f64::from(hf)) as f32])
                 }),
                 2 | 3 => {
                     let (dx, dy) = (x - pos[0] as f32, y - pos[1] as f32);
-                    let (rx, ry) = ((dx * cs + dy * sn) / scale, (-dx * sn + dy * cs) / scale);
+                    let (mut rx, mut ry) = ((dx * cs + dy * sn) / scale, (-dx * sn + dy * cs) / scale);
+                    if skewed {
+                        (rx, ry) = ((rx - shear[0] * ry) / unshear / axes[0], (ry - shear[1] * rx) / unshear / axes[1]);
+                    }
                     let (sx, sy) = (cx + rx, cy + ry);
                     if mode == 3 {
                         Some([wrap(sx, wf, mirror), wrap(sy, hf, mirror)])
-                    } else if (0.0..=wf).contains(&sx) && (0.0..=hf).contains(&sy) {
+                    } else if folds || ((0.0..=wf).contains(&sx) && (0.0..=hf).contains(&sy)) {
                         Some([sx, sy])
                     } else {
                         None
@@ -216,6 +325,20 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     let s = if a <= keep { a } else { keep + (a - keep) / stretch } * g;
                     Some([cx + d.signum() * s * cx, y])
                 }
+                6 if slanted || depth > 0.0 => {
+                    // The same strips in a turned frame, each a little nearer or farther.
+                    let (dx, dy) = (x - cx, y - cy);
+                    let (tx, ty) = (dx * sa + dy * ss + cx, -dx * ss + dy * sa + cy);
+                    let across = if cols { tx } else { ty };
+                    let k = (across / strip).floor() as i32 as u32;
+                    let hh = majestic_core::noise::hash2(k, 0x5791, seed);
+                    let off = (majestic_core::noise::unit(hh) - 0.5) * 2.0 * s_off
+                        + s_move * (0.2 + 0.8 * majestic_core::noise::unit(majestic_core::noise::hash32(hh)));
+                    let near = (1.0 + (majestic_core::noise::unit(hh.rotate_left(11) ^ 0x39) - 0.5) * depth).max(0.05);
+                    let (ox, oy) = if cols { (0.0, off) } else { (off, 0.0) };
+                    let (dx, dy) = (dx / near - (ox * sa - oy * ss), dy / near - (ox * ss + oy * sa));
+                    Some([wrap(cx + dx, wf, mirror), wrap(cy + dy, hf, mirror)])
+                }
                 6 => {
                     let (across, along, len) = if cols { (x, y, hf) } else { (y, x, wf) };
                     let k = (across / strip).floor() as i32 as u32;
@@ -226,7 +349,15 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     Some(if cols { [x, a] } else { [a, y] })
                 }
                 _ => {
-                    let (vx, vy) = ((x - cx) / cx, (y - cy) / cy);
+                    // Distances from the Zoom Center, 1 at the frame edge on each side.
+                    let ex = if x < zc[0] { zc[0] } else { wf - zc[0] }.max(1.0);
+                    let ey = if y < zc[1] { zc[1] } else { hf - zc[1] }.max(1.0);
+                    let (mut vx, mut vy) = ((x - zc[0]) / ex, (y - zc[1]) / ey);
+                    if twist != 0.0 {
+                        let r = (vx * vx + vy * vy).sqrt().max(1e-3);
+                        let (s, c) = (twist * r.ln() / ratio.ln()).sin_cos();
+                        (vx, vy) = (vx * c - vy * s, vx * s + vy * c);
+                    }
                     let m = vx.abs().max(vy.abs()).max(1e-6);
                     // Bring the point into the ring (1/ratio, 1] of the frame at this zoom.
                     let z = ratio.powf(phase);
@@ -236,16 +367,73 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         k *= ratio;
                         sc *= ratio;
                     }
-                    Some([cx + vx * sc * cx, cy + vy * sc * cy])
+                    Some([zc[0] + vx * sc * ex, zc[1] + vy * sc * ey])
                 }
             };
             *px = match q {
-                Some([sx, sy]) => src.at(sx, sy),
+                Some(q) => {
+                    let mut q = picture(q);
+                    if let Some(wr) = wrap_to
+                        && folds
+                    {
+                        q = [wr.fold(q[0], wf), wr.fold(q[1], hf)];
+                    }
+                    src.at(q[0], q[1])
+                }
                 None => [0.0; 4],
             };
         }
     });
     Ok(())
+}
+
+/// Echo Repeat: *Echo Steps* copies of the picture from the *From* transform to the picture
+/// transform, averaged; *Exposure Bias* leans the weight to the first (0 %) or last (100 %).
+fn echo_repeat(frame: &mut Frame, p: &Params, wrap_to: Wrap, picture: impl Fn([f32; 2]) -> [f32; 2] + Sync) {
+    let (w, h) = (frame.width, frame.height);
+    let fin = |id: &str, fb: f64, lo: f64, hi: f64| {
+        let v = p.f(id);
+        (if v.is_finite() { v.clamp(lo, hi) } else { fb }) as f32
+    };
+    let steps = fin("steps", 3.0, 2.0, 100.0).round() as usize;
+    let sc = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale as f32 } else { 1.0 };
+    let zoom = fin("fromZoom", 67.0, 1.0, 10_000.0) / 100.0;
+    let turn = fin("fromRotate", 0.0, -1e7, 1e7).to_radians();
+    let shift = [fin("fromShiftX", 0.0, -1e5, 1e5) * sc, fin("fromShiftY", 0.0, -1e5, 1e5) * sc];
+    let lean = fin("echoBias", 50.0, 0.0, 100.0) / 50.0 - 1.0;
+    let mut poses: Vec<(f32, f32, f32, [f32; 2], f32)> = (0..steps)
+        .map(|i| {
+            let t = i as f32 / (steps - 1) as f32;
+            let part = 1.0 - t;
+            let (s, c) = (turn * part).sin_cos();
+            (zoom.powf(part), s, c, [shift[0] * part, shift[1] * part], (1.0 + lean * (2.0 * t - 1.0)).max(0.0))
+        })
+        .collect();
+    let total: f32 = poses.iter().map(|q| q.4).sum();
+    for q in &mut poses {
+        q.4 /= total.max(1e-6);
+    }
+    let src = Padded::of(w, h, frame.pixels, if wrap_to == Wrap::No { Edge::Transparent } else { Edge::Repeat });
+    let (wf, hf) = (w as f32, h as f32);
+    let (cx, cy) = (wf / 2.0, hf / 2.0);
+    majestic_core::par::rows(frame.pixels, w, |y0, band| {
+        for (i, o) in band.iter_mut().enumerate() {
+            let (x, y) = ((i % w) as f32 + 0.5 - cx, (y0 + i / w) as f32 + 0.5 - cy);
+            let mut acc = [0.0f32; 4];
+            for &(z, s, c, d, weight) in &poses {
+                let (dx, dy) = (x - d[0], y - d[1]);
+                let mut q = picture([cx + (dx * c + dy * s) / z, cy + (-dx * s + dy * c) / z]);
+                if wrap_to != Wrap::No {
+                    q = [wrap_to.fold(q[0], wf), wrap_to.fold(q[1], hf)];
+                }
+                let v = src.at(q[0], q[1]);
+                for ch in 0..4 {
+                    acc[ch] += v[ch] * weight;
+                }
+            }
+            *o = acc;
+        }
+    });
 }
 
 #[cfg(test)]

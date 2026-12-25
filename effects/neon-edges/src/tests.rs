@@ -38,8 +38,8 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_NeonEdges");
     assert_eq!(v["category"], "Majestic VFX");
-    // 9 one-value parameters and a colour.
-    assert_eq!(flat_len(PARAMS), 13);
+    // Own controls, per-colour widths and the shared light controls (two colours in all).
+    assert_eq!((PARAMS.len(), flat_len(PARAMS)), (29, 35));
 }
 
 #[test]
@@ -239,16 +239,22 @@ fn golden_images() {
 }
 
 const GOLDEN: &[(&str, &str)] = &[
-    (
-        "defaults",
-        "10132dff172848ff245a8bff275a8bff212848ff20132dff220f28ff26132cff29132cff2b0e26ff1706128000000000121f43ff30a6f7fff3fffffff4ffffff3aa6f7ff221f43ff262247ff9d4d67ff9f4b66ff2f1f43ff1707178000000000142856ff8dffffffffffffffffffffff94ffffff242957ff282e5dffff4344ffff4242ff312956ff17081b8100000000122152ff31aafffff4fffffff6ffffff3badffff24265aff27285cff9e4f73ff9f4b6eff2f1e4fff17071d8000000000121d53ff1d4588ff2d86e0ff318ae4ff2b59a4ff2a468aff2c3f81ff2c316eff2b1b51ff2c0f41ff17061e8000000000142869ff4bffffff63ffffff65ffffff66ffffff66ffffff67ffffff58ffffff2d2564ff2b0e45ff17052180000000000f2156c637e3ffdc4dffffec50ffffed51ffffed52ffffed53ffffeb42dfffdb221e53c5210a39c011041b60000000000e1250e1131f62e5182a70e81c2d74e81f2d74e8212d74e823296fe8241e61e524114fe1260a46df1405227000000000",
-    ),
-    (
-        "on_black_picture_colour",
-        "030303ff1b1b1bff6e6e6eff6e6e6eff1a1a1aff030302ff030000ff090100ff090100ff030000ff00000080000000000e0e0effffffffffffffffffffffffffffffffff100e0eff260402ff710b06ff6e0b06ff230402ff01000080000000001a1a1affffffffffffffffffffffffffffffffff1c1a1aff3a0603ff470704ff440703ff360503ff02000080000000000e0f0effffffffffffffffffffffffffffffffff10100fff250603ff6e0c06ff6b0b05ff230302ff0100008000000000040804ff213a24ff77a07cff77a17dff254e2aff0e3613ff0e3310ff10200aff0a0602ff030100ff0000008000000000061d09ff60ff90ff79ffb4ff78ffb2ff75ffafff73ffadff73ffadff5dff8bff061b09ff000100ff0000008000000000051707c346ff69de63ff95ee63ff95ee63ff94ee62ff94ee62ff93ee44ff67de051607c3000100bf0000006000000000010301e0031005e3051908e6051908e6051908e6051908e6051808e6030f05e3010301e0000000df0000007000000000",
-    ),
-    (
-        "alpha_wide_screen",
-        "110b24ff150b24ff1a0b25ff1f0c27ff240c28ff2a0d2bff320e2eff3d1035ff541446ff892070ffff56ffff69155469130b2bff170b2cffa9a4afffaca4b0ff270d31ff2d0e33ff360f38ffa11935ffb01f4effb62a99ffff65ffff9c1f7d9c160c33ff534967ffffffffffffffffff624a6cff340f3eff3e1144ffff2233ffff2a51ffca2facffff6bffffb0238db01b0d3dff220e40ffb0a5baffb3a6bbff371048ff3f114cff491351ffae1e4dffc02569ffd531b6ffff6dffffb82593b8270f4bff331151ff3d1356ff451459ff4c155cff53165fff5c1764ff6c1a6eff8e2185ffde34c0ffff6effffba2595ba431562ff634f73ff74867dff7b8780ff808783ff858886ff8c898aff965790ffb029a1ffee38d0ffff6effffb3248fb3b029a1e4da49bdf0e563c7f2e864ccf3e965cef4ea65d0f4eb66d4f5ed51d9f6f13ee6f8fb48f1fdff5cffff9a1f7b9aa327a2f8c62eb8fed231bfffd732c3ffd933c5ffdc33c7ffde34c9ffe135ccffe538d3ffe93ce0ffff53feff68155368",
-    ),
+    ("defaults", "101636ff172b52ff245c91ff275c91ff212b53ff201635ff22112dff261430ff29132eff2b0f28ff170613800000010112224dff30a3effff3fffffff4ffffff3aa3f0ff22224dff26234bff9d4b63ff9f4960ff2f1e42ff1708188100010101142c62ff8dffffffffffffffffffffff94ffffff242d63ff282f62ffff4446ffff4242ff312855ff17091c810001010112255fff31a9fffff4fffffff6ffffff3bacffff242c69ff272b64ff9e4f72ff9f4a6bff2f1f50ff17081f8100010101122160ff1d4996ff2d8aeaff318ef0ff2b5fb5ff2a4b99ff2c438dff2c3477ff2b1d57ff2c1045ff1707208100000101142c73ff4bffffff63ffffff65ffffff66ffffff66ffffff67ffffff58ffffff2d276aff2b0f49ff17062380000001010f245fc837deffdc4dffffeb50ffffed51ffffed52ffffec53ffffea42d9ffdb222058c6210b3cc111051c61000001010e1558e213226be6182e7ce91c3181ea1f3282ea213181ea232d7ae9242169e6241354e2260b49e01405247000000101"),
+    ("on_black_picture_colour", "030509ff1b2026ff6e747bff6e747bff1a2026ff030508ff030102ff090101ff090101ff030000ff00000080000000000e1319ffffffffffffffffffffffffffffffffff101318ff260505ff710b06ff6e0b05ff230402ff01000080000000001a2027ffffffffffffffffffffffffffffffffff1c2026ff3a0807ff470804ff440704ff360503ff02000080000000000e141affffffffffffffffffffffffffffffffff10181bff250a08ff6e0e07ff6b0b06ff230402ff0100008000000000040e0cff214433ff77ac8dff77ae8eff255b3bff0e411eff0e3a17ff10250eff0a0904ff030101ff000000800000000006220eff60ff8aff79ffb0ff78ffb0ff75ffaaff73ffa6ff73ffa3ff5dff81ff061f0bff000201ff0000008000000000051b0bc446ff64df63ff8fef63ff90f063ff8ff062ff8def62ff8cef44ff61df051a09c4000201c00000006000000000010603e0031408e4051f0ce705210de705210de705200de7051e0ce7031408e4010503e0000101df0000007000000000"),
+    ("alpha_wide_screen", "110b24ff150b25ff1a0b26ff1f0c27ff240c29ff2a0d2bff320e2fff3d1036ff541444ff891f64ffff53ffff69134669130b2bff170b2cffa9a4afffaca4b0ff270d31ff2d0e34ff360f39ffa11936ffb01f4cffb62886ffff61ffff9c1d669c160c34ff534967ffffffffffffffffff624b6dff340f3fff3e1145ffff2333ffff294effca2c99ffff66ffffb02075b01b0d3dff220e40ffb0a5baffb3a6bbff371049ff3f114cff491352ffae1e4dffc02566ffd52fa4ffff68ffffb8227bb8270f4aff331150ff3d1355ff451459ff4c155cff53165fff5c1764ff6c1a6dff8e2182ffde31aeffff69ffffba227dba43145eff634f6dff748676ff7b877aff80877cff85887fff8c8883ff965689ffb02897ffee35baffff69ffffb32178b3b02897e4da47adf0e561b6f2e862baf3e963bdf4ea63bff4eb64c3f5ed4fc8f6f13cd3f8fb44e7fdff57faff9a1c679aa3269af8c62dabfed22fb2ffd730b6ffd931b8ffdc31b9ffde32bcffe133bfffe535c5ffe939cfffff50faff68134768"),
 ];
+
+#[test]
+fn outputs_smoothing_and_colour_widths() {
+    let card = test_card(false);
+    let only = |set: &[(&str, &[f64])]| run(&card, 1.0, &[&[("radius", &[12.0][..])], set].concat());
+    let both = only(&[("output", &[1.0])]);
+    let edges = only(&[("output", &[2.0])]);
+    let sum = |i: &Image| i.data.iter().map(|p| p[0] + p[1] + p[2]).sum::<f32>();
+    assert!(sum(&edges) < sum(&both), "no glow in Edges Only");
+    // Also when a shared light control is in use.
+    let turned = only(&[("output", &[2.0]), ("lightSat", &[99.0])]);
+    assert!((sum(&turned) - sum(&edges)).abs() < 0.05 * sum(&edges), "{} {}", sum(&turned), sum(&edges));
+    assert!(only(&[("smooth", &[8.0])]) != only(&[]));
+    assert!(only(&[("widthRed", &[300.0])]) != only(&[]));
+}

@@ -29,7 +29,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_EdgeStyle");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 10 + 4 + 4);
+    assert_eq!(flat_len(PARAMS), 50);
 }
 
 #[test]
@@ -120,4 +120,46 @@ fn sobel_all_matches_sobel() {
             assert!((g[0] - a[0]).abs() < 1e-6 && (g[1] - a[1]).abs() < 1e-6, "{x},{y}");
         }
     }
+}
+
+#[test]
+fn edge_types_threshold_one_way_and_colorize() {
+    // A step from red to a green of the same luma: only colour edges see it.
+    let mut img = Image::new(40, 20);
+    for y in 0..20 {
+        for x in 0..40 {
+            img.data[y * 40 + x] = if x >= 20 { [0.0, 0.2126 / 0.7152, 0.0, 1.0] } else { [1.0, 0.0, 0.0, 1.0] };
+        }
+    }
+    let at = |o: &Image, x: usize| o.data[10 * 40 + x];
+    let lum = run(&img, &[("width", &[0.0])]);
+    assert!(at(&lum, 20)[0] < 1e-3);
+    for kind in [1.0, 2.0] {
+        let o = run(&img, &[("width", &[0.0]), ("edgeType", &[kind])]);
+        assert!(at(&o, 20)[0] > 0.3 && at(&o, 20)[2] < 1e-3, "{:?}", at(&o, 20));
+    }
+    assert!(at(&run(&step(), &[("width", &[0.0]), ("threshold", &[100.0])]), 20)[0] < 1e-4);
+    let one = |light: f64| run(&step(), &[("width", &[0.0]), ("mode", &[5.0]), ("oneWay", &[1.0]), ("light", &[light])]);
+    assert!(at(&one(90.0), 20)[0] > 0.4 && at(&one(270.0), 20)[0] < 1e-4);
+    // Dark to light towards the right: the edge faces left.
+    let c = run(&step(), &[("width", &[0.0]), ("mode", &[11.0])]);
+    assert!(at(&c, 20)[0] > 0.4 && at(&c, 20)[2] < 1e-3, "left colour: {:?}", at(&c, 20));
+    let turned = run(&step(), &[("width", &[0.0]), ("mode", &[11.0]), ("turnColors", &[180.0])]);
+    assert!(at(&turned, 20)[2] > 0.4, "right colour: {:?}", at(&turned, 20));
+}
+
+#[test]
+fn light_color_distort_dispersion_wrap_and_seed() {
+    let card = test_card(false);
+    let red = run(&step(), &[("width", &[0.0]), ("mode", &[2.0]), ("light", &[90.0]), ("lightColor", &[1.0, 0.0, 0.0, 1.0])]);
+    let p = red.data[10 * 40 + 20];
+    assert!(p[0] > 0.6 && (p[1] - 0.5).abs() < 1e-4, "{p:?}");
+    let glass: &[(&str, &[f64])] = &[("mode", &[8.0]), ("strength", &[300.0])];
+    let plain = run(&card, glass);
+    assert_eq!(run(&card, &[glass, &[("distort", &[0.0])]].concat()).data[500], card.data[500]);
+    for extra in [("dispersion", 100.0), ("wrap", 1.0), ("wrap", 2.0), ("distort", 400.0)] {
+        let o = run(&card, &[glass, &[(extra.0, &[extra.1])]].concat());
+        assert_ne!(o, plain, "{extra:?}");
+    }
+    assert_ne!(run(&card, &[("mode", &[9.0])]), run(&card, &[("mode", &[9.0]), ("seed", &[5.0])]));
 }

@@ -26,7 +26,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Defocus");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 15 + 4);
+    assert_eq!(flat_len(PARAMS), 19 + 11 + 4);
 }
 
 #[test]
@@ -93,4 +93,62 @@ fn ring_bokeh_is_dark_in_the_middle_and_free_lens_leaks_light() {
     render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
     assert!(o.data[58 * w + 30][0] > o.data[58 * w + 30][2] && o.data[58 * w + 30][0] > 0.01);
     assert!(o.data[12 * w + 30][0] < 1e-6);
+}
+
+/// One white point on black, defocused by 10 px with no highlight boost.
+fn disc(set: &[(&str, &[f64])]) -> Image {
+    let (w, h) = (64usize, 64usize);
+    let mut img = Image { width: w, height: h, data: vec![[0.0, 0.0, 0.0, 1.0]; w * h] };
+    img.data[32 * w + 32] = [1.0; 4];
+    run(&img, &[&[("radius", &[6.0][..]), ("boost", &[0.0])], set].concat())
+}
+
+#[test]
+fn aperture_detail_controls_shape_the_disc() {
+    let at = |o: &Image, x: usize, y: usize| o.data[y * 64 + x][0];
+    let flat = disc(&[]);
+    let rim = disc(&[("rim", &[100.0])]);
+    assert!(at(&rim, 37, 32) / at(&rim, 32, 32) > at(&flat, 37, 32) / at(&flat, 32, 32) * 1.5);
+    assert_ne!(disc(&[("lensNoise", &[150.0])]), flat);
+    assert_ne!(disc(&[("lensNoise", &[150.0]), ("noiseSeed", &[3.0])]), disc(&[("lensNoise", &[150.0])]));
+    let star = disc(&[("blades", &[5.0]), ("notch", &[80.0])]);
+    let poly = disc(&[("blades", &[5.0])]);
+    let area = |o: &Image| o.data.iter().filter(|p| p[0] > 1e-4).count();
+    assert!(area(&star) < area(&poly), "{} {}", area(&star), area(&poly));
+    let gamma = disc(&[("gamma", &[2.0])]);
+    assert!(at(&gamma, 36, 32) > at(&flat, 36, 32) * 1.5, "linear light spreads bright points more");
+    let soft = disc(&[("soften", &[8.0])]);
+    assert!(at(&soft, 41, 32) > at(&flat, 41, 32));
+}
+
+#[test]
+fn fringe_chroma_cats_eye_and_edges() {
+    let green = disc(&[("prism", &[50.0]), ("fringe", &[1.0])]);
+    let outer = green.data[32 * 64 + 40];
+    assert!(outer[1] > outer[0] && outer[1] > outer[2], "{outer:?}");
+    // A white line off centre: red and blue part ways.
+    let mut img = Image { width: 80, height: 40, data: vec![[0.0, 0.0, 0.0, 1.0]; 3200] };
+    for y in 0..40 {
+        img.data[y * 80 + 70] = [1.0; 4];
+    }
+    let o = run(&img, &[("radius", &[1.0]), ("chromaDistort", &[100.0])]);
+    let peak = |c: usize| (60..80).max_by(|a, b| o.data[20 * 80 + a][c].total_cmp(&o.data[20 * 80 + b][c])).unwrap();
+    assert!(peak(0) > peak(2), "{} {}", peak(0), peak(2));
+    // Cat's Eye clips discs away from the middle and leaves a flat picture flat.
+    let flat = Image { width: 40, height: 30, data: vec![[0.4; 4]; 1200] };
+    let c = run(&flat, &[("boost", &[0.0]), ("catsEye", &[80.0]), ("edges", &[2.0]), ("lensNoise", &[100.0]), ("gamma", &[2.2])]);
+    assert!(c.data.iter().all(|p| (p[0] - 0.4).abs() < 1e-3 && (p[3] - 0.4).abs() < 1e-3), "{:?}", c.data[0]);
+    let card = test_card(false);
+    assert_ne!(run(&card, &[("catsEye", &[100.0])]), run(&card, &[]));
+    // Edges: transparent lets the border fade, mirrored keeps it opaque.
+    let solid = Image { width: 64, height: 64, data: vec![[1.0; 4]; 4096] };
+    assert!(run(&solid, &[("edges", &[1.0]), ("radius", &[5.0])]).data[0][3] < 0.8);
+    assert!((run(&solid, &[("edges", &[2.0])]).data[0][3] - 1.0).abs() < 1e-4);
+    // Hostile values and tiny frames do not panic.
+    for (w, h) in [(0, 0), (1, 1), (3, 40)] {
+        let img = Image { width: w, height: h, data: vec![[0.5; 4]; w * h] };
+        for v in [f64::NAN, 1e30, -1e30] {
+            run(&img, &[("radius", &[v]), ("rim", &[v]), ("catsEye", &[v]), ("chromaDistort", &[v]), ("soften", &[v]), ("edges", &[2.0])]);
+        }
+    }
 }

@@ -26,7 +26,8 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_LensWarp");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 10 + 4);
+    // 14 values up to 1.20.0, the ten adjustments and thirteen shape and wave controls.
+    assert_eq!(flat_len(PARAMS), 14 + 10 + 13);
 }
 
 #[test]
@@ -117,5 +118,51 @@ fn waves_2_and_puddle_move_pixels_and_change_over_time() {
     for mode in [7.0, 8.0] {
         assert_ne!(go(mode, 0.3), card, "mode {mode} moves pixels");
         assert_ne!(go(mode, 0.3), go(mode, 0.6), "mode {mode} animates");
+    }
+}
+
+#[test]
+fn shape_phase_and_vortex_controls_change_the_warp() {
+    // An elliptical bubble half as high as wide: 30 px above the centre is now outside it.
+    let w = warp(&[("radius", &[40.0]), ("shapeHeight", &[50.0])], 0.0);
+    assert_eq!(w.source([100.0, 20.0]), [100.0, 20.0]);
+    assert_ne!(w.source([130.0, 50.0]), [130.0, 50.0]);
+    let turned = warp(&[("radius", &[40.0]), ("shapeHeight", &[50.0]), ("shapeAngle", &[90.0])], 0.0);
+    assert_ne!(turned.source([100.0, 20.0]), [100.0, 20.0]);
+    let set = |ph: f64| warp(&[("mode", &[4.0]), ("height", &[10.0]), ("phase", &[ph])], 0.0).source([60.0, 50.0]);
+    assert!(dist(set(0.0), set(90.0)) > 5.0);
+    let spin = |t: f64| warp(&[("mode", &[1.0]), ("radius", &[60.0]), ("amount", &[0.0]), ("vortexSpeed", &[0.5])], t);
+    assert!(spin(0.0).source([120.0, 50.0])[1] == 50.0 && (spin(0.5).source([120.0, 50.0])[1] - 50.0).abs() > 1.0);
+    // Inner radius: ripples leave the middle still.
+    let r = warp(&[("mode", &[5.0]), ("radius", &[80.0]), ("height", &[10.0]), ("inner", &[30.0])], 0.3);
+    assert!(dist(r.source([120.0, 50.0]), [120.0, 50.0]) < 1e-4);
+    // Polar repeats: two turns of the picture go round.
+    let p = warp(&[("mode", &[3.0]), ("amount", &[100.0]), ("polarRepeats", &[2.0])], 0.0);
+    let (a, b) = (p.source([150.0, 50.0]), p.source([50.0, 50.0]));
+    assert!((a[0] - b[0]).abs() < 0.5, "{a:?} {b:?}");
+}
+
+#[test]
+fn puff_swells_bright_parts_and_edges_wrap() {
+    let (w, h) = (80usize, 80usize);
+    let mut img = Image::new(w, h);
+    for (i, p) in img.data.iter_mut().enumerate() {
+        let (x, y) = ((i % w) as f32 - 40.0, (i / w) as f32 - 40.0);
+        let v = if x * x + y * y < 225.0 { 1.0 } else { 0.0 };
+        *p = [v, v, v, 1.0];
+    }
+    let area = |o: &Image| o.data.iter().filter(|p| p[0] > 0.5).count() as i64;
+    let go = |amount: f64| run(&img, &[("mode", &[9.0]), ("amount", &[amount]), ("puffSmooth", &[8.0])]);
+    assert!(area(&go(100.0)) > area(&img) + 60, "{} {}", area(&go(100.0)), area(&img));
+    assert!(area(&go(-100.0)) < area(&img) - 60);
+    // A shifted picture: transparent, or reflected in by default.
+    let empty = run(&img, &[("amount", &[0.0]), ("picShiftX", &[60.0]), ("edges", &[0.0])]);
+    assert_eq!(empty.data[40 * w + 10][3], 0.0);
+    let filled = run(&img, &[("amount", &[0.0]), ("picShiftX", &[60.0])]);
+    assert_eq!(filled.data[40 * w + 20][0], 1.0, "mirrored back in");
+    for set in [&[("mode", &[9.0][..])][..], &[("shapeHeight", &[f64::NAN]), ("polarRepeats", &[1e300]), ("picZoom", &[0.0])]] {
+        assert!(run(&img, set).data.iter().all(|p| p.iter().all(|v| v.is_finite())));
+        run(&Image::new(1, 1), set);
+        run(&Image::new(0, 0), set);
     }
 }

@@ -95,6 +95,73 @@ pub fn bilinear_channel(img: &Image, fx: f64, fy: f64, ch: usize, edge: Edge) ->
     [p[ch.min(3)], p[3]]
 }
 
+/// What lies beyond a frame's edges for effects that move the picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wrap {
+    /// Nothing (transparent).
+    No,
+    /// The picture again, side by side.
+    Tile,
+    /// The picture mirrored, so that the edges meet without a seam.
+    Reflect,
+}
+
+/// The options of a *Wrap* popup, in [`Wrap::from_index`]'s order.
+pub const WRAPS: &[&str] = &["No", "Tile", "Reflect"];
+
+impl Wrap {
+    pub fn from_index(i: usize) -> Wrap {
+        [Wrap::No, Wrap::Tile, Wrap::Reflect][i.min(2)]
+    }
+
+    /// Where in `0..n` (pixels, edges included) the point `v` of the wrapped picture is.
+    #[inline(always)]
+    pub fn fold(self, v: f32, n: f32) -> f32 {
+        match self {
+            Wrap::No => v,
+            Wrap::Tile => v - (v / n).floor() * n,
+            Wrap::Reflect => {
+                let u = v - (v / (2.0 * n)).floor() * 2.0 * n;
+                if u > n { 2.0 * n - u } else { u }
+            }
+        }
+    }
+}
+
+/// `pixels` (`w × h`) with `mx` and `my` more pixels on each side, filled as `wrap` says.
+pub fn extended(pixels: &[Px], w: usize, h: usize, mx: usize, my: usize, wrap: Wrap) -> Image {
+    let (ew, eh) = (w + 2 * mx, h + 2 * my);
+    let mut out = Image::new(ew, eh);
+    if w == 0 || h == 0 {
+        return out;
+    }
+    // The source column or row of every column or row of the result.
+    let from = |i: usize, m: usize, n: usize| -> Option<usize> {
+        let v = i as i64 - m as i64;
+        let n = n as i64;
+        match wrap {
+            Wrap::No => (0..n).contains(&v).then_some(v as usize),
+            Wrap::Tile => Some(v.rem_euclid(n) as usize),
+            Wrap::Reflect => {
+                let u = v.rem_euclid(2 * n);
+                Some(if u >= n { 2 * n - 1 - u } else { u } as usize)
+            }
+        }
+    };
+    let xs: Vec<Option<usize>> = (0..ew).map(|x| from(x, mx, w)).collect();
+    crate::par::rows(&mut out.data, ew, |y0, band| {
+        for (j, row) in band.chunks_exact_mut(ew).enumerate() {
+            let Some(src) = from(y0 + j, my, h).and_then(|y| pixels.get(y * w..y * w + w)) else { continue };
+            for (o, x) in row.iter_mut().zip(&xs) {
+                if let Some(v) = x.and_then(|x| src.get(x)) {
+                    *o = *v;
+                }
+            }
+        }
+    });
+    out
+}
+
 /// What a sample outside the frame reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edge {
@@ -241,6 +308,22 @@ impl Padded {
             a[2] * wa + b[2] * wb + c[2] * wc + d[2] * wd,
             a[3] * wa + b[3] * wb + c[3] * wc + d[3] * wd,
         ]
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    #[test]
+    fn wraps_tile_and_mirror() {
+        assert_eq!([-1.0, 5.0, 9.0].map(|v| Wrap::Tile.fold(v, 4.0)), [3.0, 1.0, 1.0]);
+        assert_eq!([-1.0, 5.0, 9.0].map(|v| Wrap::Reflect.fold(v, 4.0)), [1.0, 3.0, 1.0]);
+        let px: Vec<Px> = (0..3).map(|i| [i as f32; 4]).collect();
+        let row = |w| extended(&px, 3, 1, 2, 0, w).data.iter().map(|p| p[0]).collect::<Vec<_>>();
+        assert_eq!(row(Wrap::Tile), [1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0]);
+        assert_eq!(row(Wrap::Reflect), [1.0, 0.0, 0.0, 1.0, 2.0, 2.0, 1.0]);
+        assert_eq!(row(Wrap::No), [0.0, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0]);
     }
 }
 

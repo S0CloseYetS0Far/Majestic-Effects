@@ -30,8 +30,8 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_LensVignette");
     assert_eq!(v["category"], "Majestic VFX");
-    // 5 one-value parameters, a point and a colour.
-    assert_eq!(flat_len(PARAMS), 11);
+    // 5 one-value parameters, a point and a colour, then 7 more values.
+    assert_eq!(flat_len(PARAMS), 11 + 7);
 }
 
 #[test]
@@ -247,3 +247,51 @@ const GOLDEN: &[(&str, &str)] = &[
         "171136ff190f31ff1b0d2bff1c0c27ff1d0b24ff200b23ff230b23ff280b24ff2f0c27ff380d2bff2007188000000000150f3bff160d33ffb6b2beffaba6b1ff1b0a27ff1e0a27ff210a27ff921219ff95121aff300b2cff1c06188000000000130e3fff544f6effffffffffffffffff544762ff1e0a2eff210a2effff1a0dffff1a0dff2c0a2fff1906198000000000120d45ff130b39ffa8a4b5ffa8a3b4ff1b0a34ff1e0a34ff210a34ff921221ff931221ff2b0a34ff18051c8000000000120d4dff130b40ff140a3bff180a3aff1b0a3aff1e0a3aff210a3aff240a3aff270a3aff2b0a3bff18051f8000000000130e5aff1d4e4eff258348ff257e46ff277e46ff287e46ff2a7e46ff284443ff270a41ff2c0a43ff1906248000000000100b4fbf152c45bf19463dbf194238bf1a4237bf1c4237bf1d4237bf1d2536bf1e0836bf23083bbf1505216000000000140f71df160d66df170c5adf180b51df1a0a4cdf1c0a49df1f0a49df230a4cdf290b51df310c5adf1d06317000000000",
     ),
 ];
+
+#[test]
+fn shape_blur_brightness_and_combine() {
+    let go = |img: &majestic_core::Image, extra: &[(&str, &[f64])]| {
+        let flat = with(PARAMS, [img.width as f64, img.height as f64], extra);
+        let mut out = img.clone();
+        let mut frame = Frame { width: out.width, height: out.height, pixels: &mut out.data, scale: 1.0 };
+        render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
+        out
+    };
+    let white = majestic_core::Image { width: 100, height: 60, data: vec![[1.0; 4]; 6000] };
+    let base = go(&white, &[]);
+    let at = |o: &majestic_core::Image, x: usize, y: usize| o.data[y * 100 + x][0];
+    assert!(at(&go(&white, &[("width", &[50.0])]), 8, 30) < at(&base, 8, 30));
+    assert!(at(&go(&white, &[("height", &[50.0])]), 50, 3) < at(&base, 50, 3));
+    assert_ne!(go(&white, &[("width", &[50.0]), ("rotate", &[45.0])]), go(&white, &[("width", &[50.0])]));
+    assert!(at(&go(&white, &[("squareness", &[100.0])]), 50, 0) < at(&base, 50, 0));
+    let only = go(&white, &[("combine", &[1.0])]);
+    let inv = go(&white, &[("combine", &[2.0])]);
+    assert!((at(&only, 0, 0) + at(&inv, 0, 0) - 1.0).abs() < 1e-5 && at(&only, 50, 30) == 1.0);
+    assert!((at(&go(&white, &[("sourceBright", &[50.0])]), 50, 30) - 0.5).abs() < 1e-5);
+    let red: &[f64] = &[1.0, 0.0, 0.0, 1.0];
+    let add = go(&white, &[("combine", &[3.0]), ("color", red)]);
+    assert!(at(&add, 0, 0) > 1.2);
+    assert_eq!(go(&white, &[("combine", &[5.0]), ("color", red)]).data[0][0], 1.0);
+    // Edge blur softens a stripe at the edge and leaves the middle.
+    let mut stripes = white.clone();
+    for (i, p) in stripes.data.iter_mut().enumerate() {
+        if i % 4 < 2 {
+            *p = [0.0, 0.0, 0.0, 1.0];
+        }
+    }
+    let soft = go(&stripes, &[("amount", &[0.0]), ("edgeBlur", &[5.0])]);
+    assert!(soft.data[0][0] > 0.2, "corner is blurred");
+    assert!((at(&soft, 50, 30) - at(&stripes, 50, 30)).abs() < 0.02);
+}
+
+#[test]
+fn edge_blur_keeps_alpha_at_the_border() {
+    let grey = majestic_core::Image { width: 120, height: 80, data: vec![[0.5, 0.5, 0.5, 1.0]; 9600] };
+    for sigma in [1.5, 6.0, 20.0] {
+        let flat = with(PARAMS, [120.0, 80.0], &[("amount", &[0.0]), ("edgeBlur", &[sigma])]);
+        let mut out = grey.clone();
+        let mut frame = Frame { width: 120, height: 80, pixels: &mut out.data, scale: 1.0 };
+        render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
+        assert!(out.data.iter().all(|p| (p[3] - 1.0).abs() < 0.01 && (p[0] - 0.5).abs() < 0.01), "{sigma}");
+    }
+}

@@ -15,7 +15,13 @@
 //! springs) and **Snap** (a sharp quintic: almost still, then gone in an instant). *RGB Split*
 //! sends red further and blue less far than green along the whip, so fast motion tears into
 //! colour; *Rotate* turns the layer and *Scale* % grows or shrinks it as it leaves.
-//! To bring a layer in, key 100 → 0 % (and turn Direction round for a matching pan).
+//! To bring a layer in, choose *Transition* = Whip On (or key 100 → 0 %) and turn Direction
+//! round for a matching pan.
+//!
+//! *Slow In* / *Slow Out* slow the ends further, on top of the easing. *Edges* = Tile or Reflect
+//! fills what the pan uncovers with the picture again (fading out over the second half), *Center*
+//! is what Rotate and Scale turn about, *Blur Angle* turns the streak away from the direction of
+//! travel and *Brightness* lifts or dims the picture as it passes.
 
 #![deny(
     clippy::unwrap_used,
@@ -28,8 +34,8 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use majestic_core::par;
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, popup, slider};
-use majestic_core::sample::{Edge, Padded};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider};
+use majestic_core::sample::{Edge, Padded, WRAPS, Wrap};
 use majestic_core::transition::{PROGRESS, progress};
 use majestic_core::{Error, Frame, MAX_PIXELS};
 
@@ -43,6 +49,13 @@ pub const PARAMS: &[ParamDef] = &[
     slider("rgbSplit", "RGB Split %", 0.0, 0.0, 100.0, 0.0, 50.0, 0),
     angle("rotate", "Rotate", 0.0),
     slider("scale", "Scale % (at the end)", 100.0, 10.0, 1000.0, 25.0, 400.0, 0),
+    popup("transition", "Transition", &["Whip Off", "Whip On"], 0),
+    slider("slowIn", "Slow In %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("slowOut", "Slow Out %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    popup("edges", "Edges", WRAPS, 0),
+    point("center", "Center", [0.5, 0.5]),
+    angle("blurAngle", "Blur Angle", 0.0),
+    slider("brightness", "Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -109,58 +122,151 @@ pub fn speed(kind: usize, p: f32) -> f32 {
     }
 }
 
+/// `t` (0–1) with its ends slowed by `slow_in` / `slow_out` (0–1): a cubic with end slopes
+/// `1 − slow`, and its slope. Both 0 is `t` itself.
+pub fn timing(t: f32, slow_in: f32, slow_out: f32) -> (f32, f32) {
+    if slow_in <= 0.0 && slow_out <= 0.0 {
+        return (t, 1.0);
+    }
+    let (m0, m1) = (1.0 - slow_in, 1.0 - slow_out);
+    let (t2, t3) = (t * t, t * t * t);
+    let v = (t3 - 2.0 * t2 + t) * m0 + (3.0 * t2 - 2.0 * t3) + (t3 - t2) * m1;
+    let d = (3.0 * t2 - 4.0 * t + 1.0) * m0 + (6.0 * t - 6.0 * t2) + (3.0 * t2 - 2.0 * t) * m1;
+    (v.clamp(0.0, 1.0), d.max(0.0))
+}
+
+/// Turn and size of the layer about a point as it leaves.
+struct Turn {
+    sin: f32,
+    cos: f32,
+    scale: f32,
+    center: [f32; 2],
+}
+
+impl Turn {
+    fn still(&self) -> bool {
+        self.sin == 0.0 && (self.scale - 1.0).abs() <= 1e-4
+    }
+
+    /// Where the turned layer shows frame point (`x`, `y`) from.
+    fn back(&self, x: f32, y: f32) -> (f32, f32) {
+        let (dx, dy) = (x - self.center[0], y - self.center[1]);
+        let k = 1.0 / self.scale.max(1e-3);
+        (self.center[0] + (dx * self.cos + dy * self.sin) * k, self.center[1] + (-dx * self.sin + dy * self.cos) * k)
+    }
+}
+
+/// The layer moved, then streaked along another way than it travels, or repeated past its
+/// edges: it is moved (and turned) by sampling into a buffer with a margin as wide as the
+/// streak, which is then streaked and cut back to the frame.
+#[allow(clippy::too_many_arguments)]
+fn pan_wide(pixels: &mut [[f32; 4]], w: usize, h: usize, dir: [f32; 2], off: f32, along: [f32; 2], blur: f32, wrap: Wrap, turn: &Turn) {
+    let margin = |d: f32, n: usize| ((d.abs() * blur / 2.0).ceil() as usize).saturating_add(2).min(n);
+    let (mx, my) = (margin(along[0], w), margin(along[1], h));
+    let (ew, eh) = (w + 2 * mx, h + 2 * my);
+    if ew.saturating_mul(eh) > MAX_PIXELS {
+        return;
+    }
+    let src = Padded::of(w, h, pixels, if wrap == Wrap::No { Edge::Transparent } else { Edge::Repeat });
+    let mut wide = vec![[0.0f32; 4]; ew * eh];
+    par::rows(&mut wide, ew, |y0, band| {
+        for (i, px) in band.iter_mut().enumerate() {
+            let x = (i % ew) as f32 + 0.5 - mx as f32 - dir[0] * off;
+            let y = (y0 + i / ew) as f32 + 0.5 - my as f32 - dir[1] * off;
+            let (x, y) = turn.back(x, y);
+            *px = src.at(wrap.fold(x, w as f32), wrap.fold(y, h as f32));
+        }
+    });
+    whip(&mut wide, ew, eh, along, 0.0, blur);
+    par::each(pixels, |i, px| *px = wide.get((i / w + my) * ew + i % w + mx).copied().unwrap_or([0.0; 4]));
+}
+
 pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
     }
-    let pr = progress(p.f("progress"));
-    if w == 0 || h == 0 || pr <= 0.0 {
+    let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
+    let num = |id: &str, d: f64, lo: f64, hi: f64| fin(p.f(id), d).clamp(lo, hi) as f32;
+    let mut raw = progress(p.f("progress"));
+    if p.e("transition") == 1 {
+        raw = 1.0 - raw;
+    }
+    if w == 0 || h == 0 || raw <= 0.0 {
         return Ok(());
     }
-    if pr >= 1.0 {
+    if raw >= 1.0 {
         frame.pixels.fill([0.0; 4]);
         return Ok(());
     }
-    let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
+    let (pr, slope) = timing(raw, num("slowIn", 0.0, 0.0, 100.0) / 100.0, num("slowOut", 0.0, 0.0, 100.0) / 100.0);
     let a = fin(p.f("direction"), 90.0).to_radians();
     let dir = [a.sin() as f32, -a.cos() as f32];
     let (wf, hf) = (w as f32, h as f32);
     // How far the layer has to go along the direction to leave the frame.
     let extent = wf * dir[0].abs() + hf * dir[1].abs();
-    let dist = extent * (fin(p.f("distance"), 100.0).clamp(0.0, 400.0) / 100.0) as f32;
+    let dist = extent * (num("distance", 100.0, 0.0, 400.0) / 100.0);
     let kind = p.e("easing").min(4);
     let off = ease(kind, pr) * dist;
-    let blur = speed(kind, pr) * dist * 0.25 * (fin(p.f("blur"), 100.0).clamp(0.0, 1000.0) / 100.0) as f32;
-    // Rotate and scale as it leaves (about the frame centre), before the streak.
+    let blur = speed(kind, pr) * slope * dist * 0.25 * (num("blur", 100.0, 0.0, 1000.0) / 100.0);
+    // Rotate and scale as it leaves (about Center), before the streak.
     let rot = (fin(p.f("rotate"), 0.0) as f32).to_radians() * ease(kind, pr);
-    let sc = 1.0 + ((fin(p.f("scale"), 100.0).clamp(10.0, 1000.0) / 100.0) as f32 - 1.0) * ease(kind, pr);
-    if rot != 0.0 || (sc - 1.0).abs() > 1e-4 {
+    let (sin, cos) = rot.sin_cos();
+    let c = p.point("center", [w as f64, h as f64]);
+    let turn = Turn {
+        sin: if rot == 0.0 { 0.0 } else { sin },
+        cos,
+        scale: 1.0 + (num("scale", 100.0, 10.0, 1000.0) / 100.0 - 1.0) * ease(kind, pr),
+        center: [c[0] as f32, c[1] as f32],
+    };
+    let wrap = Wrap::from_index(p.e("edges").min(2));
+    let blur_angle = fin(p.f("blurAngle"), 0.0) % 360.0;
+    let wide = wrap != Wrap::No || blur_angle != 0.0;
+    let along = if blur_angle == 0.0 {
+        dir
+    } else {
+        let b = a + blur_angle.to_radians();
+        [b.sin() as f32, -b.cos() as f32]
+    };
+    if !wide && !turn.still() {
         let src = Padded::of(w, h, frame.pixels, Edge::Transparent);
-        let (sn, cs) = rot.sin_cos();
-        let (cx, cy) = (wf / 2.0, hf / 2.0);
         par::rows(frame.pixels, w, |y0, band| {
             for (i, px) in band.iter_mut().enumerate() {
-                let (dx, dy) = ((i % w) as f32 + 0.5 - cx, (y0 + i / w) as f32 + 0.5 - cy);
-                *px = src.at(cx + (dx * cs + dy * sn) / sc.max(1e-3), cy + (-dx * sn + dy * cs) / sc.max(1e-3));
+                let (x, y) = turn.back((i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
+                *px = src.at(x, y);
             }
         });
     }
-    let split = (fin(p.f("rgbSplit"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
+    let pan = |px: &mut [[f32; 4]], off: f32, blur: f32| {
+        if wide {
+            pan_wide(px, w, h, dir, off, along, blur.max(1.0), wrap, &turn);
+        } else {
+            whip(px, w, h, dir, off, blur);
+        }
+    };
+    let split = num("rgbSplit", 0.0, 0.0, 100.0) / 100.0;
     if split > 0.0 {
         let src = par::to_vec(frame.pixels);
         let mut chans = Vec::with_capacity(3);
         for k in [1.0 + split, 1.0, 1.0 - split] {
             let mut px = par::to_vec(&src);
-            whip(&mut px, w, h, dir, off * k, blur * k.max(0.2));
+            pan(&mut px, off * k, blur * k.max(0.2));
             chans.push(px);
         }
         par::each(frame.pixels, |i, o| {
             *o = [chans[0][i][0], chans[1][i][1], chans[2][i][2], (chans[0][i][3] + chans[1][i][3] + chans[2][i][3]) / 3.0];
         });
-        return Ok(());
+    } else {
+        pan(frame.pixels, off, blur);
     }
-    whip(frame.pixels, w, h, dir, off, blur);
+    // Brightness changes while passing; a repeated picture never leaves, so it fades out.
+    let gain = 1.0 + (num("brightness", 100.0, 0.0, 1000.0) / 100.0 - 1.0) * (raw * std::f32::consts::PI).sin().max(0.0);
+    let t = ((raw - 0.5) / 0.5).clamp(0.0, 1.0);
+    let fade = if wrap == Wrap::No { 1.0 } else { 1.0 - t * t * (3.0 - 2.0 * t) };
+    if gain != 1.0 || fade != 1.0 {
+        let k = [gain * fade, gain * fade, gain * fade, fade];
+        par::each(frame.pixels, |_, px| *px = [px[0] * k[0], px[1] * k[1], px[2] * k[2], px[3] * k[3]]);
+    }
     Ok(())
 }
 

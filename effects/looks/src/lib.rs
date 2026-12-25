@@ -72,7 +72,7 @@
 //!   `1/(1 + k)` when the corners would read past the frame.
 //! * **Edge Blur**: three blurs (σ = ⅓, ⅔ and 1 × *Blur*); a pixel at radius `r` (corners 1)
 //!   reads `t = 3·smoothstep(start, 1, r)` of the way up that stack (linear between levels).
-//! * **Halation**: light scattered back from the film base around bright areas: the highlights
+//! * **Halation** (laid over with *Combine*: Add, Screen, or the halo alone): light scattered back from the film base around bright areas: the highlights
 //!   above *Threshold*, blurred over *Size*, tinted *Color* (red-orange) and added times
 //!   *Amount*.
 //! * **Exposure**: `c·2^stops`.
@@ -432,7 +432,8 @@ const GRADE_B: [ParamDef; 39] = cat::<3, 36, 39>(
     ),
 );
 
-const N_PARAMS: usize = 2 + 15 + 22 + 33 + 25 + 33 + 39;
+const N_BASE: usize = 2 + 15 + 22 + 33 + 25 + 33 + 39;
+const N_PARAMS: usize = N_BASE + 1;
 
 pub const PARAMS: &[ParamDef] = &{
     let a = cat::<2, 15, 17>(GLOBAL, SCENE);
@@ -440,7 +441,9 @@ pub const PARAMS: &[ParamDef] = &{
     let c = cat::<39, 33, 72>(b, OPTICS);
     let d = cat::<72, 25, 97>(c, CAPTURE);
     let e = cat::<97, 33, 130>(d, GRADE_A);
-    cat::<130, 39, N_PARAMS>(e, GRADE_B)
+    let f = cat::<130, 39, N_BASE>(e, GRADE_B);
+    // Added later, so they sit at the end of the table.
+    cat::<N_BASE, 1, N_PARAMS>(f, [popup("halCombine", "Halation: Combine", &["Add", "Screen", "Halation Only"], 0)])
 };
 
 pub const DEF: EffectDef = EffectDef {
@@ -684,7 +687,7 @@ enum Spatial {
     Ca { k: f32, start: f32, c: [f32; 2], green: bool },
     Dist { k: f32, zoom: f32 },
     Edge { sigma: f32, start: f32 },
-    Halation { thr: f32, sigma: f32, amount: f32, color: [f32; 3], edge: f32 },
+    Halation { thr: f32, sigma: f32, amount: f32, color: [f32; 3], edge: f32, combine: usize },
     Grain { amount: f32, sigma: f32, balance: f32, color: f32, seed: u32 },
     Sharpen { sigma: f32, amount: f32 },
 }
@@ -936,7 +939,7 @@ fn run_spatial(op: &Spatial, s: f32, w: &mut Work, width: usize, height: usize, 
                 }
             });
         }
-        Spatial::Halation { thr, sigma, amount, color, edge } => {
+        Spatial::Halation { thr, sigma, amount, color, edge, combine } => {
             let g = low_blur(w, width, height, *sigma, bright(*thr));
             // "Edge Only": the glow minus a share of the highlight itself, so it rings the
             // bright area instead of filling it.
@@ -952,7 +955,15 @@ fn run_spatial(op: &Spatial, s: f32, w: &mut Work, width: usize, height: usize, 
                         l = (l - edge * cm::luma([c[0], c[1], c[2]])).max(0.0);
                     }
                     let add = l / a * amount;
-                    mix(o, [o[0] + color[0] * add, o[1] + color[1] * add, o[2] + color[2] * add]);
+                    let v = [0, 1, 2].map(|c| {
+                        let g = color[c] * add;
+                        match combine {
+                            1 => o[c] + g * (1.0 - o[c]).max(0.0),
+                            2 => g,
+                            _ => o[c] + g,
+                        }
+                    });
+                    mix(o, v);
                 }
             });
         }
@@ -1115,6 +1126,7 @@ fn step(
                 amount: pct(p, "halAmount"),
                 color: [c[0], c[1], c[2]],
                 edge: pct(p, "halSpread"),
+                combine: p.e("halCombine"),
             })
         }
         "expo" => {
