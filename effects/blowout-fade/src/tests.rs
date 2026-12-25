@@ -1,6 +1,6 @@
 use super::*;
 use majestic_core::params::{flat_len, manifest_json, validate, with};
-use majestic_core::testing::{check_golden, summary, test_card};
+use majestic_core::testing::{check_golden, max_diff, summary, test_card};
 
 fn run_s(img: &Image, scale: f64, set: &[(&str, &[f64])]) -> Image {
     let flat = with(PARAMS, [img.width as f64, img.height as f64], set);
@@ -38,7 +38,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_BlowoutFade");
     assert_eq!(v["category"], "Majestic VFX");
     // 12 one-value parameters and a colour; then 10 more and a second colour.
-    assert_eq!(flat_len(PARAMS), 12 + 4 + 10 + 4 + 2);
+    assert_eq!(flat_len(PARAMS), 12 + 4 + 10 + 4 + 2 + 3);
 }
 
 #[test]
@@ -406,4 +406,23 @@ fn lens_noise_dirties_only_the_defocus() {
     let go = |style: f64, noise: f64| run_s(&card, 1.0, &[("progress", &[40.0]), ("style", &[style]), ("lensNoise", &[noise])]);
     assert_ne!(go(1.0, 100.0), go(1.0, 0.0));
     assert_eq!(go(0.0, 100.0), go(0.0, 0.0));
+}
+
+#[test]
+fn iris_roundness_rim_and_noise_seed() {
+    let card = test_card(false);
+    let go = |set: &[(&str, &[f64])]| run_s(&card, 1.0, &[&[("progress", &[60.0][..]), ("style", &[3.0][..])], set].concat());
+    let hex: &[(&str, &[f64])] = &[("blades", &[5.0])];
+    let plain = go(hex);
+    assert_eq!(go(&[hex, &[("roundness", &[0.0]), ("rim", &[0.0])]].concat()), plain);
+    for set in [("roundness", 100.0), ("rim", 100.0), ("rim", -100.0)] {
+        assert_ne!(go(&[hex, &[(set.0, &[set.1])]].concat()), plain, "{set:?}");
+    }
+    // Fully round blades are a round iris (the weights leave a flat disc).
+    let round = go(&[hex, &[("roundness", &[100.0])]].concat());
+    assert!(max_diff(&round, &go(&[])) < 1e-4);
+    assert_ne!(go(&[("lensNoise", &[100.0])]), go(&[("lensNoise", &[100.0]), ("noiseSeed", &[7.0])]));
+    for (w, h) in [(0, 0), (1, 1), (1, 9)] {
+        run(&Image::new(w, h), &[("progress", &[60.0]), ("style", &[3.0]), ("rim", &[100.0])]);
+    }
 }

@@ -29,7 +29,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_EdgeStyle");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 54);
+    assert_eq!(flat_len(PARAMS), 59);
 }
 
 #[test]
@@ -170,4 +170,18 @@ fn colour_weights_tint_the_edges() {
     assert!(out.data.iter().all(|p| p[0] == 0.0) && out.data.iter().any(|p| p[1] > 0.1));
     let grey = run(&step(), &[("redWeight", &[0.0]), ("saturation", &[0.0])]);
     assert!(grey.data.iter().all(|p| (p[0] - p[1]).abs() < 1e-6));
+}
+
+#[test]
+fn second_width_and_offset_color() {
+    let base: &[(&str, &[f64])] = &[("width", &[0.0]), ("mode", &[6.0])];
+    let lit = |o: &Image| (0..40).filter(|x| o.data[10 * 40 + x][0] > 0.02).count();
+    let plain = run(&step(), base);
+    assert!(lit(&run(&step(), &[base, &[("doubleWidth", &[3.0])]].concat())) > lit(&plain));
+    for mode in [0.0, 2.0] {
+        let o = run(&step(), &[("width", &[0.0]), ("mode", &[mode]), ("offsetColor", &[0.25, 0.0, 0.0, 1.0])]);
+        let p = run(&step(), &[("width", &[0.0]), ("mode", &[mode])]);
+        let i = 10 * 40 + 5;
+        assert!((o.data[i][0] - p.data[i][0] - 0.25).abs() < 1e-5 && o.data[i][1] == p.data[i][1]);
+    }
 }

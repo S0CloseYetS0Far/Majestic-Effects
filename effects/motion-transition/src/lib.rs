@@ -53,7 +53,7 @@ use majestic_core::transition::{PROGRESS, progress};
 use majestic_core::{Error, Frame, MAX_PIXELS, Px};
 
 pub const STYLES: &[&str] =
-    &["Card Flip", "Film Roll", "TV Channel Change", "Strip Slide", "Parallax Strips", "Hyper Push", "Hyper Pull", "Flutter Cut", "Swish 3D"];
+    &["Card Flip", "Film Roll", "TV Channel Change", "Strip Slide", "Parallax Strips", "Hyper Push", "Hyper Pull", "Flutter Cut", "Swish 3D", "Floating Strips"];
 
 pub const PARAMS: &[ParamDef] = &[
     PROGRESS,
@@ -116,6 +116,9 @@ pub const PARAMS: &[ParamDef] = &[
     slider("tvBars", "TV Bars %", 0.0, 0.0, 400.0, 0.0, 100.0, 0),
     slider("tvStripes", "TV Color Stripes %", 0.0, 0.0, 400.0, 0.0, 100.0, 0),
     slider("tvJitter", "TV Jitter", 0.0, 0.0, 1000.0, 0.0, 100.0, 1),
+    // Added in 1.24.
+    slider("floatCount", "Floating Strips: Count", 50.0, 1.0, 300.0, 1.0, 150.0, 0),
+    slider("floatDepth", "Floating Strips: Depth", 2.0, 0.0, 10.0, 0.0, 5.0, 2),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -207,6 +210,21 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     // Strength of the passing disturbances: nothing at the ends, full half way.
     let mid = (pr * std::f32::consts::PI).sin().max(0.0);
 
+    if style == 9 {
+        let size = [(strip * 4.0).min(wf * 0.5), (strip * 1.2).min(hf * 0.25)];
+        let travel = [acs, asn].map(|d| d * wf * 0.6 * amount);
+        let f = Floating {
+            count: num("floatCount", 50.0, 1.0, 300.0) as u32,
+            depth: num("floatDepth", 2.0, 0.0, 10.0),
+            size,
+            travel,
+            vary: pct("speedVary", 100.0, 200.0),
+            blur: blur.min(2.0),
+            seed,
+        };
+        f.draw(frame.pixels, w, h, e, before(0.02), pr);
+        return Ok(());
+    }
     if style == 7 {
         // Flutter cut: on/off flicker, more often off as it goes.
         let rate = f64::from(num("flutterRate", 24.0, 0.0, 1000.0));
@@ -273,10 +291,11 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         shift: [num("shiftX", 30.0, -1000.0, 1000.0) / 100.0 * wf * amount, num("shiftY", 0.0, -1000.0, 1000.0) / 100.0 * hf * amount],
         depth: pct("depth", 100.0, 1000.0) * diag * 1.5 * amount,
     };
-    let poses: Vec<Pose> = if style == 8 {
+    // Each with its plane's normal.
+    let poses: Vec<(Pose, [f32; 3])> = if style == 8 {
         let e0 = before(0.05);
         let n = speed_blur((e - e0) * diag * 0.5).min(5);
-        (0..n).map(|k| Pose::swung(e0 + (e - e0) * (k as f32 + 1.0) / n as f32, &swing)).collect()
+        (0..n).map(|k| Pose::swung(e0 + (e - e0) * (k as f32 + 1.0) / n as f32, &swing)).map(|p| (p, p.normal())).collect()
     } else {
         vec![]
     };
@@ -360,9 +379,42 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         }
         return Ok(());
     }
-    majestic_core::par::rows(frame.pixels, w, |y0, band| {
-        for (i, o) in band.iter_mut().enumerate() {
-            let (x, y) = ((i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
+    // Strip Slide and Parallax Strips: how far strip `row` (or `col`) has gone, how far it moved
+    // just now, and the blur samples that takes. The same all along a strip.
+    let slide = |row: f32| {
+        let d = (row * strip / across).clamp(0.0, 1.0);
+        let d = match order {
+            1 => 1.0 - d,
+            2 => unit(hash2(row as i32 as u32, 0x0d, seed)),
+            3 => (2.0 * d - 1.0).abs(),
+            4 => 1.0 - (2.0 * d - 1.0).abs(),
+            _ => d,
+        };
+        let t = ((pr - d * stagger) / (1.0 - stagger)).clamp(0.0, 1.0);
+        let way = if same_way || (row as i64).rem_euclid(2) == 0 { 1.0 } else { -1.0 };
+        let reach = along * 1.05 * way * amount;
+        let off = curve(t, slow_in, slow_out) * reach;
+        let moved = off - curve(t - 0.03, slow_in, slow_out) * reach;
+        let n = speed_blur(moved.abs()).min(8);
+        (off, moved, n)
+    };
+    let parallax = |col: f32| {
+        let sp = 1.0 + speed_vary * (0.8 * unit(hash2(col as i32 as u32, 0x9a, seed)) - 0.4);
+        let reach = across * 1.6 * amount;
+        let off = (e * sp).clamp(0.0, 1.0).powf(1.5) * reach;
+        let moved = off - (before(0.02) * sp).clamp(0.0, 1.0).powf(1.5) * reach;
+        let n = speed_blur(moved.abs()).min(8);
+        (off, moved, n)
+    };
+    let strip_motion = |k: f32| if style == 3 { slide(k) } else { parallax(k) };
+    let strips: Vec<(f32, f32, usize)> = match style {
+        3 | 4 => (0..(along.max(across) / strip).ceil().clamp(0.0, 10_000.0) as usize + 2).map(|k| strip_motion(k as f32)).collect(),
+        _ => vec![],
+    };
+    let strip_at = |k: f32| if k >= 0.0 && let Some(s) = strips.get(k as usize) { *s } else { strip_motion(k) };
+    let draw = |px: usize, py: usize, o: &mut Px| {
+            let i = py * w + px;
+            let (x, y) = (px as f32 + 0.5, py as f32 + 0.5);
             let (dx, dy) = (x - cx, y - cy);
             let px: Px = match style {
                 2 => {
@@ -389,7 +441,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         }
                     }
                     let glow = 1.0 + 2.0 * (pr / 0.6).min(1.0);
-                    let n = (unit(hash2(i as u32 + y0 as u32 * w as u32, (pr * 997.0) as u32, seed)) - 0.5) * pr * tv_static;
+                    let n = (unit(hash2(i as u32, (pr * 997.0) as u32, seed)) - 0.5) * pr * tv_static;
                     let mut out = [(q[0] * glow + n * q[3]).max(0.0), (q[1] * glow + n * q[3]).max(0.0), (q[2] * glow + n * q[3]).max(0.0), q[3]];
                     if tv_bars > 0.0 || tv_stripes > 0.0 {
                         let bar = 1.0 + tv_bars * 0.6 * sin_turns(y / hf * 2.0 - pr * 7.0);
@@ -411,20 +463,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                             row += 1.0;
                         }
                     }
-                    let d = (row * strip / across).clamp(0.0, 1.0);
-                    let d = match order {
-                        1 => 1.0 - d,
-                        2 => unit(hash2(row as i32 as u32, 0x0d, seed)),
-                        3 => (2.0 * d - 1.0).abs(),
-                        4 => 1.0 - (2.0 * d - 1.0).abs(),
-                        _ => d,
-                    };
-                    let t = ((pr - d * stagger) / (1.0 - stagger)).clamp(0.0, 1.0);
-                    let way = if same_way || (row as i64).rem_euclid(2) == 0 { 1.0 } else { -1.0 };
-                    let reach = along * 1.05 * way * amount;
-                    let off = curve(t, slow_in, slow_out) * reach;
-                    let moved = off - curve(t - 0.03, slow_in, slow_out) * reach;
-                    let n = speed_blur(moved.abs()).min(8);
+                    let (off, moved, n) = strip_at(row);
                     let mut acc = [0.0f32; 4];
                     for k in 0..n {
                         let back = off - moved * blur.min(2.0) * 0.5 * k as f32 / n as f32;
@@ -439,11 +478,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 4 => {
                     let u = dx * acs + dy * asn + along / 2.0;
                     let col = (u / strip).floor();
-                    let sp = 1.0 + speed_vary * (0.8 * unit(hash2(col as i32 as u32, 0x9a, seed)) - 0.4);
-                    let reach = across * 1.6 * amount;
-                    let off = (e * sp).clamp(0.0, 1.0).powf(1.5) * reach;
-                    let moved = off - (before(0.02) * sp).clamp(0.0, 1.0).powf(1.5) * reach;
-                    let n = speed_blur(moved.abs()).min(8);
+                    let (off, moved, n) = strip_at(col);
                     let mut acc = [0.0f32; 4];
                     for k in 0..n {
                         let back = off - moved * blur.min(2.0) * 0.5 * k as f32 / n as f32;
@@ -456,8 +491,8 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 }
                 8 => {
                     let mut acc = [0.0f32; 4];
-                    for pose in &poses {
-                        if let Some((a, b, shade)) = pose.map_fast(dx, dy, focal) {
+                    for (pose, n) in &poses {
+                        if let Some((a, b, shade)) = pose.map_fast(*n, dx, dy, focal) {
                             let (a, b) = if swing_scale == 1.0 && shear == 0.0 { (a, b) } else { ((a - shear * b) / swing_scale, b / swing_scale) };
                             let q = at(cx + a, cy + b);
                             acc = [acc[0] + q[0] * shade, acc[1] + q[1] * shade, acc[2] + q[2] * shade, acc[3] + q[3]];
@@ -494,8 +529,8 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 }
             };
             *o = px.map(|v| if v.is_finite() { v } else { 0.0 });
-        }
-    });
+    };
+    majestic_core::par::tiles(frame.pixels, w, draw);
     // The colour fringe: red and blue scaled about the centre of the movement, once, after the
     // blur (the same picture as fringing every blur sample, a third of the samples).
     let k = fringe * 0.08 * mid;
@@ -503,11 +538,86 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         colour_fringe(frame.pixels, w, h, [hx, hy], 1.0 - k, 1.0 + k);
     }
     if k > 0.0 && style == 8
-        && let Some(pose) = poses.last() {
+        && let Some((pose, _)) = poses.last() {
             let near = focal / (focal + pose.c[2]).max(focal * 0.05);
             colour_fringe(frame.pixels, w, h, [cx + pose.c[0] * near, cy + pose.c[1] * near], 1.0 + k, 1.0 - k);
         }
     Ok(())
+}
+
+/// Rectangles cut from the picture float off at their own depths while the picture fades
+/// behind them.
+struct Floating {
+    count: u32,
+    depth: f32,
+    size: [f32; 2],
+    travel: [f32; 2],
+    vary: f32,
+    blur: f32,
+    seed: u32,
+}
+
+impl Floating {
+    fn draw(&self, pixels: &mut [Px], w: usize, h: usize, e: f32, e_before: f32, pr: f32) {
+        let copy = majestic_core::par::to_vec(pixels);
+        let src = Padded::of(w, h, &copy, Edge::Transparent);
+        let (wf, hf) = (w as f32, h as f32);
+        let behind = 1.0 - fade_from_start(pr / 0.7);
+        let alpha = (pr * 8.0).min(1.0) * (1.0 - fade_from_start((pr - 0.6) / 0.4));
+        // Where each strip is: its home, its size now and how far it has gone; far ones first.
+        let mut strips: Vec<[f32; 7]> = (0..self.count)
+            .map(|k| {
+                let r = |salt: u32| unit(hash2(k, salt, self.seed));
+                let z = r(0xf0) * self.depth;
+                let near = 1.0 + z * 0.35;
+                let go = near * (1.0 + self.vary * (r(0xf1) - 0.5));
+                let grow = 1.0 + e * z * 0.3;
+                let wide = self.size[0] * (0.6 + 0.8 * r(0xf2)) * grow;
+                let tall = self.size[1] * (0.6 + 0.8 * r(0xf3)) * grow;
+                let moved = [(e - e_before) * self.travel[0] * go, (e - e_before) * self.travel[1] * go];
+                [r(0xf4) * wf, r(0xf5) * hf, wide, tall, go, grow, moved[0].hypot(moved[1])]
+            })
+            .collect();
+        strips.sort_by(|a, b| a[5].total_cmp(&b[5]));
+        majestic_core::par::rows(pixels, w, |y0, rows| {
+            for (y, line) in rows.chunks_exact_mut(w).enumerate() {
+                let fy = (y0 + y) as f32 + 0.5;
+                for p in line.iter_mut() {
+                    *p = p.map(|v| v * behind);
+                }
+                for &[hx, hy, wide, tall, go, grow, speed] in &strips {
+                    let off = [e * self.travel[0] * go, e * self.travel[1] * go];
+                    let (cx, cy) = (hx + off[0], hy + off[1]);
+                    if (fy - cy).abs() > tall / 2.0 {
+                        continue;
+                    }
+                    let (a, b) = ((cx - wide / 2.0).max(0.0) as usize, (cx + wide / 2.0).clamp(0.0, wf) as usize);
+                    let n = ((speed * self.blur / 3.0).ceil() as usize).clamp(1, 6);
+                    let back = [(e - e_before) * self.travel[0] * go, (e - e_before) * self.travel[1] * go].map(|v| v * self.blur * 0.5);
+                    for (x, p) in line.iter_mut().enumerate().take(b).skip(a) {
+                        let dx = x as f32 + 0.5 - cx;
+                        let mut q = [0.0f32; 4];
+                        for i in 0..n {
+                            let t = i as f32 / n as f32;
+                            let s = src.at(hx + (dx + back[0] * t) / grow, hy + (fy - cy + back[1] * t) / grow);
+                            for c in 0..4 {
+                                q[c] += s[c];
+                            }
+                        }
+                        let q = q.map(|v| v * alpha / n as f32);
+                        for c in 0..4 {
+                            p[c] = q[c] + p[c] * (1.0 - q[3].min(1.0));
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn fade_from_start(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Red read `red` times as far from `c`, blue `blue` times.
@@ -669,9 +779,8 @@ impl Pose {
     /// [`Pose::map`] with the plane's normal and the constant terms worked out once per call
     /// site: the same result, a third of the arithmetic (every term is linear in the ray).
     #[inline(always)]
-    pub fn map_fast(&self, sx: f32, sy: f32, f: f32) -> Option<(f32, f32, f32)> {
+    pub fn map_fast(&self, n: [f32; 3], sx: f32, sy: f32, f: f32) -> Option<(f32, f32, f32)> {
         let (u, v, c) = (self.u, self.v, self.c);
-        let n = self.normal();
         let den = n[0] * sx + n[1] * sy + n[2] * f;
         let k = n[0] * c[0] + n[1] * c[1] + n[2] * (c[2] + f);
         if den.abs() < 1e-6 || k / den <= 0.0 {

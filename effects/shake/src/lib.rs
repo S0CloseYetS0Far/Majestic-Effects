@@ -33,7 +33,7 @@ use majestic_core::noise::Gradient;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, point, popup, slider};
 use majestic_core::noise::{hash2, unit};
 use majestic_core::sample::{Edge, Padded, Wrap};
-use majestic_core::{Error, Frame, MAX_PIXELS};
+use majestic_core::{Error, Frame, MAX_PIXELS, Px};
 
 pub const PARAMS: &[ParamDef] = &[
     slider("amount", "Amount %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
@@ -80,6 +80,12 @@ pub const PARAMS: &[ParamDef] = &[
     slider("bluePhase", "Blue Time Offset (seconds)", 0.0, -1000.0, 1000.0, -0.5, 0.5, 3),
     slider("rgbRandom", "Color Randomness %", 0.0, 0.0, 500.0, 0.0, 100.0, 0),
     slider("rgbFreq", "Color Randomness Frequency (Hz)", 2.0, 0.0, 120.0, 0.0, 20.0, 2),
+    // Added in 1.24.
+    slider("waveFreqTurn", "Wave: Rotation Frequency %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("waveFreqZoom", "Wave: Zoom Frequency %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    angle("wavePhaseTurn", "Wave Phase (rotation)", 0.0),
+    angle("wavePhaseZoom", "Wave Phase (zoom)", 0.0),
+    popup("edgesY", "Vertical Edges", &["Same as Edges", "Transparent", "Repeat Edge Pixels", "Mirror", "Tile"], 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -148,7 +154,8 @@ pub fn pose(p: &Params, time: f64, px_scale: f32) -> Pose {
     let (ax, ay) = ((num("ampX", 100.0, 0.0, 1000.0) / 100.0) as f32, (num("ampY", 100.0, 0.0, 1000.0) / 100.0) as f32);
     // Waves: whole turns of the cycle, so they stay exact at any time.
     let cycle = |pct: f64| (time * num("waveFreq", 2.0, 0.0, 120.0) * pct).rem_euclid(1.0) * std::f64::consts::TAU;
-    let wave = cycle(1.0).sin() as f32;
+    // The turn and the zoom waves, each with its own speed and phase.
+    let swing = |freq: &str, phase: &str| (cycle(num(freq, 100.0, 0.0, 1000.0) / 100.0) - num(phase, 0.0, -1e6, 1e6).to_radians()).sin() as f32;
     let wave_x = (cycle(num("waveFreqX", 100.0, 0.0, 1000.0) / 100.0) - num("wavePhaseX", 0.0, -1e6, 1e6).to_radians()).sin() as f32;
     let wave_y = (cycle(num("waveFreqY", 100.0, 0.0, 1000.0) / 100.0) - num("wavePhase", 90.0, -1e6, 1e6).to_radians()).sin() as f32;
     let wx = num("waveX", 0.0, 0.0, 5000.0) as f32 * px_scale * amount;
@@ -157,8 +164,8 @@ pub fn pose(p: &Params, time: f64, px_scale: f32) -> Pose {
     let wz = (num("waveZoom", 0.0, 0.0, 99.0) / 100.0) as f32 * amount;
     Pose {
         offset: [n(0, "posFreq", "xFreq") * amp * ax + wave_x * wx, n(1, "posFreq", "yFreq") * amp * ay + wave_y * wy],
-        turn: n(2, "turnFreq", "") * rot + wave * wr,
-        zoom: (1.0 + zoom * n(3, "zoomFreq", "").abs()) * (1.0 + wave * wz) / (1.0 + (num("zDist", 1.0, 0.05, 100.0) as f32 - 1.0) * amount),
+        turn: n(2, "turnFreq", "") * rot + swing("waveFreqTurn", "wavePhaseTurn") * wr,
+        zoom: (1.0 + zoom * n(3, "zoomFreq", "").abs()) * (1.0 + swing("waveFreqZoom", "wavePhaseZoom") * wz) / (1.0 + (num("zDist", 1.0, 0.05, 100.0) as f32 - 1.0) * amount),
     }
 }
 
@@ -245,15 +252,25 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         return Ok(());
     }
     let e = p.e("edges");
-    let edge = if e == 0 { Edge::Transparent } else { Edge::Repeat };
-    let wrap = match e {
+    // Across and down: Vertical Edges, when set, speaks for the second.
+    let both = [e, match p.e("edgesY").min(4) {
+        0 => e,
+        v => v - 1,
+    }];
+    let edge = if both.contains(&0) { Edge::Transparent } else { Edge::Repeat };
+    let wrap_of = |e: usize| match e {
         2 => Wrap::Reflect,
         3 => Wrap::Tile,
         _ => Wrap::No,
     };
+    let wrap = wrap_of(both[0]);
+    let wrap_y = wrap_of(both[1]);
+    // An axis that repeats or tiles beside a transparent one is held inside by hand.
+    let held = both.map(|e| e != 0 && edge == Edge::Transparent);
     let src = Padded::of(w, h, frame.pixels, edge);
-    let each = 1.0 / moves.len() as f32;
-    if let ([[(o, sn, cs, inv), ..]], Wrap::No, false) = (moves.as_slice(), wrap, colored) {
+    if let ([[(o, sn, cs, inv), ..]], Wrap::No, false) = (moves.as_slice(), wrap, colored)
+        && both[0] == both[1]
+    {
         // One place, no wrapping: the plain shake.
         let (o, sn, cs, inv) = (*o, *sn, *cs, *inv);
         majestic_core::par::rows(frame.pixels, w, |y0, band| {
@@ -265,36 +282,114 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         });
         return Ok(());
     }
-    majestic_core::par::rows(frame.pixels, w, |y0, band| {
-        for (i, px) in band.iter_mut().enumerate() {
-            // Output point -> undo the move, the turn and the zoom about the centre.
-            let read = |&(o, sn, cs, inv): &([f32; 2], f32, f32, f32)| {
-                let x = (i % w) as f32 + 0.5 - cx - o[0];
-                let y = (y0 + i / w) as f32 + 0.5 - cy - o[1];
-                let (rx, ry) = ((x * cs + y * sn) * inv, (-x * sn + y * cs) * inv);
-                src.at(wrap.fold(cx + rx, wf), wrap.fold(cy + ry, hf))
-            };
-            let mut out = [0.0f32; 4];
-            for m in &moves {
-                if colored {
-                    let mut alpha = 0.0f32;
-                    for c in 0..3 {
-                        let q = read(&m[c]);
-                        out[c] += q[c];
-                        alpha = alpha.max(q[3]);
+    // Each moment's read, undone: the move, then the turn and the zoom about the centre.
+    let back = move |x: f32, y: f32, &(o, sn, cs, inv): &Move| {
+        let (x, y) = (x - cx - o[0], y - cy - o[1]);
+        [cx + (x * cs + y * sn) * inv, cy + (-x * sn + y * cs) * inv]
+    };
+    let rules = Rules { wrap: [wrap, wrap_y], held, size: [wf, hf] };
+    average(frame.pixels, w, &moves, colored, &src, back, rules);
+    Ok(())
+}
+
+/// One moment's move: offset, sine, cosine, 1 / zoom.
+type Move = ([f32; 2], f32, f32, f32);
+
+/// The columns of a `w` pixels wide row whose reads `q + i·step` lie well inside the frame of
+/// `size`, where every kind of edge reads the same.
+fn inside(q: [f32; 2], step: [f32; 2], size: [f32; 2], w: usize) -> std::ops::Range<usize> {
+    let (mut from, mut to) = (0.0f32, w as f32);
+    for k in 0..2 {
+        // 1 ≤ q + i·step ≤ size − 1.
+        let (lo, hi) = (1.0 - q[k], size[k] - 1.0 - q[k]);
+        if step[k].abs() < 1e-9 {
+            if !(lo <= 0.0 && hi >= 0.0) {
+                return 0..0;
+            }
+        } else {
+            let (a, b) = (lo / step[k], hi / step[k]);
+            (from, to) = (from.max(a.min(b)), to.min(a.max(b)));
+        }
+    }
+    let (from, to) = (from.ceil() as usize, to.floor().max(0.0) as usize);
+    from..to.max(from).min(w.max(from))
+}
+
+/// What lies past each edge, across and down.
+#[derive(Clone, Copy)]
+struct Rules {
+    wrap: [Wrap; 2],
+    held: [bool; 2],
+    size: [f32; 2],
+}
+
+impl Rules {
+    /// The place in the frame, or in the half pixel around it, that a read at `v` shows.
+    #[inline(always)]
+    fn fold(&self, k: usize, v: f32) -> f32 {
+        let n = self.size[k];
+        let v = self.wrap[k].fold(v, n);
+        let edge = if self.held[k] { 0.5 } else { -0.5 };
+        majestic_core::fast::clamp(v, edge, n - edge)
+    }
+}
+
+/// Every pixel: the average of the picture over the moments, colour by colour when they move
+/// apart. `back` is where a pixel's place comes from.
+fn average(pixels: &mut [Px], w: usize, moves: &[[Move; 3]], colored: bool, src: &Padded, back: impl Fn(f32, f32, &Move) -> [f32; 2] + Sync, rules: Rules) {
+    let each = 1.0 / moves.len() as f32;
+    majestic_core::par::rows(pixels, w, |y0, band| {
+        let (mut alpha, mut places) = (vec![0.0f32; w], vec![[0.0f32; 2]; w]);
+        for (j, row) in band.chunks_exact_mut(w).enumerate() {
+            let y = (y0 + j) as f32 + 0.5;
+            row.fill([0.0; 4]);
+            for m in moves {
+                // Reads move evenly along a row; past the frame, by the rules.
+                let line = |m: &Move, places: &mut [[f32; 2]]| {
+                    let q = back(0.5, y, m);
+                    let step = [m.2 * m.3, -m.1 * m.3];
+                    let mut i = 0.0f32;
+                    for o in places.iter_mut() {
+                        *o = [q[0] + step[0] * i, q[1] + step[1] * i];
+                        i += 1.0;
                     }
-                    out[3] += alpha;
+                    let fast = inside(q, step, rules.size, w);
+                    for k in 0..2 {
+                        for part in [0..fast.start.min(w), fast.end.min(w)..w] {
+                            for o in places.get_mut(part).unwrap_or_default() {
+                                o[k] = rules.fold(k, o[k]);
+                            }
+                        }
+                    }
+                };
+                if colored {
+                    alpha.fill(0.0);
+                    for (c, m) in m.iter().enumerate() {
+                        line(m, &mut places);
+                        for ((o, a), at) in row.iter_mut().zip(&mut alpha).zip(&places) {
+                            let [v, cover] = src.pair_inside(at[0], at[1], c);
+                            o[c] += v;
+                            *a = majestic_core::fast::max(*a, cover);
+                        }
+                    }
+                    for (o, a) in row.iter_mut().zip(&alpha) {
+                        o[3] += a;
+                    }
                 } else {
-                    let q = read(&m[0]);
-                    for c in 0..4 {
-                        out[c] += q[c];
+                    line(&m[0], &mut places);
+                    for (o, at) in row.iter_mut().zip(&places) {
+                        let v = src.at_inside(at[0], at[1]);
+                        for c in 0..4 {
+                            o[c] += v[c];
+                        }
                     }
                 }
             }
-            *px = out.map(|v| v * each);
+            for px in row {
+                *px = px.map(|v| v * each);
+            }
         }
     });
-    Ok(())
 }
 
 #[cfg(test)]

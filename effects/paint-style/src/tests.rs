@@ -17,7 +17,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_PaintStyle");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 46);
+    assert_eq!(flat_len(PARAMS), 52);
 }
 
 #[test]
@@ -142,4 +142,19 @@ fn jitter_frames_redraws_every_so_often() {
             run(&Image { width: w, height: h, data: vec![[0.5; 4]; w * h] }, &[("mode", &[mode as f64]), ("sharpen", &[100.0]), ("outline", &[20.0])]);
         }
     }
+}
+
+#[test]
+fn etch_warp_and_dab_shapes() {
+    let card = test_card(false);
+    let go = |mode: f64, set: &[(&str, &[f64])]| run(&card, &[&[("mode", &[mode][..])], set].concat());
+    let etch = go(3.0, &[]);
+    assert_eq!(go(3.0, &[("etchWarp", &[0.0]), ("etchSmooth", &[30.0])]), etch);
+    assert_ne!(go(3.0, &[("etchWarp", &[10.0])]), etch);
+    let dots = go(6.0, &[]);
+    assert_eq!(go(6.0, &[("dabAngle", &[30.0]), ("dabVaryAngle", &[100.0])]), dots, "round dabs don't turn");
+    let shapes: Vec<Image> = [1.0, 2.0, 3.0].iter().map(|s| go(6.0, &[("dabShape", &[*s])])).collect();
+    assert!(shapes.iter().all(|o| *o != dots && o.data.iter().all(|p| p[0].is_finite())));
+    assert_ne!(go(6.0, &[("dabShape", &[3.0]), ("dabAngle", &[90.0])]), shapes[2]);
+    assert_ne!(go(6.0, &[("dabVarySize", &[80.0])]), dots);
 }

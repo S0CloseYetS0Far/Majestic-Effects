@@ -81,6 +81,15 @@ pub const PARAMS: &[ParamDef] = &[
     slider("ringBulge", "Ring Bulge %", 0.0, -100.0, 100.0, -100.0, 100.0, 0),
     slider("radialGradient", "Radial Gradient %", 0.0, -1000.0, 1000.0, -200.0, 200.0, 0),
     slider("moireSpread", "Moire Spread %", 100.0, 0.0, 1000.0, 0.0, 400.0, 0),
+    // Added in 1.24.
+    slider("moireFreqA", "Moire A Frequency %", 100.0, 10.0, 1000.0, 25.0, 400.0, 0),
+    slider("moireWidthA", "Moire A Width %", 100.0, 20.0, 1000.0, 25.0, 400.0, 0),
+    angle("moireRotateA", "Moire A Rotate", 0.0),
+    slider("moireFreqB", "Moire B Frequency %", 100.0, 10.0, 1000.0, 25.0, 400.0, 0),
+    slider("moireWidthB", "Moire B Width %", 100.0, 20.0, 1000.0, 25.0, 400.0, 0),
+    angle("moireRotateB", "Moire B Rotate", 0.0),
+    slider("weaveSpeedH", "Weave Speed Across", 0.0, -20.0, 20.0, -2.0, 2.0, 2),
+    slider("weaveSpeedV", "Weave Speed Down", 0.0, -20.0, 20.0, -2.0, 2.0, 2),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -110,6 +119,10 @@ pub struct Pattern {
     pub reach: f32,
     /// Distance between the two Moire centres (1 = as made).
     pub spread: f32,
+    /// The two Moire ring sets: frequency, width, rotation (turns).
+    pub rings: [[f32; 3]; 2],
+    /// How far the Weave strands have run across and down (strands).
+    pub weave: [f32; 2],
     /// How wide the pattern is stretched.
     pub aspect: f32,
     /// How far the pattern has moved (cells).
@@ -190,14 +203,26 @@ impl Pattern {
             }
             8 => {
                 let off = s * 0.37 * self.spread;
-                let r1 = (dx * dx + dy * dy).sqrt();
-                let r2 = ((dx - off).powi(2) + (dy - off * 0.6).powi(2)).sqrt();
+                let ring = |x: f32, y: f32, [freq, wide, turn]: [f32; 3]| {
+                    let (x, y) = if wide == 1.0 {
+                        (x, y)
+                    } else {
+                        let (sn, cs) = (sin_turns(turn), sin_turns(turn + 0.25));
+                        ((x * cs + y * sn) / wide, y * cs - x * sn)
+                    };
+                    (x * x + y * y).sqrt() * freq
+                };
+                let r1 = ring(dx, dy, self.rings[0]);
+                let r2 = ring(dx - off, dy - off * 0.6, self.rings[1]);
                 (0.5 + 0.25 * (sin_turns(r1 / s * 3.0) + sin_turns(r2 / s * 3.0))).clamp(0.0, 1.0)
             }
             9 => {
                 let (cx, cy) = ((dx / s).floor(), (dy / s).floor());
                 let (fx, fy) = ((dx / s).rem_euclid(1.0), (dy / s).rem_euclid(1.0));
-                let along = if (cx as i64 + cy as i64).rem_euclid(2) == 0 { fx } else { fy };
+                let across = (cx as i64 + cy as i64).rem_euclid(2) == 0;
+                let run = self.weave[usize::from(!across)];
+                let along = if across { fx } else { fy };
+                let along = if run == 0.0 { along } else { (along - run).rem_euclid(1.0) };
                 0.6 * along + 0.4 * unit(hash2(cx as i32 as u32, cy as i32 as u32, self.seed ^ 0x77))
             }
             10 => {
@@ -263,6 +288,15 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         bulge: num("ringBulge", 0.0, -100.0, 100.0) / 100.0,
         reach: ((w * w + h * h) as f32).sqrt() / 2.0,
         spread: num("moireSpread", 100.0, 0.0, 1000.0) / 100.0,
+        rings: ["A", "B"].map(|k| {
+            let get = |name: &str, d: f64| fin(p.f(&format!("moire{name}{k}")), d);
+            [
+                (get("Freq", 100.0).clamp(10.0, 1000.0) / 100.0) as f32,
+                (get("Width", 100.0).clamp(20.0, 1000.0) / 100.0) as f32,
+                (get("Rotate", 0.0) % 360.0 / 360.0) as f32,
+            ]
+        }),
+        weave: ["weaveSpeedH", "weaveSpeedV"].map(|id| ((fin(time, 0.0) * f64::from(num(id, 0.0, -20.0, 20.0))) % 4096.0) as f32),
         turn: (fin(p.f("angle"), 0.0) / 360.0) as f32,
         size: (fin(p.f("size"), 120.0).max(2.0) as f32 * sc).max(1.0),
         seed,

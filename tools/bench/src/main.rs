@@ -12,9 +12,15 @@ const FUEL_PER_PIXEL: u64 = 20_000;
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "--sweep") {
-        return args[1..].iter().try_for_each(|p| sweep::sweep(p));
+        return args[1..].iter().try_for_each(|p| sweep::sweep(p, 0));
     }
-    let path = args.first().ok_or("usage: bench <plugin.wasm> [W H] [id=v,…]… | --sweep <plugin.wasm>…")?;
+    if let [mix, count, plugins @ ..] = args.as_slice()
+        && mix == "--mix"
+    {
+        let count = count.parse().map_err(|e| format!("{e}"))?;
+        return plugins.iter().try_for_each(|p| sweep::sweep(p, count));
+    }
+    let path = args.first().ok_or("usage: bench <plugin.wasm> [W H] [id=v,…]… | --sweep <plugin.wasm>… | --mix <count> <plugin.wasm>…")?;
     let (mut w, mut h) = (1920usize, 1080usize);
     let mut rest = &args[1..];
     if rest.len() >= 2 && rest[0].parse::<usize>().is_ok() {
@@ -96,22 +102,25 @@ fn main() -> Result<(), String> {
     let frame_bytes = (px.len() * 4) as i32;
     let before = store.get_fuel().map_err(|e| e.to_string())?;
     let t = Instant::now();
+    // SCALE=0.125 renders as a preview an eighth the size of the layer; TIME is in seconds.
+    let env = |name: &str, or: f64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+    let (scale, time) = (env("SCALE", 1.0), env("TIME", 0.0));
     let r = if abi == 2 {
         let render = inst
             .get_typed_func::<(i32, i32, i32, i32, i32, f64, f64, i32, f64, i32, f64, i32), i32>(&store, "ec_render2")
             .map_err(|e| e.to_string())?;
-        let args = (px_ptr, w as i32, h as i32, base as i32, flat.len() as i32, 1.0, 1.0, px_ptr + frame_bytes, 1.0 - 1.0 / 30.0, px_ptr + 2 * frame_bytes, 1.0 + 1.0 / 30.0, 3);
+        let args = (px_ptr, w as i32, h as i32, base as i32, flat.len() as i32, 1.0, scale, px_ptr + frame_bytes, 1.0 - 1.0 / 30.0, px_ptr + 2 * frame_bytes, 1.0 + 1.0 / 30.0, 3);
         render.call(&mut store, args).map_err(|e| e.to_string())?
     } else {
         let render = inst.get_typed_func::<(i32, i32, i32, i32, i32, f64, f64), i32>(&store, "ec_render").map_err(|e| e.to_string())?;
-        render.call(&mut store, (px_ptr, w as i32, h as i32, base as i32, flat.len() as i32, 0.0, 1.0)).map_err(|e| e.to_string())?
+        render.call(&mut store, (px_ptr, w as i32, h as i32, base as i32, flat.len() as i32, time, scale)).map_err(|e| e.to_string())?
     };
     let secs = t.elapsed().as_secs_f64();
     let used = before - store.get_fuel().map_err(|e| e.to_string())?;
     // EffectCraft gives ABI 2 modules the budget of all three frames.
     let budget = FUEL_BASE + FUEL_PER_PIXEL * (w * h * frames.len()) as u64;
     println!(
-        "{} {}x{} {:?}: result {r}, {:.2} s, fuel {:.2} G = {:.0}/px ({:.0} % of EffectCraft's budget)",
+        "{} {}x{} {:?}: result {r}, {:.2} s, fuel {:.2} G = {:.0}/px ({:.0} % of EffectCraft's budget), {} MB",
         manifest["name"].as_str().unwrap_or("?"),
         w,
         h,
@@ -119,7 +128,8 @@ fn main() -> Result<(), String> {
         secs,
         used as f64 / 1e9,
         used as f64 / (w * h) as f64,
-        used as f64 / budget as f64 * 100.0
+        used as f64 / budget as f64 * 100.0,
+        mem.data_size(&store) >> 20
     );
     Ok(())
 }

@@ -35,7 +35,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_EdgeBlur");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 5 + 11 + 3 + 4 + 5);
+    assert_eq!(flat_len(PARAMS), 5 + 11 + 3 + 4 + 5 + 6);
 }
 
 #[test]
@@ -122,4 +122,24 @@ fn alpha_edges_reduce_shine_and_soften_shadows() {
     };
     assert!(skin(1.0, &[("shine", &[100.0]), ("shineThreshold", &[50.0])]) < skin(1.0, &[]) - 0.05);
     assert!(skin(0.5, &[("shadows", &[100.0])]) > skin(0.5, &[]) + 0.05);
+}
+
+#[test]
+fn matte_grow_soften_and_skin_tint() {
+    let img = noisy_step();
+    let base: &[(&str, &[f64])] = &[("mode", &[1.0]), ("radius", &[6.0]), ("keep", &[5.0]), ("edgeThreshold", &[10.0]), ("show", &[1.0])];
+    let go = |extra: &[(&str, &[f64])]| run(&img, &[base, extra].concat());
+    let on = |o: &Image| o.data.iter().filter(|p| p[0] > 0.5).count();
+    let plain = go(&[]);
+    assert!(on(&go(&[("growEdges", &[4.0])])) > on(&plain) && on(&go(&[("growEdges", &[-1.0])])) < on(&plain));
+    let soft = go(&[("softenMatte", &[8.0])]);
+    let at = |o: &Image, x: usize| o.data[15 * 60 + x][0];
+    assert!(at(&soft, 30) < at(&plain, 30) && at(&soft, 25) > at(&plain, 25));
+    assert_eq!(go(&[("growEdges", &[0.0]), ("softenMatte", &[0.0])]), plain);
+    let skin = Image { width: 8, height: 8, data: vec![[0.749, 0.498, 0.345, 1.0]; 64] };
+    let tinted = run(&skin, &[("mode", &[3.0]), ("skinTint", &[1.0, 0.5, 1.0, 1.0])]);
+    assert!((tinted.data[0][1] - 0.249).abs() < 1e-3 && (tinted.data[0][0] - 0.749).abs() < 1e-3);
+    for (w, h) in [(1, 1), (1, 9)] {
+        run(&Image::new(w, h), &[("mode", &[1.0]), ("growEdges", &[100.0]), ("softenMatte", &[200.0])]);
+    }
 }

@@ -66,6 +66,12 @@ pub const PARAMS: &[ParamDef] = &[
     slider("shakeX", "Shake Across %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
     slider("shakeY", "Shake Down %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
     slider("blinkTogether", "Blink Together %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
+    // Added in 1.24.
+    slider("edgeHeight", "Edge Frame Height %", 100.0, 10.0, 1000.0, 25.0, 200.0, 0),
+    slider("edgeShiftX", "Edge Frame Shift X", 0.0, -100_000.0, 100_000.0, -500.0, 500.0, 1),
+    slider("edgeShiftY", "Edge Frame Shift Y", 0.0, -100_000.0, 100_000.0, -500.0, 500.0, 1),
+    slider("blurAcross", "Blur Dirt Across %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("blurDown", "Blur Dirt Down %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -128,6 +134,10 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let scr_op = num("scratchOpacity", 100.0, 0.0, 300.0) / 100.0;
     let edge_w = 0.12 * num("edgeWidth", 100.0, 0.0, 800.0) / 100.0;
     let invert_edges = p.b("invertEdges");
+    // The frame the edge dirt follows: half its width and height, and its middle.
+    let tall = num("edgeHeight", 100.0, 10.0, 1000.0) / 100.0;
+    let middle = [wf / 2.0 + num("edgeShiftX", 0.0, -1e5, 1e5) * s, hf / 2.0 + num("edgeShiftY", 0.0, -1e5, 1e5) * s];
+    let moved = tall != 1.0 || middle != [wf / 2.0, hf / 2.0];
     let stain_op = num("stainOpacity", 100.0, 0.0, 300.0) / 100.0;
     let mut k = vec![0.0f32; w * h];
     // One-pixel specks go in with the stains; bigger ones are added after.
@@ -136,7 +146,11 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
         let st = stain.get(i).copied().unwrap_or([0.0; 4]);
         let sp = if unit(hash2(i as u32, 0x5b, seed)) < small { 0.8 } else { 0.0 };
-        let ex = (x.min(wf - x) / wf).min(y.min(hf - y) / hf);
+        let ex = if moved {
+            ((0.5 - (x - middle[0]).abs() / wf).min(0.5 * tall - (y - middle[1]).abs() / hf)).max(0.0)
+        } else {
+            (x.min(wf - x) / wf).min(y.min(hf - y) / hf)
+        };
         let near = if edge_w > 0.0 { ((edge_w - ex) / edge_w).clamp(0.0, 1.0) } else { 0.0 };
         // Inverted, the dirt gathers in the middle and leaves the edges clean.
         let edge = if invert_edges { 1.0 - near } else { near } * edges * (0.6 + 0.6 * st[1]).min(1.0);
@@ -197,7 +211,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     }
     let soft = num("blurDirt", 0.0, 0.0, 200.0) * s;
     if soft > 0.05 {
-        majestic_core::blur::gaussian1(&mut k, w, h, f64::from(soft), f64::from(soft));
+        let [across, down] = ["blurAcross", "blurDown"].map(|id| f64::from(soft * num(id, 100.0, 0.0, 1000.0) / 100.0));
+        majestic_core::blur::gaussian1(&mut k, w, h, across, down);
     }
     let blink = num("blink", 0.0, 0.0, 100.0) / 100.0;
     let mut amount = amount;

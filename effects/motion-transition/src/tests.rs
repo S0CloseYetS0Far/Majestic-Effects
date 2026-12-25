@@ -22,7 +22,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_MotionTransition");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 60);
+    assert_eq!(flat_len(PARAMS), 62);
 }
 
 #[test]
@@ -58,7 +58,7 @@ fn swish_3d_is_identity_at_rest_and_swings_away() {
     assert!((a - 13.0).abs() < 1e-3 && (b + 7.0).abs() < 1e-3 && (shade - 1.0).abs() < 1e-6);
     let p = Pose::swish(0.4, 100.0, 120.0);
     for (sx, sy) in [(10.0, 5.0), (-30.0, 20.0), (40.0, -25.0)] {
-        assert_eq!(p.map(sx, sy, 120.0).map(|m| (m.0.round(), m.1.round())), p.map_fast(sx, sy, 120.0).map(|m| (m.0.round(), m.1.round())));
+        assert_eq!(p.map(sx, sy, 120.0).map(|m| (m.0.round(), m.1.round())), p.map_fast(p.normal(), sx, sy, 120.0).map(|m| (m.0.round(), m.1.round())));
     }
     let white = Image { width: 100, height: 60, data: vec![[1.0; 4]; 6000] };
     let mid = run(&white, &[("style", &[8.0]), ("progress", &[40.0]), ("wrap", &[0.0])], 0.0);

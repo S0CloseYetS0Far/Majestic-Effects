@@ -26,7 +26,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Mosaic");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 1 + 1 + 2 + 1 + 1 + 4 + 1 + 6 + 8 + 4);
+    assert_eq!(flat_len(PARAMS), 1 + 1 + 2 + 1 + 1 + 4 + 1 + 6 + 8 + 4 + 2);
 }
 
 #[test]
@@ -117,5 +117,29 @@ fn turned_stretched_soft_and_lens_controls() {
     assert!(none.data[20 * 64 + 20][0] < 0.05);
     for (w, h) in [(1, 1), (1, 40)] {
         run(&gradient(w, h), &[("gridAngle", &[45.0]), ("relHeight", &[5.0]), ("size", &[2.0]), ("origin", &[1e30, -1e30])]);
+    }
+}
+
+#[test]
+fn overlapping_circles_and_hexagon_tiles() {
+    let card = test_card(false);
+    let base: &[(&str, &[f64])] = &[("mode", &[4.0]), ("size", &[16.0]), ("circle", &[140.0])];
+    let go = |extra: &[(&str, &[f64])]| run(&card, &[base, extra].concat());
+    let clipped = go(&[]);
+    assert_eq!(go(&[("overlap", &[0.0])]), clipped);
+    let modes: Vec<Image> = (1..6).map(|m| go(&[("overlap", &[m as f64])])).collect();
+    for (i, o) in modes.iter().enumerate() {
+        assert!(*o != clipped && o.data.iter().all(|p| p.iter().all(|v| v.is_finite())), "{i}");
+        assert!(modes.iter().skip(i + 1).all(|b| b != o), "{i}");
+    }
+    let light = |o: &Image| o.data.iter().map(|p| p[0] + p[1] + p[2]).sum::<f32>();
+    assert!(light(&modes[2]) > light(&modes[3]), "max above min");
+    let roman: &[(&str, &[f64])] = &[("mode", &[5.0]), ("size", &[14.0]), ("cracks", &[0.0])];
+    let square = run(&card, roman);
+    let hex = run(&card, &[roman, &[("tileShape", &[1.0])]].concat());
+    assert!(hex != square && hex.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
+    for (w, h) in [(1, 1), (1, 9), (9, 1)] {
+        run(&Image::new(w, h), &[("mode", &[5.0]), ("tileShape", &[1.0]), ("size", &[2.0])]);
+        run(&Image::new(w, h), &[("mode", &[4.0]), ("overlap", &[1.0]), ("circle", &[200.0])]);
     }
 }

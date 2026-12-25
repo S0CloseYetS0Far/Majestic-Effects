@@ -435,7 +435,7 @@ const GRADE_B: [ParamDef; 39] = cat::<3, 36, 39>(
 );
 
 const N_BASE: usize = 2 + 15 + 22 + 33 + 25 + 33 + 39;
-const N_PARAMS: usize = N_BASE + 10;
+const N_PARAMS: usize = N_BASE + 18;
 
 pub const PARAMS: &[ParamDef] = &{
     let a = cat::<2, 15, 17>(GLOBAL, SCENE);
@@ -445,7 +445,8 @@ pub const PARAMS: &[ParamDef] = &{
     let e = cat::<97, 33, 130>(d, GRADE_A);
     let f = cat::<130, 39, N_BASE>(e, GRADE_B);
     // Added later, so they sit at the end of the table.
-    cat::<N_BASE, 10, N_PARAMS>(
+    // Added in 1.24.
+    let g = cat::<N_BASE, 10, { N_BASE + 10 }>(
         f,
         cat::<1, 9, 10>(
             [popup("halCombine", "Halation: Combine", &["Add", "Screen", "Halation Only"], 0)],
@@ -461,6 +462,19 @@ pub const PARAMS: &[ParamDef] = &{
                 ],
             ),
         ),
+    );
+    cat::<{ N_BASE + 10 }, 8, N_PARAMS>(
+        g,
+        [
+            slider("skinShine", "Skin Soften: Reduce Shine %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+            slider("skinShineSat", "Skin Soften: Shine Saturation %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+            slider("skinShineThr", "Skin Soften: Shine Threshold %", 90.0, 0.0, 100.0, 0.0, 100.0, 0),
+            slider("skinShadow", "Skin Soften: Soften Shadows %", 0.0, -100.0, 100.0, -100.0, 100.0, 0),
+            slider("skinShadowThr", "Skin Soften: Shadow Threshold %", 60.0, 0.0, 100.0, 0.0, 100.0, 0),
+            slider("halInner", "Halation: Inside Softness %", 0.0, 0.0, 10.0, 0.0, 3.0, 2),
+            slider("halBand", "Halation: Edge Band Width %", 0.0, 0.0, 20.0, 0.0, 5.0, 2),
+            slider("halFalloff", "Halation: Edge Band Falloff %", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
+        ],
     )
 };
 
@@ -624,7 +638,7 @@ impl Point {
                 let mut o = [0.0f32; 3];
                 for i in 0..3 {
                     let v = lift[i] + c[i] * (gain[i] - lift[i]);
-                    o[i] = if v > 0.0 { v.powf(inv_gamma[i]) } else { v };
+                    o[i] = if v > 0.0 { majestic_core::fast::min(v.powf(inv_gamma[i]), 65_504.0) } else { v };
                 }
                 o
             }
@@ -710,12 +724,14 @@ impl Point {
 
 #[derive(Clone, Debug)]
 enum Spatial {
-    Skin { sigma: f32, delta: f32, range: f32, show: bool },
+    /// `tone`: reduce shine, shine saturation, shine threshold, soften shadows, shadow threshold.
+    Skin { sigma: f32, delta: f32, range: f32, show: bool, tone: [f32; 5] },
     Mist { thr: f32, sigma: f32, glow: f32, haze: f32 },
     Ca { k: f32, start: f32, c: [f32; 2], green: bool },
     Dist { k: f32, zoom: f32 },
     Edge { sigma: f32, start: f32 },
-    Halation { thr: f32, sigma: f32, amount: f32, color: [f32; 3], edge: f32, combine: usize, spread: f32 },
+    /// `band`: inside softness sigma, edge band sigma (both px, 0 = off) and the band's exponent.
+    Halation { thr: f32, sigma: f32, amount: f32, color: [f32; 3], edge: f32, combine: usize, spread: f32, band: [f32; 3] },
     Grain { amount: f32, sigma: f32, balance: f32, color: f32, seed: u32 },
     Sharpen { sigma: f32, amount: f32 },
 }
@@ -864,7 +880,7 @@ fn run_spatial(op: &Spatial, s: f32, w: &mut Work, width: usize, height: usize, 
     // Full-resolution point of pixel `i` of a band starting at row `y0`.
     let at = |y0: usize, i: usize| ((i % width) as f32 + 0.5, (y0 + i / width) as f32 + 0.5);
     match op {
-        Spatial::Skin { sigma, delta, range, show } => {
+        Spatial::Skin { sigma, delta, range, show, tone } => {
             let b = low_blur(w, width, height, *sigma, premul);
             par::rows(w, width, |y0, band| {
                 for (i, o) in band.iter_mut().enumerate() {
@@ -878,7 +894,12 @@ fn run_spatial(op: &Spatial, s: f32, w: &mut Work, width: usize, height: usize, 
                         let v = if encoded { k } else { cm::decode(k) };
                         *o = [v, v, v, o[3]];
                     } else {
-                        mix(o, [o[0] + (q[0] - o[0]) * k, o[1] + (q[1] - o[1]) * k, o[2] + (q[2] - o[2]) * k]);
+                        let mut v = [o[0] + (q[0] - o[0]) * k, o[1] + (q[1] - o[1]) * k, o[2] + (q[2] - o[2]) * k];
+                        let [shine, sat, hi, shadow, lo] = *tone;
+                        if shine != 0.0 || sat != 1.0 || shadow != 0.0 {
+                            v = skin_tone(v, m, encoded, [shine, sat, hi, shadow, lo]);
+                        }
+                        mix(o, v);
                     }
                 }
             });
@@ -967,13 +988,33 @@ fn run_spatial(op: &Spatial, s: f32, w: &mut Work, width: usize, height: usize, 
                 }
             });
         }
-        Spatial::Halation { thr, sigma, amount, color, edge, combine, spread } => {
-            let g = low_blur(w, width, height, *sigma, bright(*thr));
+        Spatial::Halation { thr, sigma, amount, color, edge, combine, spread, band } => {
+            let [inner, band_sigma, power] = *band;
+            // Edge Band: only the rim of a bright area gives light back.
+            let rim: Option<Vec<Px>> = (band_sigma > 0.0).then(|| {
+                let t = *thr;
+                let cover = low_blur(w, width, height, band_sigma, move |p| [if cm::luma([p[0], p[1], p[2]]) > t { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]);
+                let mut out = w.to_vec();
+                par::rows(&mut out, width, |y0, rows| {
+                    for (i, p) in rows.iter_mut().enumerate() {
+                        let (x, y) = at(y0, i);
+                        let k = ((1.0 - cover.at(x, y)[0]) * 2.0).clamp(0.0, 1.0).powf(power);
+                        p[0] *= k;
+                        p[1] *= k;
+                        p[2] *= k;
+                    }
+                });
+                out
+            });
+            let light: &[Px] = rim.as_deref().unwrap_or(w);
+            // Inside Softness: the picture as it is now, blurred, for the bright areas.
+            let soft = (inner > 0.0).then(|| low_blur(w, width, height, inner, premul));
+            let g = low_blur(light, width, height, *sigma, bright(*thr));
             // Color Spread: red scatters wider than green, blue narrower.
-            let other = (*spread > 0.0).then(|| [sigma * (1.0 + spread), sigma / (1.0 + spread)].map(|s| low_blur(w, width, height, s, bright(*thr))));
+            let other = (*spread > 0.0).then(|| [sigma * (1.0 + spread), sigma / (1.0 + spread)].map(|s| low_blur(light, width, height, s, bright(*thr))));
             // "Edge Only": the glow minus a share of the highlight itself, so it rings the
             // bright area instead of filling it.
-            let core = (*edge > 0.0).then(|| low_blur(w, width, height, sigma * 0.2, bright(*thr)));
+            let core = (*edge > 0.0).then(|| low_blur(light, width, height, sigma * 0.2, bright(*thr)));
             par::rows(w, width, |y0, band| {
                 for (i, o) in band.iter_mut().enumerate() {
                     let (x, y) = at(y0, i);
@@ -991,6 +1032,15 @@ fn run_spatial(op: &Spatial, s: f32, w: &mut Work, width: usize, height: usize, 
                         wide = wide.map(|v| v.map(|v| (v - less).max(0.0)));
                     }
                     let add = l / a * amount;
+                    if let Some(b) = &soft {
+                        let m = ((cm::luma([o[0], o[1], o[2]]) / thr.max(1e-4) - 0.75) * 4.0).clamp(0.0, 1.0);
+                        if m > 0.0 {
+                            let q = straight(b.at(x, y));
+                            for c in 0..3 {
+                                o[c] += (q[c] - o[c]) * m;
+                            }
+                        }
+                    }
                     let v = [0, 1, 2].map(|c| {
                         let g = color[c] * wide.map_or(add, |v| v[c] / a * amount);
                         match combine {
@@ -1067,6 +1117,25 @@ fn pct(p: &Params, id: &str) -> f32 {
     (p.f(id) / 100.0) as f32
 }
 
+/// *Reduce Shine* and *Soften Shadows* on a skin pixel, weighted by the skin mask `m`.
+fn skin_tone(v: [f32; 3], m: f32, encoded: bool, [shine, sat, hi, shadow, lo]: [f32; 5]) -> [f32; 3] {
+    let l = cm::luma(v).max(0.0);
+    let le = if encoded { l } else { cm::encode(l) };
+    let over = (le - hi).max(0.0);
+    let to = (le - over * shine * m + (lo - le).max(0.0) * shadow * m).max(0.0);
+    let gain = if le <= 1e-5 {
+        1.0
+    } else if encoded {
+        to / le
+    } else {
+        cm::decode(to) / l.max(1e-6)
+    };
+    let shiny = (over / (1.0 - hi).max(0.05)).min(1.0) * m;
+    let s = 1.0 + (sat - 1.0) * shiny;
+    let nl = l * gain;
+    v.map(|c| (nl + (c * gain - nl) * s).max(0.0))
+}
+
 /// The step for tool `t`, or `None` when it would do nothing (a neutral setting) or can't run.
 fn step(
     t: &str,
@@ -1098,6 +1167,7 @@ fn step(
             delta: 0.02 + 0.3 * (1.0 - pct(p, "skinDetail")).powi(2),
             range: pct(p, "skinRange"),
             show: p.b("skinShow"),
+            tone: [pct(p, "skinShine"), pct(p, "skinShineSat"), pct(p, "skinShineThr"), pct(p, "skinShadow"), pct(p, "skinShadowThr")],
         }),
         "mist" => spatial(Spatial::Mist {
             thr: lin_thr("mistThreshold"),
@@ -1164,6 +1234,12 @@ fn step(
                 edge: pct(p, "halSpread"),
                 combine: p.e("halCombine"),
                 spread: pct(p, "halColorSpread"),
+                band: [
+                    // Both are % of the height; a band thinner than a third of a pixel still counts.
+                    if pct(p, "halInner") > 0.0 { of_h("halInner").max(0.3) } else { 0.0 },
+                    if pct(p, "halBand") > 0.0 { of_h("halBand").max(0.3) } else { 0.0 },
+                    2f32.powf((0.5 - pct(p, "halFalloff")) * 4.0),
+                ],
             })
         }
         "expo" => {

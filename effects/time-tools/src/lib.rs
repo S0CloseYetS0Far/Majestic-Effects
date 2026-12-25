@@ -96,6 +96,9 @@ pub const PARAMS: &[ParamDef] = &[
     // Pixel Mosh
     slider("moshVary", "Mosh Vary Interval %", 70.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("moshBlockY", "Mosh Block Height (0 = square)", 0.0, 0.0, 256.0, 0.0, 64.0, 0),
+    // Added in 1.24. RGB split:
+    popup("splitOpacity", "Split Opacity (RGB)", &["All Frames", "Current Frame", "Opaque"], 0),
+    slider("splitClamp", "Split Clamp Color % (RGB)", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -228,11 +231,12 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
                 let tinted = col != [1.0; 3] || turn.is_some();
                 seen += 1;
                 total += wt;
-                par::each(&mut acc, |i, a| {
+                par::tiles(&mut acc, w, |x, y, a| {
+                    let i = y * w + x;
                     let mut q = if scatter > 0.0 {
                         let hh = majestic_core::noise::hash2(i as u32, k as u32, 0x5ca7);
-                        let x = (i % w) as f32 + (majestic_core::noise::unit(hh) - 0.5) * 2.0 * rx;
-                        let y = (i / w) as f32 + (majestic_core::noise::unit(majestic_core::noise::hash32(hh)) - 0.5) * 2.0 * ry;
+                        let x = x as f32 + (majestic_core::noise::unit(hh) - 0.5) * 2.0 * rx;
+                        let y = y as f32 + (majestic_core::noise::unit(majestic_core::noise::hash32(hh)) - 0.5) * 2.0 * ry;
                         let at = |v: f32, len: usize| (v.round().max(0.0) as usize).min(len - 1);
                         f[at(y, h) * w + at(x, w)]
                     } else {
@@ -291,6 +295,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         1 => {
             let off = ["redOffset", "greenOffset", "blueOffset"].map(|id| fin(p.f(id), 0.0).clamp(-60.0, 60.0).round());
             let frames: Vec<Option<Vec<Px>>> = off.iter().map(|o| if *o == 0.0 { None } else { get(time + o / fps) }).collect();
+            let opacity = p.e("splitOpacity");
+            let clamp = (fin(p.f("splitClamp"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
             par::map(n, |i| {
                 let o = &cur[i];
                 let mut px = *o;
@@ -300,7 +306,17 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
                     px[c] = src[c];
                     a = a.max(src[3]);
                 }
-                px[3] = a;
+                px[3] = match opacity {
+                    1 => o[3],
+                    2 => 1.0,
+                    _ => a,
+                };
+                // Colour from another frame may be stronger than this pixel's opacity allows.
+                if clamp > 0.0 {
+                    for c in 0..3 {
+                        px[c] += (px[c].min(px[3]) - px[c]) * clamp;
+                    }
+                }
                 px
             })
         }

@@ -58,6 +58,8 @@ pub const PARAMS: &[ParamDef] = &[
     slider("greenBlur", "Green Blur %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
     slider("blueBlur", "Blue Blur %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
     slider("offsetDarks", "Offset Darks %", 0.0, -800.0, 200.0, -100.0, 100.0, 0),
+    // Added in 1.24.
+    slider("blurBias", "Blur Bias %", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -156,6 +158,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             ("greenBlur", &[fin(p.f("greenBlur"), 100.0)]),
             ("blueBlur", &[fin(p.f("blueBlur"), 100.0)]),
             ("offsetDarks", &[fin(p.f("offsetDarks"), 0.0)]),
+            ("blurBias", &[fin(p.f("blurBias"), 50.0)]),
             ("blur", &[fin(p.f("blur"), 100.0)]),
             ("easing", &[p.e("easing").min(4) as f64]),
             ("rgbSplit", &[fin(p.f("rgbSplit"), 0.0)]),
@@ -206,7 +209,7 @@ mod tests {
         validate(&DEF).unwrap();
         let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
         assert_eq!(v["name"], "M_TrackedWhip");
-        assert_eq!(flat_len(PARAMS), 23);
+        assert_eq!(flat_len(PARAMS), 24);
     }
 
     #[test]

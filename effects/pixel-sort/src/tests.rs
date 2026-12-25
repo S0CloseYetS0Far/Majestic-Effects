@@ -20,7 +20,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_PixelSort");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 6 + 12 + 4);
+    assert_eq!(flat_len(PARAMS), 6 + 12 + 4 + 2);
 }
 
 #[test]
@@ -124,4 +124,25 @@ fn vary_start_leaves_more_of_the_picture_alone() {
         card.data.iter().zip(&out.data).filter(|(a, b)| a != b).count()
     };
     assert!(changed(80.0) < changed(0.0));
+}
+
+#[test]
+fn ray_thickness_and_length() {
+    let card = majestic_core::testing::test_card(false);
+    let go = |set: &[(&str, &[f64])]| {
+        let flat = with(PARAMS, [card.width as f64, card.height as f64], &[&[("lower", &[0.0][..]), ("upper", &[100.0][..])], set].concat());
+        let mut out = card.clone();
+        let mut frame = Frame { width: out.width, height: out.height, pixels: &mut out.data, scale: 1.0 };
+        render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
+        out
+    };
+    for lines in [1.0, 2.0] {
+        let thin = go(&[("lines", &[lines])]);
+        assert_eq!(go(&[("lines", &[lines]), ("thickness", &[1.0])]), thin);
+        assert_ne!(go(&[("lines", &[lines]), ("thickness", &[6.0])]), thin);
+    }
+    // Rays end a quarter of the height out: the corners stay.
+    let short = go(&[("lines", &[1.0]), ("rayLength", &[25.0])]);
+    assert_eq!(short.data[0], card.data[0]);
+    assert_ne!(short, card);
 }

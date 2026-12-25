@@ -38,7 +38,7 @@ pub const PARAMS: &[ParamDef] = &[
     slider("noiseSpeed", "Noise Speed", 1.0, 0.0, 50.0, 0.0, 5.0, 2),
     slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
     slider("postBlur", "Post Blur", 0.0, 0.0, 1000.0, 0.0, 50.0, 1),
-    popup("output", "Output", &["Layer", "Matte", "Matte as Alpha"], 0),
+    popup("output", "Output", &["Layer", "Matte", "Matte as Alpha", "Layer, Color Unmultiplied"], 0),
     slider("noiseOctaves", "Noise Octaves", 3.0, 1.0, 10.0, 1.0, 10.0, 0),
     slider("noiseWide", "Noise Width Across %", 100.0, 1.0, 10_000.0, 10.0, 1000.0, 0),
     slider("noiseShiftX", "Noise Shift Across", 0.0, -100_000.0, 100_000.0, -500.0, 500.0, 1),
@@ -117,8 +117,10 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let r = settings(p, s, time);
     let as_alpha = p.e("output") == 2;
     let matte_only = p.e("output") == 1 || as_alpha;
+    // Added in 1.24: the colour at full strength under the new matte.
+    let unmultiplied = p.e("output") == 3;
     let unchanged = r.grow.abs() < 0.01 && r.softness <= 0.01 && r.noise <= 0.01 && r.post_blur <= 0.05;
-    if unchanged && !lum && !invert && !matte_only {
+    if unchanged && !lum && !invert && !matte_only && !unmultiplied {
         return Ok(());
     }
     // The matte goes in alpha, with the colour premultiplied by it (so a grown edge can take
@@ -178,7 +180,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         } else {
             colour(&src.data, blurred.as_ref(), i)
         };
-        *px = [c[0] * m, c[1] * m, c[2] * m, *m];
+        let k = if unmultiplied { 1.0 } else { *m };
+        *px = [c[0] * k, c[1] * k, c[2] * k, *m];
     });
     Ok(())
 }

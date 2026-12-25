@@ -64,7 +64,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_FlowMotionBlur");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 14);
+    assert_eq!(flat_len(PARAMS), 15);
     assert_eq!(v["api"], 2, "a layer parameter needs plug-in API 2");
     assert_eq!(v["params"][7]["type"], "layer");
     assert_eq!(v["params"][8]["id"], "paths");
@@ -421,4 +421,27 @@ fn picture_controls_apply() {
     let card = test_card(false);
     let out = run(&card, Some(&card), Some(&card), &[("scaleLights", &[0.0])]);
     assert!(out.data.iter().all(|p| p[0] == 0.0));
+}
+
+#[test]
+fn tile_and_reflect_edges_and_black_and_white() {
+    // A colour ramp moving right: the left edge reads past the frame.
+    let mut card = test_card(false);
+    for p in card.data.iter_mut() {
+        p[3] = 1.0;
+    }
+    let (prev, next) = (shifted(&card, -3, 0), shifted(&card, 3, 0));
+    let go = |set: &[(&str, &[f64])]| run(&card, Some(&prev), Some(&next), set);
+    let (repeat, tile, reflect) = (go(&[]), go(&[("edges", &[2.0])]), go(&[("edges", &[3.0])]));
+    assert_ne!(tile, repeat);
+    assert_ne!(tile, reflect);
+    // Away from the frame's edges all agree.
+    let mid = (card.height / 2) * card.width + card.width / 2;
+    assert!(max_diff_at(&tile, &repeat, mid) < 1e-5);
+    let grey = go(&[("output", &[1.0])]);
+    assert!(grey.data.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
+}
+
+fn max_diff_at(a: &Image, b: &Image, i: usize) -> f32 {
+    (0..4).map(|c| (a.data[i][c] - b.data[i][c]).abs()).fold(0.0, f32::max)
 }

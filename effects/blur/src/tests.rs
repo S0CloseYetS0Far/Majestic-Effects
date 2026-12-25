@@ -22,7 +22,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Blur");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 26);
+    assert_eq!(flat_len(PARAMS), 36);
 }
 
 #[test]
@@ -126,4 +126,22 @@ fn channel_scales_alpha_size_and_black_and_white() {
     assert!(grey.data.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
     let alpha = go(&[("mode", &[1.0]), ("red", &[0.0]), ("blue", &[0.0]), ("edges", &[0.0]), ("alphaSize", &[20.0])]);
     assert!(alpha.data[0][3] < none.data[0][3]);
+}
+
+#[test]
+fn channel_shifts_and_offsets() {
+    let mut dot = Image::new(20, 10);
+    dot.data[5 * 20 + 5] = [1.0; 4];
+    let still: &[(&str, &[f64])] = &[("mode", &[1.0]), ("red", &[0.0]), ("blue", &[0.0])];
+    assert_eq!(run(&dot, still), dot);
+    let o = run(&dot, &[still, &[("shiftRedX", &[4.0]), ("shiftBlueY", &[2.0])]].concat());
+    assert_eq!(o.data[5 * 20 + 9][0], 1.0);
+    assert_eq!(o.data[5 * 20 + 9][3], 1.0, "moved light is covered");
+    assert_eq!((o.data[5 * 20 + 5][0], o.data[5 * 20 + 5][1]), (0.0, 1.0));
+    assert_eq!(o.data[7 * 20 + 5][2], 1.0);
+    let grey = Image { width: 4, height: 4, data: vec![[0.5, 0.5, 0.5, 1.0]; 16] };
+    let o = run(&grey, &[still, &[("offsetRed", &[100.0]), ("offsetBlue", &[-50.0])]].concat());
+    assert_eq!(o.data[0], [1.0, 0.5, 0.25, 1.0]);
+    let o = run(&Image::new(4, 4), &[still, &[("offsetAlpha", &[50.0])]].concat());
+    assert_eq!(o.data[0][3], 0.5);
 }

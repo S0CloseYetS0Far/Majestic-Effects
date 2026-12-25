@@ -45,7 +45,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["category"], "Majestic VFX");
     // 13 one-value parameters of 1.20.0 and before (one a point), then the adjustments and
     // the newer ones (three of them colours).
-    assert_eq!(flat_len(PARAMS), 14 + 10 + 10 + 3 * 4 + 6);
+    assert_eq!(flat_len(PARAMS), 14 + 10 + 10 + 3 * 4 + 6 + 1);
 }
 
 #[test]
@@ -405,4 +405,21 @@ fn many_smear_steps_look_like_few_and_the_new_smear_controls_work() {
     let double = |set: &[(&str, &[f64])]| run(&card, &[&[("style", &[2.0][..]), ("size", &[24.0])], set].concat());
     assert_ne!(double(&[]), double(&[("complexityB", &[4.0])]));
     assert_ne!(double(&[]), double(&[("seedB", &[7.0])]));
+}
+
+#[test]
+fn vertical_edges_of_their_own() {
+    let card = test_card(false);
+    let (w, h) = (card.width, card.height);
+    for style in [0.0, 3.0] {
+        let go = |edges: f64, vertical: f64| {
+            run(&card, &[("style", &[style]), ("amount", &[0.0]), ("smearAmount", &[0.0]), ("picShiftX", &[10.0]), ("picShiftY", &[10.0]), ("edges", &[edges]), ("edgesY", &[vertical])])
+        };
+        assert_eq!(go(3.0, 0.0), go(3.0, 4.0), "{style}: the same as Edges");
+        let o = go(3.0, 1.0);
+        assert!(o.data[2 * w + w / 2][3] < 0.01 && o.data[(h / 2) * w + 2][3] > 0.99, "{style}");
+        let o = go(0.0, 4.0);
+        assert!(o.data[2 * w + w / 2][3] > 0.99 && o.data[(h / 2) * w + 2][3] < 0.01, "{style}");
+    }
+    run(&Image::new(1, 1), &[("edgesY", &[1e300]), ("chroma", &[50.0])]);
 }

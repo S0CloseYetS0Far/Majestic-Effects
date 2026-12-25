@@ -4,7 +4,7 @@ use majestic_core::params::{flat_len, manifest_json, validate, with};
 
 fn run(set: &[(&str, &[f64])]) -> Image {
     let mut img = Image::new(120, 80);
-    &mut img.data.fill([0.0, 0.0, 0.05, 1.0]);
+    img.data.fill([0.0, 0.0, 0.05, 1.0]);
     let base: &[(&str, &[f64])] = &[("atmos", &[0.0]), ("halo", &[6.0]), ("haloSize", &[400.0])];
     let flat = with(PARAMS, [120.0, 80.0], &[base, set].concat());
     let mut frame = Frame { width: 120, height: 80, pixels: &mut img.data, scale: 1.0 };

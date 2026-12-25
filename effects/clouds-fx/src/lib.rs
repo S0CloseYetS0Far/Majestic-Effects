@@ -82,6 +82,9 @@ pub const PARAMS: &[ParamDef] = &[
     color("color5", "Color 5", [1.0, 1.0, 1.0, 1.0]),
     angle("swing", "Perspective Swing", 0.0),
     slider("lens", "Perspective Lens Width %", 100.0, 20.0, 300.0, 20.0, 300.0, 0),
+    // Added in 1.24.
+    slider("boilAmount", "Boil Amount %", 0.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("boilSpeed", "Boil Speed", 1.0, -20.0, 20.0, -4.0, 4.0, 2),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -190,7 +193,16 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         }
         col
     };
-    let cloud = |u: f32, v: f32, w3: f32| (0.5 + g.fbm(u, v, w3, oct, rough) * 0.8).clamp(0.0, 1.0);
+    // Boiling: finer billows with their own clock, on top of the clouds.
+    let boil = num("boilAmount", 0.0, 0.0, 400.0) / 100.0;
+    let boil_z = (t * fin(p.f("boilSpeed"), 1.0).clamp(-20.0, 20.0)) as f32 + 31.0;
+    let cloud = |u: f32, v: f32, w3: f32| {
+        let mut n = g.fbm(u, v, w3, oct, rough);
+        if boil > 0.0 {
+            n += boil * g.fbm(u * 2.0, v * 2.0, boil_z, (oct - 1.0).max(1.0), rough);
+        }
+        (0.5 + n * 0.8).clamp(0.0, 1.0)
+    };
     // Clouds are smooth down to their finest octave: worked out every few pixels and
     // interpolated (Perspective's far clouds get smaller, so it stays finer).
     let finest = size / 2f32.powf(oct - 1.0) * if style == 1 { 0.25 / far.max(1.0) } else { 1.0 }
@@ -260,7 +272,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let step = majestic_core::fill::grid_step(finest);
     // Detail down to the pixels: the clouds are built row by row or octave by octave (`layers`).
     // A turned Perspective has no regular grid to use.
-    let field = if step == 1 && !(style == 1 && (roll != 0.0 || swing != 0.0)) {
+    let field = if step == 1 && !(style == 1 && (boil > 0.0 || roll != 0.0 || swing != 0.0)) {
         // Past the frame by `margin`: the coarse grids of a warped layer read from there.
         let margin = 8;
         let (bw, bh) = (w + margin, h + margin);
@@ -287,7 +299,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         };
         let lattice = size / freq_y.max(1.0) / stretch;
         let amp = layers::weights(oct, rough);
-        let noise = if style == 1 {
+        // The boiling billows: the clouds' coordinates twice as fine (without what Frequency Y
+        // squashes under a pixel).
+        let billows = |bent: &(dyn Fn(usize, usize) -> (f32, f32) + Sync)| {
+            let fine = layers::weights((oct - 1.0).max(1.0), rough);
+            layers::layered(w, h, &fine, [lattice / 2.0, size / freq_y.max(1.0) / 2.0], bent, |(u, v), o| layers::octave(&g, u * 2.0, v * 2.0, boil_z, o))
+        };
+        let mut extra = (boil > 0.0 && style != 2).then(|| billows(&at));
+        let mut noise = if style == 1 {
             let line = |y: usize| {
                 let y = y as f32 + 0.5;
                 let d = ((horizon - y) / hf).max(1e-3);
@@ -313,10 +332,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 let get = |f: &[f32]| f.get(y * bw + x).copied().unwrap_or(0.0);
                 (u + 1.5 * get(&a), v + 1.5 * get(&b))
             };
+            extra = (boil > 0.0).then(|| billows(&point));
             layers::layered(w, h, &amp, [lattice, size], point, |(u, v), o| layers::octave(&g, u, v, z, o))
         } else {
             layers::layered(w, h, &amp, [lattice, size], at, |(u, v), o| layers::octave(&g, u, v, z, o))
         };
+        if let Some(extra) = &extra {
+            majestic_core::par::each(&mut noise, |i, n| *n += boil * extra.get(i).copied().unwrap_or(0.0));
+        }
         // Color Noise is smooth (two octaves): from a coarse grid too.
         let two = layers::weights(2.0, 0.5);
         let spots = (color_noise > 0.0 && style != 1).then(|| {

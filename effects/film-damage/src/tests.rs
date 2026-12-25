@@ -37,7 +37,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_FilmDamage");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 89 + 14 + 2 * 4);
+    assert_eq!(flat_len(PARAMS), 91 + 14 + 2 * 4);
 }
 
 #[test]
@@ -235,4 +235,15 @@ fn taper_stain_colour_border_grain_colour_gamma_and_glow() {
     assert!((go(&[], &[("gamma", 2.0)], 1.0).data[0][0] - 0.5f32.sqrt()).abs() < 1e-4);
     let lit = go(&[], &[("glow", 100.0), ("glowThreshold", 20.0)], 1.0);
     assert!(lit.data[0][0] > 0.55);
+}
+
+#[test]
+fn damage_steps_hold_frames() {
+    let card = majestic_core::testing::test_card(false);
+    let at = |mode: f64, frame: f64| run(&card, &[("damageStep", &[mode])], frame / 30.0 + 1e-4);
+    // 3:2 pulldown: 30 video frames show 24 different pictures, one of every five is a repeat.
+    let same = (0..5).filter(|&i| at(1.0, f64::from(i)) == at(1.0, f64::from(i) + 1.0)).count();
+    assert_eq!(same, 1);
+    assert_eq!(at(3.0, 0.0), at(3.0, 1.0));
+    assert_ne!(at(0.0, 0.0), at(0.0, 1.0));
 }

@@ -102,6 +102,10 @@ pub const PARAMS: &[ParamDef] = &[
     slider("resSat", "Result Saturation %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
     angle("resHue", "Result Hue Shift", 0.0),
     popup("rackShape", "Rack Blur Shape", &["Soft", "Circle", "3 Sides", "4 Sides", "5 Sides", "6 Sides", "7 Sides"], 0),
+    // Added in 1.24. Convolve:
+    slider("kernelWide", "Kernel Width %", 100.0, 10.0, 1000.0, 25.0, 400.0, 0),
+    slider("kernelTall", "Kernel Height %", 100.0, 10.0, 1000.0, 25.0, 400.0, 0),
+    slider("convBright", "Convolve Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -485,27 +489,34 @@ fn convolve(a: &[Px], b: &[Px], w: usize, h: usize, p: &Params, s: f64) -> Resul
         return Err(Error::Message("the Second Layer is empty: it is the kernel (a bright shape on black)"));
     }
     let size = (fin(p.f("kernelSize"), 40.0).clamp(1.0, 1000.0) * s).max(1.0);
+    let [wide, tall] = ["kernelWide", "kernelTall"].map(|id| fin(p.f(id), 100.0).clamp(10.0, 1000.0) / 100.0);
+    let largest = size * wide.max(tall).max(1.0);
     let mut level = 0u32;
-    while size / f64::from(1u32 << level) > MAX_TAPS as f64 && level < 6 {
+    while largest / f64::from(1u32 << level) > MAX_TAPS as f64 && level < 6 {
         level += 1;
     }
     let k = ((size / f64::from(1u32 << level)).round() as usize).clamp(1, MAX_TAPS) | 1;
     // Fit B's box into k × k (its aspect kept), averaging each cell.
     let (bw, bh) = ((x1 - x0) as f64, (y1 - y0) as f64);
     let fit = bw.max(bh) / k as f64;
+    // The shape stretched to its own width and height.
+    let side = |r: f64| if r == 1.0 { k } else { ((k as f64 * r).round() as usize).clamp(1, MAX_TAPS) | 1 };
+    let (kw, kh) = (side(wide), side(tall));
+    let ideal = |r: f64| if r == 1.0 { fit } else { fit * k as f64 / (k as f64 * r).max(1e-3) };
+    let (fit_x, fit_y) = (ideal(wide), ideal(tall));
     let colour = p.b("colorKernel");
-    let mut kernel = vec![[0.0f32; 3]; k * k];
+    let mut kernel = vec![[0.0f32; 3]; kw * kh];
     for (j, kv) in kernel.iter_mut().enumerate() {
-        let (kx, ky) = ((j % k) as f64, (j / k) as f64);
+        let (kx, ky) = ((j % kw) as f64, (j / kw) as f64);
         // Cell centre in B, centred on B's box.
-        let cx = x0 as f64 + bw / 2.0 + (kx + 0.5 - k as f64 / 2.0) * fit;
-        let cy = y0 as f64 + bh / 2.0 + (ky + 0.5 - k as f64 / 2.0) * fit;
+        let cx = x0 as f64 + bw / 2.0 + (kx + 0.5 - kw as f64 / 2.0) * fit_x;
+        let cy = y0 as f64 + bh / 2.0 + (ky + 0.5 - kh as f64 / 2.0) * fit_y;
         let mut acc = [0.0f32; 3];
-        let n = (fit.ceil() as usize).clamp(1, 8);
+        let n = (fit_x.max(fit_y).ceil() as usize).clamp(1, 8);
         for sy in 0..n {
             for sx in 0..n {
-                let fx = cx + ((sx as f64 + 0.5) / n as f64 - 0.5) * fit;
-                let fy = cy + ((sy as f64 + 0.5) / n as f64 - 0.5) * fit;
+                let fx = cx + ((sx as f64 + 0.5) / n as f64 - 0.5) * fit_x;
+                let fy = cy + ((sy as f64 + 0.5) / n as f64 - 0.5) * fit_y;
                 if fx < 0.0 || fy < 0.0 || fx >= w as f64 || fy >= h as f64 {
                     continue;
                 }
@@ -523,6 +534,7 @@ fn convolve(a: &[Px], b: &[Px], w: usize, h: usize, p: &Params, s: f64) -> Resul
             sum[c] += kv[c];
         }
     }
+    let bright = (fin(p.f("convBright"), 100.0).clamp(0.0, 1000.0) / 100.0) as f32;
     for kv in &mut kernel {
         for c in 0..3 {
             kv[c] /= sum[c].max(1e-6);
@@ -541,21 +553,26 @@ fn convolve(a: &[Px], b: &[Px], w: usize, h: usize, p: &Params, s: f64) -> Resul
     });
     let small = pyramid::down_levels(&lit, level);
     let (sw, sh) = (small.width, small.height);
-    let r = (k / 2) as isize;
+    let (rx, ry) = ((kw / 2) as isize, (kh / 2) as isize);
     let mut conv = vec![[0.0f32; 4]; sw * sh];
     par::rows(&mut conv, sw, |y0, band| {
         for (i, o) in band.iter_mut().enumerate() {
             let (x, y) = ((i % sw) as isize, (y0 + i / sw) as isize);
             let mut acc = [0.0f32; 4];
-            for ky in 0..k as isize {
-                for kx in 0..k as isize {
+            for ky in 0..kh as isize {
+                for kx in 0..kw as isize {
                     // Gather: the kernel flipped, so a point stamps B's shape the right way up.
-                    let q = small.get(x + r - kx, y + r - ky);
-                    let kv = kernel[(ky as usize) * k + kx as usize];
+                    let q = small.get(x + rx - kx, y + ry - ky);
+                    let kv = kernel[(ky as usize) * kw + kx as usize];
                     for c in 0..3 {
                         acc[c] += q[c] * kv[c];
                     }
                     acc[3] += q[3] * (kv[0] + kv[1] + kv[2]) / 3.0;
+                }
+            }
+            if bright != 1.0 {
+                for v in acc.iter_mut().take(3) {
+                    *v *= bright;
                 }
             }
             *o = acc;

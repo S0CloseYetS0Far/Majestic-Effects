@@ -127,6 +127,9 @@ pub const PARAMS: &[ParamDef] = &[
     slider("glowNoiseSpeed", "Glow Noise Speed", 2.0, 0.0, 100.0, 0.0, 10.0, 2),
     angle("rectAngle", "Rectangle Angle", 0.0),
     popup("checkerStyle", "Checker Style", &["Wipe Across", "Grow Squares"], 0),
+    // Added in 1.24.
+    slider("clockOpen", "Clock Wedge Opening %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("diffusePicture", "Diffuse Picture", 0.0, 0.0, 1000.0, 0.0, 100.0, 1),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -199,6 +202,8 @@ pub struct Wipe {
     pub rect_turn: [f32; 2],
     /// Checkerboard squares grow from their centres instead of wiping across.
     pub grow: bool,
+    /// Clock: the share (0–0.5) of the turn covered by a second hand going the other way.
+    pub fan: f32,
 }
 
 impl Wipe {
@@ -250,6 +255,7 @@ impl Wipe {
             stretch,
             rect_turn: [1.0, 0.0],
             grow: false,
+            fan: 0.0,
         };
         if shape == Shape::Star {
             let rho = inner;
@@ -358,10 +364,16 @@ impl Wipe {
             Shape::Clock => {
                 let a = fast::atan2_turns(d[1], d[0]) - self.start_turns;
                 let r = (d[0] * d[0] + d[1] * d[1]).sqrt();
-                (
-                    fast::clamp(a - a.floor(), 0.0, 1.0),
-                    1.0 / (std::f32::consts::TAU * fast::max(r, 0.5)),
-                )
+                let turn = fast::clamp(a - a.floor(), 0.0, 1.0);
+                let rate = 1.0 / (std::f32::consts::TAU * fast::max(r, 0.5));
+                let c = self.fan;
+                if c <= 0.0 {
+                    (turn, rate)
+                } else if turn <= 1.0 - c {
+                    (turn / (1.0 - c), rate / (1.0 - c))
+                } else {
+                    ((1.0 - turn) / c, rate / c)
+                }
             }
             Shape::Rectangle => {
                 // max(|dx|/W, |dy|/H) changes by 1/W or 1/H per pixel, whichever term wins.
@@ -423,6 +435,9 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     );
     wipe.turn_rectangle(p.f("rectAngle"), w, h);
     wipe.grow = p.e("checkerStyle") == 1;
+    wipe.fan = num("clockOpen", 0.0, 0.0, 100.0) / 200.0;
+    let push = (fin(p.f("diffusePicture") * frame.scale, 0.0).clamp(0.0, 1000.0)) as f32;
+    let picture = (push > 0.0).then(|| majestic_core::par::to_vec(frame.pixels));
     let feather = (p.f("feather") * frame.scale) as f32;
     let diffuse = {
         let v = p.f("diffuse") * frame.scale;
@@ -464,7 +479,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         })
     });
     let (cx0, cy0) = (w as f32 / 2.0, h as f32 / 2.0);
-    let extras = gradient > 0.0 || shift != 0.0 || glow > 0.0 || grunge > 0.0;
+    let extras = gradient > 0.0 || shift != 0.0 || glow > 0.0 || grunge > 0.0 || picture.is_some();
 
     // The loop is built twice, so the plain wipe pays nothing for the extra controls.
     macro_rules! wipe_rows {
@@ -514,6 +529,17 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         let extra = if halo > 0.0 { fast::max(extra, halo + shifted.abs()) } else { extra };
                         let d = s - threshold(prog, 0.5 * soft + extra + rag);
                         let k = keep(d, soft);
+                        // Diffuse Picture: near the edge the picture is read from scattered points.
+                        if let (true, Some(src)) = ($extra, &picture) {
+                            let near = fast::clamp(1.0 - d.abs() / fast::max(push * rate, 1e-6), 0.0, 1.0);
+                            if near > 0.0 {
+                                let hh = majestic_core::noise::hash2(x as u32, y as u32, 0x9d1f);
+                                let jump = |h: u32| (majestic_core::noise::unit(h) - 0.5) * 2.0 * push * near;
+                                let sx = (x as f32 + 0.5 + jump(hh)).clamp(0.0, (w - 1) as f32) as usize;
+                                let sy = (y as f32 + 0.5 + jump(majestic_core::noise::hash32(hh))).clamp(0.0, (h - 1) as f32) as usize;
+                                *o = src[sy * w + sx];
+                            }
+                        }
                         let mut out = [o[0] * k, o[1] * k, o[2] * k, o[3] * k];
                         if half_line > 0.0 {
                             // Coverage of the line: inside |d| < half width, antialiased over a pixel.

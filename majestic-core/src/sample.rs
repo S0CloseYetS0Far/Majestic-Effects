@@ -252,6 +252,30 @@ impl Padded {
         self.at_padded(fx + 0.5, fy + 0.5)
     }
 
+    /// Channel `c` and alpha of [`Padded::at_inside`], for effects that read each colour at a
+    /// place of its own.
+    #[inline(always)]
+    pub fn pair_inside(&self, fx: f32, fy: f32, c: usize) -> [f32; 2] {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let q = self.at_inside(fx, fy);
+            [q[c & 3], q[3]]
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let (x, y) = (fx + 0.5, fy + 0.5);
+            let (x0, y0) = (whole(x).min(self.pw as u32 - 2), whole(y).min(self.ph as u32 - 2));
+            let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+            let i = y0 as usize * self.pw + x0 as usize;
+            let (Some([a, b]), Some([d, e])) = (self.data.get(i..i + 2), self.data.get(i + self.pw..i + self.pw + 2)) else {
+                return [0.0; 2];
+            };
+            let (sx, sy) = (1.0 - tx, 1.0 - ty);
+            let k = [sx * sy, tx * sy, sx * ty, tx * ty];
+            [c & 3, 3].map(|c| a[c] * k[0] + b[c] * k[1] + d[c] * k[2] + e[c] * k[3])
+        }
+    }
+
     /// Whether `(fx, fy)` is a point [`Padded::at_inside`] reads exactly.
     pub fn inside(&self, fx: f32, fy: f32) -> bool {
         (-0.5..=(self.pw - 1) as f32 - 0.5).contains(&fx)
@@ -276,11 +300,11 @@ impl Padded {
     /// range (or not-a-number) still read inside the image, just not exactly.
     #[inline(always)]
     fn at_padded(&self, x: f32, y: f32) -> Px {
-        // `as u32` saturates (negative and NaN give 0), and the `min`s keep the 2 × 2 block
+        // `whole` gives 0 for negative numbers and NaN, and the `min`s keep the 2 × 2 block
         // inside the padded image, so the four reads below are always in bounds.
         let (x0, y0) = (
-            (x as u32).min(self.pw as u32 - 2),
-            (y as u32).min(self.ph as u32 - 2),
+            whole(x).min(self.pw as u32 - 2),
+            whole(y).min(self.ph as u32 - 2),
         );
         let (tx, ty) = (x - x0 as f32, y - y0 as f32);
         let i = y0 as usize * self.pw + x0 as usize;
@@ -301,13 +325,47 @@ impl Padded {
         // The four corner weights once, then one multiply-add per corner and channel: fewer
         // instructions than three lerps per channel.
         let (sx, sy) = (1.0 - tx, 1.0 - ty);
-        let (wa, wb, wc, wd) = (sx * sy, tx * sy, sx * ty, tx * ty);
-        [
-            a[0] * wa + b[0] * wb + c[0] * wc + d[0] * wd,
-            a[1] * wa + b[1] * wb + c[1] * wc + d[1] * wd,
-            a[2] * wa + b[2] * wb + c[2] * wc + d[2] * wd,
-            a[3] * wa + b[3] * wb + c[3] * wc + d[3] * wd,
-        ]
+        weighted([a, b, c, d], [sx * sy, tx * sy, sx * ty, tx * ty])
+    }
+}
+
+/// `x` without its fraction; 0 for negative numbers and NaN.
+#[inline(always)]
+fn whole(x: f32) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_cvttss_si32, _mm_set_ss};
+        // SAFETY: SSE is part of every x86-64 processor. Out of range and NaN give i32::MIN.
+        // (Far fewer instructions than `as u32`, which has to saturate.)
+        unsafe { _mm_cvttss_si32(_mm_set_ss(x)) }.max(0) as u32
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        x as u32
+    }
+}
+
+/// `p[0]·w[0] + p[1]·w[1] + p[2]·w[2] + p[3]·w[3]`, channel by channel.
+#[inline(always)]
+pub fn weighted(p: [Px; 4], w: [f32; 4]) -> Px {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps};
+        let mut out = [0.0f32; 4];
+        // SAFETY: SSE is part of every x86-64 processor; each load and the store cover one
+        // `[f32; 4]`. The same operations in the same order as below, four channels at once.
+        unsafe {
+            let part = |i: usize| _mm_mul_ps(_mm_loadu_ps(p[i].as_ptr()), _mm_set1_ps(w[i]));
+            let sum = _mm_add_ps(_mm_add_ps(_mm_add_ps(part(0), part(1)), part(2)), part(3));
+            _mm_storeu_ps(out.as_mut_ptr(), sum);
+        }
+        out
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let [a, b, c, d] = p;
+        let at = |i: usize| a[i] * w[0] + b[i] * w[1] + c[i] * w[2] + d[i] * w[3];
+        [at(0), at(1), at(2), at(3)]
     }
 }
 

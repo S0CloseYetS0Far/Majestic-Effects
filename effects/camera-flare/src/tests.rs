@@ -59,7 +59,13 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["category"], "Majestic VFX");
     // 21 one-value parameters, 2 points and 2 colours; the later ones add 21 and 2 colours;
     // the shared light controls 11 and 1.
-    assert_eq!(flat_len(PARAMS), (21 + 21 + 11) + 4 + 4 * (2 + 2 + 1));
+    assert_eq!(flat_len(PARAMS), (21 + 21 + 11 + 2) + 4 + 4 * (2 + 2 + 1));
+}
+
+#[test]
+fn flare_gamma_cannot_overflow() {
+    let out = run(&black(64, 36), &[("brightness", &[f64::INFINITY]), ("gamma", &[0.01])]);
+    assert!(out.data.iter().flatten().all(|v| v.is_finite()));
 }
 
 #[test]
@@ -412,13 +418,13 @@ const GOLDEN: &[(&str, &str)] = &[
 fn track_follows_the_brightest_spot_and_fades_without_one() {
     let (w, h) = (160usize, 90usize);
     let mut img = Image::new(w, h);
-    &mut img.data.fill([0.1, 0.1, 0.1, 1.0]);
+    img.data.fill([0.1, 0.1, 0.1, 1.0]);
     for y in 60..70 {
         for x in 120..130 {
             img.data[y * w + x] = [1.0; 4];
         }
     }
-    let (spot, level) = brightest_spot(&img.data, w, h);
+    let (spot, level) = brightest_spots(&img.data, w, h, 1, 0.0)[0];
     assert!((spot[0] - 125.0).abs() < 6.0 && (spot[1] - 65.0).abs() < 6.0, "{spot:?}");
     assert!(level > 0.5);
     let flat = with(PARAMS, [w as f64, h as f64], &[("track", &[1.0]), ("output", &[1.0])]);
@@ -542,4 +548,36 @@ fn tracked_flare_can_take_the_spot_colour_and_shift() {
     assert!(tinted.data[i][1] < 0.5 * plain.data[i][1]);
     let moved = go(&[("trackShiftX", &[50.0])]);
     assert!(moved.data[45 * w + 125][0] > plain.data[45 * w + 125][0]);
+}
+
+#[test]
+fn several_spots_each_get_a_flare_and_blur_favours_the_larger_one() {
+    let (w, h) = (160usize, 96usize);
+    let mut img = black(w, h);
+    let mut square = |x0: usize, y0: usize, n: usize, v: f32| {
+        for y in y0..y0 + n {
+            for x in x0..x0 + n {
+                img.data[y * w + x] = [v, v, v, 1.0];
+            }
+        }
+    };
+    square(16, 16, 8, 1.0);
+    square(96, 48, 32, 0.9);
+    let go = |set: &[(&str, &[f64])]| {
+        let mut v = only(&[]);
+        v.retain(|(id, _)| *id != "glow");
+        let mut v: Vec<(&str, &[f64])> = v;
+        v.extend_from_slice(&[("track", &[1.0]), ("output", &[1.0])]);
+        v.extend_from_slice(set);
+        run(&img, &v)
+    };
+    let small = 20 * w + 20;
+    let large = 60 * w + 108;
+    let one = go(&[]);
+    let two = go(&[("trackSpots", &[2.0])]);
+    assert!(lum(two.data[large]) > lum(one.data[large]) + 0.5, "second spot lit");
+    assert!((lum(two.data[small]) - lum(one.data[small])).abs() < 0.1, "first spot unchanged");
+    let soft = go(&[("trackBlur", &[10.0])]);
+    assert!(lum(soft.data[large]) > lum(soft.data[small]), "blur passes over the small spot");
+    assert!(brightest_spots(&[], 0, 0, 4, 1e9).len() <= 4);
 }

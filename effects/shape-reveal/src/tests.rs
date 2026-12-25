@@ -46,7 +46,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_ShapeReveal");
     assert_eq!(v["category"], "Majestic VFX");
     // 7 one-value parameters, a point and a colour.
-    assert_eq!(flat_len(PARAMS), 7 + 2 + 4 + 1 + 13 + 4 + 7);
+    assert_eq!(flat_len(PARAMS), 7 + 2 + 4 + 1 + 13 + 4 + 7 + 2);
 }
 
 #[test]
@@ -468,4 +468,30 @@ fn rectangle_turn_checker_squares_and_glow_colours() {
     assert!(glow("glowNoise", 100.0) != plain);
     let red = glow("glowRed", 0.0);
     assert!(red != plain && red.data.iter().zip(&plain.data).all(|(a, b)| a[1] == b[1]));
+}
+
+#[test]
+fn clock_wedge_opens_both_ways_and_diffuse_picture_scatters_the_edge() {
+    let (w, h) = (64usize, 64usize);
+    let data = (0..w * h).map(|i| [((i % w) % 2) as f32, ((i / w) % 2) as f32, 0.5, 1.0]).collect();
+    let img = Image { width: w, height: h, data };
+    let go = |set: &[(&str, &[f64])]| {
+        let flat = majestic_core::params::with(PARAMS, [w as f64, h as f64], set);
+        let mut o = img.clone();
+        let mut f = Frame { width: w, height: h, pixels: &mut o.data, scale: 1.0 };
+        render(&mut f, &Params::new(PARAMS, &flat), 0.0).unwrap();
+        o
+    };
+    let clock: &[(&str, &[f64])] = &[("shape", &[1.0]), ("direction", &[0.0]), ("progress", &[30.0])];
+    let mut set = clock.to_vec();
+    set.push(("clockOpen", &[100.0]));
+    let fan = go(&set);
+    let left_of_up = 10 * w + 27;
+    assert!(go(clock).data[left_of_up][3] > 0.9 && fan.data[left_of_up][3] < 0.1);
+    let line: &[(&str, &[f64])] = &[("shape", &[0.0]), ("progress", &[50.0])];
+    let mut set = line.to_vec();
+    set.push(("diffusePicture", &[10.0]));
+    let (a, b) = (go(line), go(&set));
+    assert!(a.data.iter().zip(&b.data).filter(|(a, b)| a != b).count() > 100);
+    assert_eq!(a.data[0], b.data[0]);
 }

@@ -51,7 +51,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_SpeedBlur");
     assert_eq!(v["category"], "Majestic VFX");
     // 8 one-value parameters and one point.
-    assert_eq!(flat_len(PARAMS), 36);
+    assert_eq!(flat_len(PARAMS), 37);
 }
 
 #[test]
@@ -452,6 +452,30 @@ fn rendering_is_deterministic() {
 
 /// Golden images (see `majestic_core::testing`): re-pin with `MAJESTIC_GOLDEN_PRINT=1`.
 #[test]
+fn vertical_edges_wrap_on_their_own() {
+    let card = test_card(false);
+    let (w, h) = (card.width, card.height);
+    // "Same As Edges" and the same choice spelled out are one picture.
+    for (kind, e) in [(0.0, 2.0), (1.0, 1.0), (3.0, 3.0)] {
+        let base: &[(&str, &[f64])] = &[("type", &[kind]), ("edges", &[e])];
+        assert_eq!(run(&card, 1.0, base), run(&card, 1.0, &[base, &[("edgesY", &[e + 1.0])]].concat()));
+    }
+    // Sideways blur, repeated across, transparent down: the sides stay solid.
+    let flat = Image { width: w, height: h, data: vec![[0.5, 0.5, 0.5, 1.0]; w * h] };
+    for kind in [0.0, 1.0, 2.0, 3.0] {
+        let o = run(&flat, 1.0, &[("type", &[kind]), ("direction", &[0.0]), ("edges", &[0.0]), ("edgesY", &[2.0])]);
+        assert!(o.data.iter().all(|p| p[3] <= 1.001 && p.iter().all(|v| v.is_finite())), "{kind}");
+    }
+    // Up-down blur: the top row is solid only when the vertical edges say so.
+    let top = |ey: f64| run(&flat, 1.0, &[("direction", &[0.0]), ("length", &[20.0]), ("edges", &[0.0]), ("edgesY", &[ey])]).data[w / 2][3];
+    assert!(top(0.0) < 0.9 && (top(2.0) - 1.0).abs() < 1e-3 && (top(3.0) - 1.0).abs() < 1e-3, "{} {}", top(0.0), top(2.0));
+    for (w, h) in [(0, 0), (1, 1), (1, 9)] {
+        run(&Image::new(w, h), 1.0, &[("type", &[3.0]), ("edgesY", &[3.0])]);
+        run(&Image::new(w, h), 1.0, &[("edgesY", &[4.0])]);
+    }
+}
+
+#[test]
 fn golden_images() {
     let card = test_card(false);
     let got = vec![
@@ -655,4 +679,33 @@ fn big_long_streaks_stay_sharp_where_nothing_moves() {
         assert!((got - want).abs() < 0.08, "({x}, {y}): {got} {want}");
     }
     assert!((out.data[420 * 1200 + 500][0] - 0.5).abs() < 0.1, "further out it is blurred");
+}
+
+#[test]
+fn wrapped_surroundings_fit_a_plug_in() {
+    // Smooth stripes: what a smaller copy can hold.
+    let mut img = Image::new(320, 240);
+    for (i, p) in img.data.iter_mut().enumerate() {
+        let v = 0.5 + 0.4 * ((i % 320) as f32 * 0.08).sin() * ((i / 320) as f32 * 0.06).cos();
+        *p = [v, v, v, 1.0];
+    }
+    for set in [
+        &[("type", &[1.0][..]), ("zoom", &[60.0]), ("edges", &[2.0])][..],
+        &[("type", &[2.0]), ("spin", &[80.0]), ("edges", &[3.0])],
+        &[("length", &[200.0]), ("direction", &[30.0]), ("edges", &[2.0])],
+        &[("length", &[60.0]), ("greenShift", &[40.0]), ("shape", &[2.0]), ("edges", &[1.0])],
+    ] {
+        let full = run(&img, 1.0, set);
+        let flat = with(PARAMS, [320.0, 240.0], set);
+        let p = Params::new(PARAMS, &flat);
+        let mut out = img.clone();
+        let mut frame = Frame { width: 320, height: 240, pixels: &mut out.data, scale: 1.0 };
+        let modes = edge_modes(&p);
+        let m = if modes[0] == 1 { [0, 0] } else { [320, 240] };
+        smaller(&mut frame, &p, m, modes, 1).unwrap();
+        assert!(max_diff(&out, &full) < 0.04, "{set:?}: {}", max_diff(&out, &full));
+        // More to hold at once is made smaller, and what fits is not.
+        assert_eq!(halvings(&p, 1920, 1080, [0, 0], 1.0), 0);
+        assert!(halvings(&p, 3840, 2160, [2000, 2000], 1.0) > 0);
+    }
 }

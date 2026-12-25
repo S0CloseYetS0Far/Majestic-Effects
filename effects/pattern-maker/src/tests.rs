@@ -52,7 +52,7 @@ fn manifest_is_what_effectcraft_accepts() {
     // 14 one-value parameters, a point and 2 colours.
     // The original 24 values, then 10 one-value controls and the middle colour.
     // Then a popup, a slider, two switches and two colours.
-    assert_eq!(flat_len(PARAMS), 24 + 10 + 4 + 12);
+    assert_eq!(flat_len(PARAMS), 24 + 10 + 4 + 12 + 1);
 }
 
 /// Every pattern spreads over most of 0–1 at the defaults, centred near ½ (the mapping
@@ -475,4 +475,19 @@ fn add_difference_and_hostile_values() {
             run(&grey, &[("rotate", &[33.0]), (d.id, &[v, v, v, v][..n])]);
         }
     }
+}
+
+#[test]
+fn random_cell_size_changes_only_the_cell_patterns() {
+    for pattern in 0..PATTERNS.len() {
+        let plain = values(pattern, 96, 64, &[("size", &[16.0])]);
+        let sized = values(pattern, 96, 64, &[("size", &[16.0]), ("cellSize", &[100.0])]);
+        assert_eq!(plain != sized, pattern >= 5, "{pattern}");
+        assert!(sized.iter().all(|v| v.is_finite()));
+    }
+    // A tiny amount stays close to the plain cells: the wide search finds the same points (but
+    // for a few pixels whose nearest point circles in from two cells away).
+    let a = values(5, 96, 64, &[("size", &[16.0])]);
+    let b = values(5, 96, 64, &[("size", &[16.0]), ("cellSize", &[0.001])]);
+    assert!(a.iter().zip(&b).filter(|(a, b)| (**a - **b).abs() > 1e-3).count() < a.len() / 50);
 }

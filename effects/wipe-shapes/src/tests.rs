@@ -24,7 +24,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_WipeShapes");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 8 + 1 + 4 + 12 + 4 + 12);
+    assert_eq!(flat_len(PARAMS), 8 + 1 + 4 + 12 + 4 + 12 + 8);
 }
 
 #[test]
@@ -106,4 +106,28 @@ fn every_extra_setting_changes_the_wipe_and_keeps_the_ends() {
     for (id, v) in [("glowRed", 0.0), ("glowNoise", 100.0)] {
         assert!(go(&[lit, &[(id, &[v])]].concat()) != go(lit), "{id}");
     }
+}
+
+#[test]
+fn moire_centres_and_weave_strands_move_on_their_own() {
+    let img = Image { width: 96, height: 64, data: vec![[1.0; 4]; 96 * 64] };
+    let go = |set: &[(&str, &[f64])]| {
+        let mut all: Vec<(&str, &[f64])> = vec![("progress", &[50.0]), ("size", &[30.0])];
+        all.extend_from_slice(set);
+        let flat = majestic_core::params::with(PARAMS, [96.0, 64.0], &all);
+        let mut o = img.clone();
+        let mut f = Frame { width: 96, height: 64, pixels: &mut o.data, scale: 1.0 };
+        render(&mut f, &Params::new(PARAMS, &flat), 0.7).unwrap();
+        o
+    };
+    let moire = go(&[("pattern", &[8.0])]);
+    for id in ["moireFreqA", "moireWidthA", "moireFreqB", "moireWidthB"] {
+        assert_ne!(go(&[("pattern", &[8.0]), (id, &[200.0])]), moire, "{id}");
+    }
+    let wide = go(&[("pattern", &[8.0]), ("moireWidthB", &[200.0])]);
+    assert_ne!(go(&[("pattern", &[8.0]), ("moireWidthB", &[200.0]), ("moireRotateB", &[60.0])]), wide);
+    let weave = go(&[("pattern", &[9.0])]);
+    let h = go(&[("pattern", &[9.0]), ("weaveSpeedH", &[0.5])]);
+    let v = go(&[("pattern", &[9.0]), ("weaveSpeedV", &[0.5])]);
+    assert!(h != weave && v != weave && h != v);
 }

@@ -30,6 +30,7 @@
 
 use majestic_core::color::{Brightness, soft_threshold};
 use majestic_core::finish::{LIGHT};
+use majestic_core::noise::{hash2, unit};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, point, popup, slider, join};
 use majestic_core::sample::{Edge, Padded, WRAPS, Wrap, bilinear};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, fast, par};
@@ -87,6 +88,16 @@ const OWN: &[ParamDef] = &[
     angle("sourceSwivel", "Source Swivel", 0.0),
     slider("saturation", "Reflection Saturation %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
     angle("hue", "Reflection Hue Shift", 0.0),
+    // Added in 1.24.
+    slider("bias", "Spacing Bias %", 0.0, -100.0, 100.0, -100.0, 100.0, 0),
+    slider("chromaSteps", "Chromatic Steps", 3.0, 3.0, 16.0, 3.0, 16.0, 0),
+    slider("lights", "Floating Lights", 0.0, 0.0, 64.0, 0.0, 32.0, 0),
+    slider("lightsBright", "Lights Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    // Percent of the frame height.
+    slider("lightsSize", "Lights Size %", 6.0, 0.1, 100.0, 1.0, 30.0, 1),
+    // Percent of the frame height per second.
+    slider("lightsDriftX", "Lights Drift X %", 8.0, -500.0, 500.0, -50.0, 50.0, 1),
+    slider("lightsDriftY", "Lights Drift Y %", -9.0, -500.0, 500.0, -50.0, 50.0, 1),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + LIGHT.len() }>(&[OWN, LIGHT]);
 
@@ -122,20 +133,54 @@ pub fn polygon_radius(lx: f32, ly: f32, sides: f32) -> f32 {
 
 /// The source light at (`x`, `y`), wrapped, on its copy `shrink` times the size.
 #[inline(always)]
-fn take(light: &Padded, wrap: Wrap, [w, h]: [f32; 2], shrink: f32, x: f32, y: f32) -> majestic_core::Px {
-    light.at(wrap.fold(x, w) * shrink, wrap.fold(y, h) * shrink)
+fn take(light: &Light, wrap: Wrap, [w, h]: [f32; 2], shrink: f32, x: f32, y: f32) -> majestic_core::Px {
+    let (x, y) = (wrap.fold(x, w) * shrink, wrap.fold(y, h) * shrink);
+    let block = |v: f32, n: usize| ((v * (1.0 / BLOCK as f32)) as usize).min(n - 1);
+    if !light.lit.is_empty() && light.lit.get(block(y, light.rows) * light.cols + block(x, light.cols)) == Some(&false) {
+        return [0.0; 4];
+    }
+    light.img.at(x, y)
+}
+
+/// The light to reflect, and which blocks of it hold any: most of a picture lies under the
+/// threshold, and those reads need no picture memory.
+struct Light {
+    img: Padded,
+    lit: Vec<bool>,
+    cols: usize,
+    rows: usize,
+}
+
+const BLOCK: usize = 8;
+
+impl Light {
+    fn new(light: &Image, edge: Edge) -> Light {
+        let (w, h) = (light.width, light.height);
+        let (cols, rows) = (w.div_ceil(BLOCK).max(1), h.div_ceil(BLOCK).max(1));
+        // A read between pixels also takes the next one, so a block looks one pixel past itself.
+        let span = |b: usize, n: usize| (b * BLOCK).saturating_sub(1)..((b + 1) * BLOCK + 1).min(n);
+        let mut lit = par::map(cols * rows, |b| {
+            let xs = span(b % cols, w);
+            span(b / cols, h).any(|y| light.data.get(y * w + xs.start..y * w + xs.end).is_some_and(|r| r.iter().any(|p| *p != [0.0; 4])))
+        });
+        // Mostly bright: looking first would only add to the reads.
+        if lit.iter().filter(|l| !**l).count() * 3 < lit.len() {
+            lit = Vec::new();
+        }
+        Light { img: Padded::new(light, edge), lit, cols, rows }
+    }
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     if p.e("combine") != 6 {
-        return majestic_core::finish::light(frame, p, time, PARAMS, |f, p, _| draw(f, p, false).map(drop));
+        return majestic_core::finish::light(frame, p, time, PARAMS, |f, p, t| draw(f, p, false, t).map(drop));
     }
     // Composite: the facets cover the picture. The reflections are drawn alone, then laid over.
     let source = par::to_vec(frame.pixels);
     let cover = std::cell::RefCell::new(vec![]);
     let flat = p.flat_with("combine", 2.0);
-    majestic_core::finish::light(frame, &p.with_flat(&flat), time, PARAMS, |f, p, _| {
-        *cover.borrow_mut() = draw(f, p, true)?;
+    majestic_core::finish::light(frame, &p.with_flat(&flat), time, PARAMS, |f, p, t| {
+        *cover.borrow_mut() = draw(f, p, true, t)?;
         Ok(())
     })?;
     let cover = cover.into_inner();
@@ -149,7 +194,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
 
 /// Draws the reflections; returns how much of each pixel the facets cover. With `covers`,
 /// overlapping facets share a pixel instead of adding up.
-fn draw(frame: &mut Frame, p: &Params, covers: bool) -> Result<Vec<f32>, Error> {
+fn draw(frame: &mut Frame, p: &Params, covers: bool, time: f64) -> Result<Vec<f32>, Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
@@ -181,6 +226,12 @@ fn draw(frame: &mut Frame, p: &Params, covers: bool) -> Result<Vec<f32>, Error> 
     let opacity = pct("reflectionOpacity", 100.0, 0.0, 100.0);
     let size_fade = 1.0 - pct("sizeFade", 12.0, 0.0, 90.0);
     let op_fade = 1.0 - pct("opacityFade", 20.0, 0.0, 100.0);
+    // Bunches a line's copies towards its start (positive) or end (negative); the ends stay put.
+    let bias = pct("bias", 0.0, -100.0, 100.0);
+    let spaced = |k: usize| {
+        let k = k as f32;
+        if bias == 0.0 || n < 2 { k } else { k + bias * k * (k / (n - 1) as f32 - 1.0) }
+    };
     let ways: &[f32] = if mode == 1 && p.b("bothWays") { &[1.0, -1.0] } else { &[1.0] };
     let mut facets = Vec::with_capacity(n * rows * ways.len());
     for row in 0..rows {
@@ -192,11 +243,11 @@ fn draw(frame: &mut Frame, p: &Params, covers: bool) -> Result<Vec<f32>, Error> 
                 let (cx, cy, rot) = match mode {
                     // Clockwise from up, like every Majestic VFX direction. Rows run side by side.
                     1 => {
-                        let (along, across) = (way * (start + row_start + dist * k as f32), row_gap * row as f32);
+                        let (along, across) = (way * (start + row_start + dist * spaced(k)), row_gap * row as f32);
                         (px0 + dir.sin() * along + dir.cos() * across, py0 - dir.cos() * along + dir.sin() * across, rot0)
                     }
                     2 => {
-                        let a = first + std::f32::consts::TAU * total * k as f32 / n as f32;
+                        let a = first + std::f32::consts::TAU * total * spaced(k) / n as f32;
                         let d = dist + row_gap * row as f32;
                         (px0 + a.sin() * d, py0 - a.cos() * d, rot0 + a)
                     }
@@ -238,6 +289,28 @@ fn draw(frame: &mut Frame, p: &Params, covers: bool) -> Result<Vec<f32>, Error> 
     let lean = [p.f("sourceSwivel").to_radians().sin() as f32 / wf, p.f("sourceTilt").to_radians().sin() as f32 / wf];
 
     // The light to reflect.
+    // More than three chromatic steps: shift factor and colour share of each, adding up to one.
+    let steps = fin(p.f("chromaSteps"), 3.0).clamp(3.0, 16.0).round() as usize;
+    let taps: Vec<(f32, [f32; 3])> = if steps > 3 {
+        let share = |i: usize| {
+            let t = i as f32 / (steps - 1) as f32;
+            [(1.0 - 2.0 * t).max(0.0), 1.0 - (2.0 * t - 1.0).abs(), (2.0 * t - 1.0).max(0.0)]
+        };
+        let mut sum = [0.0f32; 3];
+        for i in 0..steps {
+            let c = share(i);
+            sum = [sum[0] + c[0], sum[1] + c[1], sum[2] + c[2]];
+        }
+        (0..steps)
+            .map(|i| {
+                let c = share(i);
+                (1.0 - 2.0 * i as f32 / (steps - 1) as f32, [c[0] / sum[0], c[1] / sum[1], c[2] / sum[2]])
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let mut light = Image::new(w, h);
     let px = &*frame.pixels;
     par::each(&mut light.data, |i, o| {
@@ -262,10 +335,11 @@ fn draw(frame: &mut Frame, p: &Params, covers: bool) -> Result<Vec<f32>, Error> 
         majestic_core::blur::gaussian(&mut light, sg, sg);
     }
     // Tiled or mirrored, there is nothing dark past the edge to blend with.
-    let light = Padded::new(&light, if wrap == Wrap::No { Edge::Transparent } else { Edge::Repeat });
+    let light = Light::new(&light, if wrap == Wrap::No { Edge::Transparent } else { Edge::Repeat });
     // Many big facets on top of each other are worked out at every 2nd, 3rd … pixel, so that the
     // frame stays within the host's time limit.
-    let covered: f32 = facets.iter().map(|f| fast::min(4.0 * f.r * f.r * fast::max(wide, 1.0), wf * hf)).sum();
+    // (More chromatic steps read the picture that many times more.)
+    let covered = facets.iter().map(|f| fast::min(4.0 * f.r * f.r * fast::max(wide, 1.0), wf * hf)).sum::<f32>() * steps as f32 / 3.0;
     let mut every = 1usize;
     while every < 6 && covered / (every * every) as f32 > 6.0 * wf * hf {
         every += 1;
@@ -303,12 +377,22 @@ fn draw(frame: &mut Frame, p: &Params, covers: bool) -> Result<Vec<f32>, Error> 
                     let depth = fast::max(1.0 - mx * lean[0] - my * lean[1], 0.1);
                     (mx, my) = (mx / depth, my / depth);
                 }
-                let rr = take(&light, wrap, [wf, hf], shrink, sx + mx * (1.0 + shift), sy + my * (1.0 + shift));
-                let gg = take(&light, wrap, [wf, hf], shrink, sx + mx, sy + my);
-                let bb = take(&light, wrap, [wf, hf], shrink, sx + mx * (1.0 - shift), sy + my * (1.0 - shift));
-                o[0] += rr[0] * m;
-                o[1] += gg[1] * m;
-                o[2] += bb[2] * m;
+                if taps.is_empty() {
+                    let rr = take(&light, wrap, [wf, hf], shrink, sx + mx * (1.0 + shift), sy + my * (1.0 + shift));
+                    let gg = take(&light, wrap, [wf, hf], shrink, sx + mx, sy + my);
+                    let bb = take(&light, wrap, [wf, hf], shrink, sx + mx * (1.0 - shift), sy + my * (1.0 - shift));
+                    o[0] += rr[0] * m;
+                    o[1] += gg[1] * m;
+                    o[2] += bb[2] * m;
+                } else {
+                    for (at, share) in &taps {
+                        let k = 1.0 + shift * at;
+                        let q = take(&light, wrap, [wf, hf], shrink, sx + mx * k, sy + my * k);
+                        for c in 0..3 {
+                            o[c] += q[c] * share[c] * m;
+                        }
+                    }
+                }
                 o[3] += m;
             }
         }
@@ -333,6 +417,10 @@ fn draw(frame: &mut Frame, p: &Params, covers: bool) -> Result<Vec<f32>, Error> 
             let c = m.map(|r| fast::max(r[0] * g[0] + r[1] * g[1] + r[2] * g[2], 0.0));
             g[..3].copy_from_slice(&c);
         });
+    }
+    let count = fin(p.f("lights"), 0.0).clamp(0.0, 64.0).round() as u32;
+    if count > 0 {
+        float_lights(&mut acc, w, h, p, count, fin(time, 0.0));
     }
     let tone = pct("gradient", 0.0, 0.0, 100.0);
     if tone > 0.0 {
@@ -400,6 +488,45 @@ fn draw(frame: &mut Frame, p: &Params, covers: bool) -> Result<Vec<f32>, Error> 
         }
     });
     Ok(cover)
+}
+
+/// Soft round lights drifting across the frame, leaving one side and coming back on the other.
+fn float_lights(acc: &mut [[f32; 4]], w: usize, h: usize, p: &Params, count: u32, time: f64) {
+    let fin = |id: &str| if p.f(id).is_finite() { p.f(id) } else { 0.0 };
+    let gain = (fin("lightsBright").clamp(0.0, 1000.0) / 100.0) as f32;
+    let size = fin("lightsSize").clamp(0.1, 100.0) / 100.0 * h as f64;
+    let drift = ["lightsDriftX", "lightsDriftY"].map(|id| fin(id).clamp(-500.0, 500.0) / 100.0 * h as f64 * time);
+    let spots: Vec<([f32; 2], f32, f32)> = (0..count)
+        .map(|i| {
+            let r = |k: u32| f64::from(unit(hash2(i, k, 0x11f7)));
+            let radius = size * (0.4 + r(0));
+            let speed = 0.6 + 0.8 * r(1);
+            let spot = |v: f64, n: usize, d: f64| {
+                let span = n as f64 + 2.0 * radius;
+                ((v * span + d * speed).rem_euclid(span) - radius) as f32
+            };
+            ([spot(r(2), w, drift[0]), spot(r(3), h, drift[1])], radius.max(0.5) as f32, gain * (0.3 + 0.7 * r(4) as f32))
+        })
+        .collect();
+    par::rows(acc, w, |y0, band| {
+        for (j, row) in band.chunks_exact_mut(w).enumerate() {
+            let y = (y0 + j) as f32 + 0.5;
+            for &([cx, cy], r, k) in &spots {
+                let dy = y - cy;
+                if dy.abs() >= r {
+                    continue;
+                }
+                let half = (r * r - dy * dy).sqrt();
+                let (x0, x1) = (fast::clamp(cx - half, 0.0, w as f32) as usize, fast::clamp(cx + half + 1.0, 0.0, w as f32) as usize);
+                for (i, o) in row.get_mut(x0..x1).unwrap_or_default().iter_mut().enumerate() {
+                    let dx = (x0 + i) as f32 + 0.5 - cx;
+                    let q = fast::max(1.0 - (dx * dx + dy * dy) / (r * r), 0.0);
+                    let v = k * q * q;
+                    *o = [o[0] + v, o[1] + v, o[2] + v, o[3]];
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]

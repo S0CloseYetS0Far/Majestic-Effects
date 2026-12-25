@@ -262,15 +262,21 @@ pub fn stress(effects: &[Effect], cases: usize, only: &[String]) -> usize {
 /// every checkbox, in every style, on a 1920 × 1080 frame, and lists what takes longer than `ms`.
 pub fn worst(effects: &[Effect], ms: f64, only: &[String]) {
     let (w, h) = (1920usize, 1080usize);
-    let start = picture((w, h), 0, 0.0);
+    let still = picture((w, h), 0, 0.0);
+    // The host's own frame at the time rendered, so that what moves moves as in a clip.
+    let clip = crate::drawn_frame(w, h, 17.0 * 6.0);
     for e in effects.iter().filter(|e| only.is_empty() || only.iter().any(|n| n == e.def.name)) {
+        let start = if matches!(e.kind, Kind::Time(_)) { &clip } else { &still };
         let params = e.def.params;
         let mut base = majestic_core::params::with(params, [w as f64, h as f64], &[]);
         for (i, p) in params.iter().enumerate() {
             if p.id == "progress" {
                 base[at(params, i)] = 50.0;
             }
-            if matches!(p.kind, P::Layer) {
+        }
+        // A layer only where the effect does nothing without one; otherwise it's one more try.
+        if crate::needs_layer(e, &base) {
+            for (i, _) in params.iter().enumerate().filter(|p| matches!(p.1.kind, P::Layer)) {
                 base[at(params, i)] = 1.0;
             }
         }
@@ -280,12 +286,12 @@ pub fn worst(effects: &[Effect], ms: f64, only: &[String]) {
             let mut frame = Frame { width: w, height: h, pixels: &mut px, scale: 1.0 };
             let p = Params::new(params, &c.flat);
             let mut host = crate::BenchHost { w, h, flat: c.flat.clone() };
-            let t = Instant::now();
-            let _ = catch_unwind(AssertUnwindSafe(|| match e.kind {
-                Kind::Still(f) => f(&mut frame, &p, c.time),
-                Kind::Time(f) => f(&mut frame, &p, c.time, &mut host),
-            }));
-            t.elapsed().as_secs_f64() * 1000.0
+            crate::effect_ms(|| {
+                let _ = catch_unwind(AssertUnwindSafe(|| match e.kind {
+                    Kind::Still(f) => f(&mut frame, &p, c.time),
+                    Kind::Time(f) => f(&mut frame, &p, c.time, &mut host),
+                }));
+            })
         };
         let modes = params.iter().enumerate().find_map(|(i, p)| match p.kind {
             P::Popup { options, .. } => Some((i, options)),
@@ -306,6 +312,7 @@ pub fn worst(effects: &[Effect], ms: f64, only: &[String]) {
                 let tries = match p.kind {
                     P::Slider { slider_max, .. } if p.id != "progress" => vec![slider_max],
                     P::Angle { .. } => vec![37.0],
+                    P::Layer if flat[k] < 0.0 => vec![1.0],
                     P::Checkbox { default } => vec![f64::from(u8::from(!default))],
                     P::Popup { options, .. } if modes.is_none_or(|m| m.0 != i) => (0..options.len()).map(|o| o as f64).collect(),
                     _ => vec![],

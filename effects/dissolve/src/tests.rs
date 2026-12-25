@@ -20,7 +20,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Dissolve");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 36);
+    assert_eq!(flat_len(PARAMS), 42);
 }
 
 #[test]
@@ -202,4 +202,24 @@ fn pixelate_wipe_sweeps_along_the_angle() {
     // Angle 90°: the left goes first, the right is still untouched.
     assert_eq!(half.data[w * 5][3], 0.0);
     assert_eq!(half.data[w * 6 - 1], solid().data[w * 6 - 1]);
+}
+
+#[test]
+fn damage_sub_controls() {
+    let card = test_card(false);
+    let go = |extra: &[(&str, &[f64])]| {
+        let mut set: Vec<(&str, &[f64])> = vec![("style", &[13.0]), ("progress", &[50.0]), ("damageExtras", &[100.0]), ("amount", &[8.0])];
+        set.extend_from_slice(extra);
+        let flat = majestic_core::params::with(PARAMS, [card.width as f64, card.height as f64], &set);
+        let mut o = card.clone();
+        let mut f = Frame { width: o.width, height: o.height, pixels: &mut o.data, scale: 1.0 };
+        render(&mut f, &Params::new(PARAMS, &flat), 0.0).unwrap();
+        o
+    };
+    let plain = go(&[]);
+    for id in ["damageInvert", "damagePixelate", "damageSplit", "damageNoise"] {
+        assert_ne!(go(&[(id, &[0.0])]), plain, "{id}");
+    }
+    assert_ne!(go(&[("damageShift", &[0.0])]), plain);
+    assert_ne!(go(&[("damageFlow", &[100.0])]), plain);
 }

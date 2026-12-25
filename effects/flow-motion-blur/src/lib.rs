@@ -61,12 +61,13 @@
 //! | `detail` | Vector Detail | Half | Full, Half or Quarter resolution vectors |
 //! | `smoothness` | Vector Smoothness | 3 | window radius, 1–16 |
 //! | `limit` | Motion Limit | 500 | longest vector in layer pixels per frame |
-//! | `edges` | Edges | Repeat Edge Pixels | what blur samples read past the frame |
+//! | `edges` | Edges | Repeat Edge Pixels | what blur samples read past the frame: also transparent, tiled or mirrored |
 //! | `view` | View | Motion Blur | or Motion Vectors |
 //! | `source` | Motion Source | None | the layer the vectors are tracked on (None = this layer) |
 //! | `paths` | Motion Paths | Curved | Curved reads both neighbouring frames; Straight only the next one |
 //! | `offset` | Shutter Offset % | 0 | moves the shutter later (+) or earlier (−); ±100 % opens or closes on this frame |
 //! | `mixSource` | Mix With Source % | 0 | the sharp picture blended back |
+//! | `output` | Output | Colour | or Black And White |
 //!
 //! **Motion Paths.** Most of a frame's cost is EffectCraft rendering the neighbouring frames
 //! for the effect (at 4K about as long as the frame itself, each). *Curved* reads both and
@@ -83,7 +84,8 @@ use majestic_core::flowcache;
 use majestic_core::params::{
     AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, join, layer, popup, slider,
 };
-use majestic_core::sample::Edge;
+use majestic_core::color::LUMA_709;
+use majestic_core::sample::{Edge, Wrap, extended};
 use majestic_core::time::{Neighbours, Side, TimeHost, neighbour_times};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px};
 
@@ -111,7 +113,7 @@ const OWN: &[ParamDef] = &[
         0,
     ),
     slider("limit", "Motion Limit", 500.0, 0.0, 4000.0, 0.0, 1000.0, 0),
-    popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels"], 1),
+    popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels", "Tile", "Reflect"], 1),
     popup("view", "View", &["Motion Blur", "Motion Vectors"], 0),
     layer("source", "Motion Source"),
     // Last, so projects saved before it keep every other value where it was.
@@ -125,7 +127,9 @@ const OWN: &[ParamDef] = &[
     slider("mixSource", "Mix With Source %", 0.0, 0.0, 100.0, 0.0, 100.0, 1),
 ];
 /// The shared picture controls but *Mix With Source*, which is above.
-pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + 3 }>(&[OWN, &[FILTER[0], FILTER[1], FILTER[2]]]);
+/// Added in 1.24.
+const MORE: &[ParamDef] = &[popup("output", "Output", &["Colour", "Black And White"], 0)];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + 3 + MORE.len() }>(&[OWN, &[FILTER[0], FILTER[1], FILTER[2]], MORE]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.flowmotionblur",
@@ -255,7 +259,37 @@ pub fn blur(
     n: &Neighbours,
     vectors_from: Option<&[Px]>,
 ) -> Result<(), Error> {
-    majestic_core::finish::filter(frame, p, time, |frame, p, time| smear(frame, p, time, n, vectors_from))
+    majestic_core::finish::filter(frame, p, time, |frame, p, time| smear(frame, p, time, n, vectors_from))?;
+    if p.e("output") == 1 && p.e("view") == 0 {
+        majestic_core::par::each(frame.pixels, |_, px| {
+            let l = LUMA_709[0] * px[0] + LUMA_709[1] * px[1] + LUMA_709[2] * px[2];
+            *px = [l, l, l, px[3]];
+        });
+    }
+    Ok(())
+}
+
+/// [`flow::path_blur`] over the picture tiled or mirrored past the frame: it and the vectors are
+/// grown by the longest streak (half a frame at most, for memory), blurred, and cut back.
+fn wrapped_blur(img: &Image, ahead: &Flow, behind: &Flow, shutter: f32, samples: usize, wrap: Wrap) -> Vec<Px> {
+    let (w, h) = (img.width, img.height);
+    let longest = ahead.d.iter().chain(&behind.d).map(|v| v[0].abs().max(v[1].abs())).fold(0.0f32, f32::max);
+    let reach = (0.5 * shutter * longest).ceil().max(0.0) as usize + 1;
+    let (mx, my) = (reach.min(w / 2), reach.min(h / 2));
+    let (bw, bh) = (w + 2 * mx, h + 2 * my);
+    let grow = |f: &Flow| {
+        let mut out = Flow::zero(bw, bh);
+        for (y, row) in f.d.chunks_exact(w).enumerate() {
+            let at = (y + my) * bw + mx;
+            if let Some(o) = out.d.get_mut(at..at + w) {
+                o.copy_from_slice(row);
+            }
+        }
+        out
+    };
+    let big = extended(&img.data, w, h, mx, my, wrap);
+    let out = flow::path_blur(&big, &grow(ahead), &grow(behind), shutter, samples, Edge::Repeat);
+    out.chunks_exact(bw).skip(my).take(h).flat_map(|row| row[mx..mx + w].iter().copied()).collect()
 }
 
 fn smear(
@@ -305,7 +339,12 @@ fn smear(
     let (ahead, behind) = if late == 0.0 { (ahead, behind) } else { (ahead.scaled(1.0 + late), behind.scaled(1.0 - late)) };
     let img = Image::from_pixels(w, h, frame.pixels);
     let samples = p.f("samples").round().clamp(2.0, 128.0) as usize;
-    let out = flow::path_blur(&img, &ahead, &behind, shutter, samples, edge);
+    let out = match p.e("edges") {
+        v @ (2 | 3) if ahead.d.len() == w * h && behind.d.len() == w * h => {
+            wrapped_blur(&img, &ahead, &behind, shutter, samples, Wrap::from_index(v - 1))
+        }
+        _ => flow::path_blur(&img, &ahead, &behind, shutter, samples, edge),
+    };
     if keep > 0.0 {
         majestic_core::par::each(frame.pixels, |i, px| *px = majestic_core::color::mix(out[i], *px, keep));
     } else {

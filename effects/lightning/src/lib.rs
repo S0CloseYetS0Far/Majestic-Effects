@@ -34,7 +34,7 @@ use majestic_core::glow::{Plan, glow, layer_sigmas, layer_weights, levels};
 use majestic_core::fast::sin_turns;
 use majestic_core::noise::{hash2, hash32, unit};
 use majestic_core::finish::{BLEND, LIGHT};
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, color, point, popup, slider, join};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, point, popup, slider, join};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, par};
 
 const OWN: &[ParamDef] = &[
@@ -89,6 +89,11 @@ const MORE: &[ParamDef] = &[
     slider("afterGlow", "After Glow %", 0.0, 0.0, 1000.0, 0.0, 200.0, 0),
     slider("afterSize", "After Glow Width %", 250.0, 0.0, 1000.0, 50.0, 500.0, 0),
     color("afterColor", "After Glow Color", [1.0, 1.0, 1.0, 1.0]),
+    // Added in 1.24.
+    slider("varyHue", "Vary Bolt Hue %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("varyBranchHue", "Vary Branch Hue %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    angle("swivel", "Swivel", 0.0),
+    angle("tilt", "Tilt", 0.0),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + LIGHT.len() + 1 + MORE.len() }>(&[OWN, &[BLEND], LIGHT, MORE]);
 
@@ -116,6 +121,9 @@ pub struct Seg {
     pub at: f32,
     /// 0 a main bolt, 1 a branch, 2 a secondary bolt (or one of its branches).
     pub group: u8,
+    /// Which bolt, and which of its branches (0 for the bolt itself).
+    pub bolt: u8,
+    pub twig: u8,
 }
 
 /// The points of a jagged line from `a` to `b` (midpoint displacement, `detail` splits).
@@ -146,7 +154,7 @@ pub fn bolt(a: [f32; 2], b: [f32; 2], detail: u32, wiggle: f32, mut h: u32) -> V
 pub fn segments(start: [f32; 2], end: [f32; 2], detail: u32, wiggle: f32, branches: u32, branch_len: f32, width: f32, h: u32, angle: f32, thick: f32) -> Vec<Seg> {
     let main = bolt(start, end, detail, wiggle, h);
     let step = 1.0 / (main.len().max(2) - 1) as f32;
-    let mut out: Vec<Seg> = main.windows(2).enumerate().map(|(i, p)| Seg { a: p[0], b: p[1], width, level: 1.0, at: (i as f32 + 0.5) * step, group: 0 }).collect();
+    let mut out: Vec<Seg> = main.windows(2).enumerate().map(|(i, p)| Seg { a: p[0], b: p[1], width, level: 1.0, at: (i as f32 + 0.5) * step, group: 0, bolt: 0, twig: 0 }).collect();
     let (dx, dy) = (end[0] - start[0], end[1] - start[1]);
     let len = (dx * dx + dy * dy).sqrt();
     for i in 0..branches {
@@ -163,20 +171,20 @@ pub fn segments(start: [f32; 2], end: [f32; 2], detail: u32, wiggle: f32, branch
             // Thinner and fading out towards the tip.
             let f = 1.0 - k as f32 / n;
             let at = fork as f32 * step + (k as f32 + 0.5) / n * branch_len;
-            out.push(Seg { a: p[0], b: p[1], width: width * thick * f.max(0.3), level: 0.75 * f, at, group: 1 });
+            out.push(Seg { a: p[0], b: p[1], width: width * thick * f.max(0.3), level: 0.75 * f, at, group: 1, bolt: 0, twig: (i + 1).min(31) as u8 });
         }
     }
     out
 }
 
 /// Joins pieces far shorter than their line is wide: they would only paint the same disc
-/// over and over (thick bolts at high Detail cost seconds).
-pub fn merge(segs: &[Seg]) -> Vec<Seg> {
+/// over and over (thick bolts at high Detail cost seconds). So are those shorter than `least`.
+pub fn merge(segs: &[Seg], least: f32) -> Vec<Seg> {
     let mut out: Vec<Seg> = Vec::with_capacity(segs.len());
     for s in segs {
         if let Some(last) = out.last_mut() {
             let (dx, dy) = (s.b[0] - last.a[0], s.b[1] - last.a[1]);
-            let short = s.width.min(last.width) * 0.2;
+            let short = (s.width.min(last.width) * 0.2).max(least);
             if last.b == s.a && last.group == s.group && dx * dx + dy * dy <= short * short {
                 *last = Seg { b: s.b, width: last.width.max(s.width), level: last.level.max(s.level), ..*last };
                 continue;
@@ -210,6 +218,35 @@ pub fn draw(segs: &[Seg], w: usize, h: usize) -> Vec<f32> {
                     let cover = (r.max(0.5) + 0.5 - d).clamp(0.0, 1.0) * (s.width.min(1.0));
                     if let Some(o) = band.get_mut((y - by) * w + x) {
                         *o = o.max(cover * s.level);
+                    }
+                }
+            }
+        }
+    });
+    img
+}
+
+/// For every pixel a segment reaches, `bolt * 32 + twig` of the last one drawn there.
+fn owners(segs: &[Seg], w: usize, h: usize, spread: f32) -> Vec<u16> {
+    let mut img = vec![0u16; w * h];
+    par::rows(&mut img, w, |by, band| {
+        let end = by + band.len() / w;
+        for s in segs {
+            let r = s.width / 2.0 + spread + 1.0;
+            let y0 = (s.a[1].min(s.b[1]) - r).floor().max(0.0) as usize;
+            let y1 = (s.a[1].max(s.b[1]) + r).ceil().min(h as f32) as usize;
+            let (dx, dy) = (s.b[0] - s.a[0], s.b[1] - s.a[1]);
+            let l2 = (dx * dx + dy * dy).max(1e-9);
+            let x0 = (s.a[0].min(s.b[0]) - r).floor().max(0.0) as usize;
+            let x1 = (s.a[0].max(s.b[0]) + r).ceil().min(w as f32) as usize;
+            for y in y0.max(by)..y1.min(end) {
+                for x in x0..x1 {
+                    let (px, py) = (x as f32 + 0.5 - s.a[0], y as f32 + 0.5 - s.a[1]);
+                    let t = ((px * dx + py * dy) / l2).clamp(0.0, 1.0);
+                    if (px - t * dx).powi(2) + (py - t * dy).powi(2) <= r * r
+                        && let Some(o) = band.get_mut((y - by) * w + x)
+                    {
+                        *o = u16::from(s.bolt % 32) * 32 + u16::from(s.twig % 32);
                     }
                 }
             }
@@ -284,8 +321,9 @@ fn paint(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             angle,
             thick,
         ));
-        if second {
-            for s in &mut segs[from..] {
+        for s in &mut segs[from..] {
+            s.bolt = k as u8;
+            if second {
                 s.group = 2;
             }
         }
@@ -297,7 +335,7 @@ fn paint(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let next = shape(slot.wrapping_add(1));
         let mix = |a: f32, b: f32| a + (b - a) * morph;
         for (s, n) in segs.iter_mut().zip(&next) {
-            *s = Seg { a: [mix(s.a[0], n.a[0]), mix(s.a[1], n.a[1])], b: [mix(s.b[0], n.b[0]), mix(s.b[1], n.b[1])], width: mix(s.width, n.width), level: mix(s.level, n.level), at: s.at, group: s.group };
+            *s = Seg { a: [mix(s.a[0], n.a[0]), mix(s.a[1], n.a[1])], b: [mix(s.b[0], n.b[0]), mix(s.b[1], n.b[1])], width: mix(s.width, n.width), level: mix(s.level, n.level), ..*s };
         }
     }
     let axis = dx * dx + dy * dy;
@@ -348,6 +386,24 @@ fn paint(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             (s.a, s.b) = (shake(s.a), shake(s.b));
         }
     }
+    let lean = ["swivel", "tilt"].map(|id| fin(p.f(id), 0.0).to_radians() as f32);
+    if lean != [0.0; 2] {
+        // The bolts turned in space about the frame's centre and seen in perspective.
+        let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
+        let far = (w.max(h) as f32) * 1.5;
+        let ((ss, sc), (ts, tc)) = (lean[0].sin_cos(), lean[1].sin_cos());
+        let project = |q: [f32; 2]| {
+            let (x, y) = (q[0] - cx, q[1] - cy);
+            let z = x * ss;
+            let (x, y, z) = (x * sc, y * tc - z * ts, y * ts + z * tc);
+            let near = far / (far + z).max(far * 0.1);
+            ([cx + x * near, cy + y * near], near)
+        };
+        for s in &mut segs {
+            let ((a, na), (b, nb)) = (project(s.a), project(s.b));
+            (s.a, s.b, s.width) = (a, b, s.width * 0.5 * (na + nb));
+        }
+    }
     let (mut from, len) = (pct("startOffset", 0.0, 100.0), pct("length", 100.0, 200.0));
     // Loop Speed runs the drawn part along the bolt, round and round.
     let looped = fin(p.f("loopSpeed"), 0.0).clamp(-2000.0, 2000.0) / 100.0;
@@ -377,13 +433,36 @@ fn paint(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     }
     let mut cc = p.color("coreColor");
     let tints = [p.color("branchColor"), p.color("secondaryColor")];
-    let tinted = |g: u8| g > 0 && tints[g as usize - 1][..3] != [1.0; 3] && segs.iter().any(|s| s.group == g);
+    // Looked up once: asking every piece about all the others took longer than drawing them.
+    let tint_of = |g: u8| tints[g as usize - 1][..3] != [1.0; 3] && segs.iter().any(|s| s.group == g);
+    let own_tint = [false, tint_of(1), tint_of(2)];
+    let tinted = |g: u8| own_tint[usize::from(g.min(2))];
     let mut bright = pct("coreBright", 100.0, 1000.0);
     let flicker = (fin(p.f("flicker"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
     let dim = if flicker > 0.0 { 1.0 - flicker * unit(hash2(slot, 0xf11c, 0x33)) } else { 1.0 };
     bright *= dim;
     let soft = fin(p.f("coreBlur"), 0.0).clamp(0.0, 500.0) * s / 2.0;
-    let segs = merge(&segs);
+    // (More pieces than a tiny preview can show: at least half a pixel each.)
+    let segs = merge(&segs, if segs.len() * 8 > w * h { 0.5 } else { 0.0 });
+    let (hue_bolt, hue_twig) = (pct("varyHue", 0.0, 100.0), pct("varyBranchHue", 0.0, 100.0));
+    // Which bolt and branch owns each pixel, and the colour turn of each.
+    let hues = (hue_bolt > 0.0 || hue_twig > 0.0).then(|| {
+        let turn = |salt: u32, i: u32, by: f32| (unit(hash2(i, salt, seed ^ 0x4e7)) - 0.5) * 360.0 * by;
+        let table: Vec<[[f32; 3]; 3]> = (0..32 * 32u32)
+            .map(|i| {
+                let branch = if i % 32 == 0 { 0.0 } else { turn(2, i, hue_twig) };
+                majestic_core::finish::hue_sat(f64::from(turn(1, i / 32, hue_bolt) + branch), 1.0)
+            })
+            .collect();
+        (owners(&segs, w, h, soft as f32 * 2.0), table)
+    });
+    let turned = |i: usize, c: [f32; 3]| match &hues {
+        Some((own, table)) => match table.get(usize::from(own.get(i).copied().unwrap_or(0))) {
+            Some(m) => m.map(|r| (r[0] * c[0] + r[1] * c[1] + r[2] * c[2]).max(0.0)),
+            None => c,
+        },
+        None => c,
+    };
     let plain = |part: &[Seg]| {
         let mut core = draw(part, w, h);
         if soft > 0.1 {
@@ -442,6 +521,12 @@ fn paint(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             };
             *o = [v[0] * dim * c[0], v[1] * dim * c[1], v[2] * dim * c[2], 0.0];
         });
+        if hues.is_some() {
+            par::each(&mut base.data, |i, o| {
+                let c = turned(i, [o[0], o[1], o[2]]);
+                *o = [c[0], c[1], c[2], 0.0];
+            });
+        }
         if after > 0.0 {
             let sg = [radius / 3.0 * f64::from(pct("afterSize", 250.0, 1000.0))];
             let copy = Image { width: w, height: h, data: par::to_vec(&base.data) };
@@ -465,10 +550,9 @@ fn paint(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         *v *= bright;
     }
     let only = p.e("output") == 1;
-    par::each(frame.pixels, |i, px| {
-        let c = core(i);
+    let put = |i: usize, px: &mut majestic_core::Px, c: [f32; 3]| {
         let g = glow_img.as_ref().and_then(|g| g.data.get(i)).copied().unwrap_or([0.0; 4]);
-        let mut light = [c[0] * cc[0] + g[0] * gs, c[1] * cc[1] + g[1] * gs, c[2] * cc[2] + g[2] * gs];
+        let mut light = [c[0] + g[0] * gs, c[1] + g[1] * gs, c[2] + g[2] * gs];
         if let Some(a) = after_img.as_ref().and_then(|a| a.data.get(i)) {
             for k in 0..3 {
                 light[k] += a[k] * ac[k] * after;
@@ -483,7 +567,17 @@ fn paint(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             }
             px[3] = px[3].max(a);
         }
-    });
+    };
+    let tint = |i: usize| {
+        let c = core(i);
+        [c[0] * cc[0], c[1] * cc[1], c[2] * cc[2]]
+    };
+    // Two loops, so the colour turn costs nothing when it is off.
+    if hues.is_none() {
+        par::each(frame.pixels, |i, px| put(i, px, tint(i)));
+    } else {
+        par::each(frame.pixels, |i, px| put(i, px, turned(i, tint(i))));
+    }
     Ok(())
 }
 

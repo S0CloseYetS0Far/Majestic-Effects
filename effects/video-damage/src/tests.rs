@@ -16,7 +16,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_VideoDamage");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 19 + 4 + 24 + 23 + 2 * 4);
+    assert_eq!(flat_len(PARAMS), 19 + 4 + 24 + 23 + 1 + 2 * 4);
 }
 
 #[test]
@@ -235,4 +235,19 @@ fn the_later_controls_each_change_their_mode() {
     check(3.0, &[], "jpegChroma", &[0.0]);
     let broken: &[(&'static str, &[f64])] = &[("jpegErrors", &[30.0])];
     check(3.0, broken, "jpegHold", &[5.0]);
+}
+
+#[test]
+fn fish_eye_magnifies_the_middle_of_the_tv_picture() {
+    let mut img = Image { width: 64, height: 64, data: vec![[0.0, 0.0, 0.0, 1.0]; 64 * 64] };
+    for y in 24..40 {
+        for x in 24..40 {
+            img.data[y * 64 + x] = [1.0; 4];
+        }
+    }
+    let plain: &[(&str, &[f64])] = &[("mode", &[1.0]), ("noise", &[0.0]), ("lines", &[0.0]), ("ghost", &[0.0]), ("barBright", &[0.0])];
+    let mut set = plain.to_vec();
+    set.push(("fishEye", &[100.0]));
+    let lit = |i: &Image| i.data.iter().filter(|p| p[0] > 0.5).count();
+    assert!(lit(&run(&img, &set, 0.0)) > lit(&run(&img, plain, 0.0)) * 2);
 }

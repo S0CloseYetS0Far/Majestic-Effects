@@ -21,7 +21,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_Grid");
     assert_eq!(v["category"], "Majestic VFX");
     // The original 15 values, then 7 newer controls and the two box counts.
-    assert_eq!(flat_len(PARAMS), 15 + 7 + 2);
+    assert_eq!(flat_len(PARAMS), 15 + 7 + 2 + 1);
 }
 
 #[test]
@@ -90,4 +90,15 @@ fn hostile_values_do_not_panic() {
             run(&small, &[(d.id, &[v, v, v, v][..n])]);
         }
     }
+}
+
+#[test]
+fn background_brightness_dims_only_the_layer() {
+    let grey = Image { width: 40, height: 30, data: vec![[0.5, 0.5, 0.5, 1.0]; 1200] };
+    let flat = with(PARAMS, [40.0, 30.0], &[("bgBrightness", &[50.0])]);
+    let mut o = grey.clone();
+    let mut frame = Frame { width: 40, height: 30, pixels: &mut o.data, scale: 1.0 };
+    render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
+    assert!(o.data.iter().any(|p| (p[0] - 0.25).abs() < 1e-5), "the layer at half");
+    assert!(o.data.iter().all(|p| p[3] == 1.0));
 }

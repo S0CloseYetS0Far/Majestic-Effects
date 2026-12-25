@@ -46,7 +46,7 @@
 use majestic_core::fast::{atan2_turns, sin_turns};
 use majestic_core::noise::{hash2, unit};
 use majestic_core::params::{self, AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider};
-use majestic_core::sample::Padded;
+use majestic_core::sample::{Padded, Wrap};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px, par};
 
 use majestic_core::adjust::{self, Adjust};
@@ -89,6 +89,13 @@ const MORE: &[ParamDef] = &[
     slider("puffSmooth", "Puff Smoothness", 40.0, 1.0, 1000.0, 2.0, 200.0, 1),
     angle("displaceAngle", "Wave Displace Angle", 0.0),
     angle("displaceAngle2", "Wave 2 Displace Angle", 0.0),
+    // Added in 1.24.
+    slider("innerSoft", "Inner Softness (Ripples, Puddle)", 0.0, 0.0, 20_000.0, 0.0, 500.0, 1),
+    slider("outerSoft", "Outer Softness (Ripples, Puddle)", 0.0, 0.0, 20_000.0, 0.0, 500.0, 1),
+    slider("polarSoftOuter", "Polar Soften Outer Edge %", 0.0, 0.0, 100.0, 0.0, 50.0, 1),
+    slider("polarSoftInner", "Polar Soften Inner Edge %", 0.0, 0.0, 100.0, 0.0, 50.0, 1),
+    slider("polarSoftSeam", "Polar Soften Seam %", 0.0, 0.0, 50.0, 0.0, 25.0, 1),
+    popup("edgesY", "Vertical Edges", &["Same as Edges", "Transparent", "Repeat Edge Pixels", "Tile", "Reflect"], 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -136,6 +143,10 @@ pub struct Warp {
     push: [[f32; 2]; 2],
     /// A round warp with an elliptical shape.
     shaped: bool,
+    /// Ripples and Puddle: widths of the fades at the inner and outer radius (0 = built in).
+    soft: [f32; 2],
+    /// Polar: soft outer edge, inner edge and seam, as fractions.
+    polar_soft: [f32; 3],
 }
 
 impl Warp {
@@ -172,6 +183,8 @@ impl Warp {
             height2: pct("wave2Height", 100.0).max(0.0),
             push,
             shaped,
+            soft: ["innerSoft", "outerSoft"].map(|id| (f(id, 0.0).clamp(0.0, 20_000.0) * s) as f32),
+            polar_soft: [pct("polarSoftOuter", 0.0).clamp(0.0, 1.0), pct("polarSoftInner", 0.0).clamp(0.0, 1.0), pct("polarSoftSeam", 0.0).clamp(0.0, 0.5)],
             mode: p.e("mode"),
             c: [c[0] as f32, c[1] as f32],
             radius: (f("radius", 300.0).max(0.0) * s) as f32,
@@ -209,6 +222,43 @@ impl Warp {
         [self.c[0] + x * co - y * s, self.c[1] + x * s + y * co]
     }
 
+    /// Where Polar looks: angle (0–1 across, the seam at 0) and radius (0 inner – 1 outer).
+    #[inline(always)]
+    fn polar_at(&self, p: [f32; 2]) -> [f32; 2] {
+        let d = [p[0] - self.c[0], p[1] - self.c[1]];
+        let r = (d[0] * d[0] + d[1] * d[1]).sqrt();
+        // Angle (from straight up, clockwise) across the width, radius down the height.
+        let ang = (atan2_turns(d[0], -d[1]) + 0.5).rem_euclid(1.0);
+        let [turn, repeats, lo, hi] = self.polar;
+        let ang = if turn == 0.0 && repeats == 1.0 { ang } else { ((ang - turn) * repeats).rem_euclid(1.0) };
+        let span = if (hi - lo).abs() < 1e-3 { 1e-3 } else { hi - lo };
+        [ang, (r / self.half_diag.max(1.0) - lo) / span]
+    }
+
+    /// Polar with soft edges or seam at output point `p`: the read point, a second one and its
+    /// share (the other side of the seam), and how much of the pixel is left.
+    fn soft_polar(&self, p: [f32; 2]) -> ([f32; 2], Option<([f32; 2], f32)>, f32) {
+        let [a, v] = self.polar_at(p);
+        let m = self.k.clamp(0.0, 1.0);
+        let to = |a: f32| [p[0] + (a * self.size[0] - p[0]) * m, p[1] + (v * self.size[1] - p[1]) * m];
+        let smooth = |t: f32| {
+            let t = t.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let [outer, inner, seam] = self.polar_soft;
+        let mut fade = 1.0;
+        if outer > 0.0 {
+            fade *= smooth((1.0 - v) / outer);
+        }
+        if inner > 0.0 {
+            fade *= smooth(v / inner);
+        }
+        // Half and half on the seam itself, so both sides meet.
+        let near = a.min(1.0 - a);
+        let other = (near < seam).then(|| (to(1.0 - a), 0.5 * smooth(1.0 - near / seam)));
+        (to(a), other, 1.0 - m * (1.0 - fade))
+    }
+
     fn into_shape(&self, p: [f32; 2], c: [f32; 2]) -> [f32; 2] {
         let [s, co] = self.tilt;
         let (x, y) = (p[0] - c[0], p[1] - c[1]);
@@ -236,12 +286,8 @@ impl Warp {
                 scaled((1.0 + self.k * rho * rho).max(0.0))
             }
             3 => {
-                // Angle (from straight up, clockwise) across the width, radius down the height.
-                let ang = (atan2_turns(d[0], -d[1]) + 0.5).rem_euclid(1.0);
-                let [turn, repeats, lo, hi] = self.polar;
-                let ang = if turn == 0.0 && repeats == 1.0 { ang } else { ((ang - turn) * repeats).rem_euclid(1.0) };
-                let span = if (hi - lo).abs() < 1e-3 { 1e-3 } else { hi - lo };
-                let polar = [ang * self.size[0], (r / self.half_diag.max(1.0) - lo) / span * self.size[1]];
+                let [a, v] = self.polar_at(p);
+                let polar = [a * self.size[0], v * self.size[1]];
                 let m = self.k.clamp(0.0, 1.0);
                 [p[0] + (polar[0] - p[0]) * m, p[1] + (polar[1] - p[1]) * m]
             }
@@ -255,9 +301,11 @@ impl Warp {
                 if t >= 1.0 || r < 1e-4 {
                     return p;
                 }
-                let fall = (1.0 - t) * (1.0 - t);
+                let [si, so] = self.soft;
+                let fall = if so > 0.0 { ((self.radius - r) / so).clamp(0.0, 1.0) } else { (1.0 - t) * (1.0 - t) };
                 // Still inside the inner radius, coming in over half a wavelength.
-                let rise = if self.inner > 0.0 { ((r - self.inner) / (self.wavelength * 0.5)).clamp(0.0, 1.0) } else { 1.0 };
+                let over = if si > 0.0 { si } else { self.wavelength * 0.5 };
+                let rise = if self.inner > 0.0 || si > 0.0 { ((r - self.inner) / over).clamp(0.0, 1.0) } else { 1.0 };
                 let nr = r + self.height * sin_turns(r / self.wavelength - self.phase) * fall * rise;
                 scaled(nr / r)
             }
@@ -298,7 +346,14 @@ impl Warp {
                     if x.abs() > 3.0 || r < 1e-3 {
                         continue;
                     }
-                    let amp = self.height * (1.0 - age) * (-x * x).exp() * sin_turns(x);
+                    let mut amp = self.height * (1.0 - age) * (-x * x).exp() * sin_turns(x);
+                    let [si, so] = self.soft;
+                    if so > 0.0 {
+                        amp *= ((self.radius - r) / so).clamp(0.0, 1.0);
+                    }
+                    if si > 0.0 {
+                        amp *= ((r - self.inner) / si).clamp(0.0, 1.0);
+                    }
                     q = [q[0] + d[0] / r * amp, q[1] + d[1] / r * amp];
                 }
                 q
@@ -402,17 +457,17 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let src = Padded::of(w, h, frame.pixels, Adjust::edge(edges));
     let plain = adj.plain();
     let wraps = edges >= 2;
+    let softened = warp.mode == 3 && warp.k > 0.0 && warp.polar_soft != [0.0; 3];
+    // Vertical Edges of its own: each axis is wrapped or held here instead.
+    let vertical = p.e("edgesY").min(4);
+    let split = (vertical > 0 && vertical - 1 != edges).then(|| [edges, vertical - 1]);
+    if softened || split.is_some() {
+        render_general(frame, &warp, p, edges, split, softened, puffed, ripples);
+        return Ok(());
+    }
     // The plain loop on its own: nothing but the warp (and the wrap) per pixel.
     if plain && puffed.is_none() && !warp.shaped && ripples.is_none() {
-        par::rows(frame.pixels, w, |y0, band| {
-            for (i, px) in band.iter_mut().enumerate() {
-                let mut q = warp.round([(i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5]);
-                if wraps {
-                    q = adj.fold(q);
-                }
-                *px = src.at(q[0], q[1]);
-            }
-        });
+        plain_loop(frame, &warp, &adj, &src, wraps);
         return Ok(());
     }
     par::rows(frame.pixels, w, |y0, band| {
@@ -430,6 +485,90 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         }
     });
     Ok(())
+}
+
+/// A read point folded and held axis by axis (`modes`: the two edge popups).
+fn per_axis(q: [f32; 2], size: [f32; 2], modes: [usize; 2]) -> [f32; 2] {
+    [0, 1].map(|i| match modes[i] {
+        0 => q[i],
+        m => {
+            let wrap = [Wrap::No, Wrap::Tile, Wrap::Reflect][(m - 1).min(2)];
+            wrap.fold(q[i], size[i]).clamp(0.5, (size[i] - 0.5).max(0.5))
+        }
+    })
+}
+
+/// The loop of an unadjusted warp. A function of its own: beside `render_general` it compiles
+/// about 30 % slower.
+#[inline(never)]
+fn plain_loop(frame: &mut Frame, warp: &Warp, adj: &Adjust, src: &Padded, wraps: bool) {
+    let (w, warp, adj) = (frame.width, *warp, *adj);
+    par::rows(frame.pixels, w, |y0, band| {
+        for (i, px) in band.iter_mut().enumerate() {
+            let mut q = warp.round([(i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5]);
+            if wraps {
+                q = adj.fold(q);
+            }
+            *px = src.at(q[0], q[1]);
+        }
+    });
+}
+
+/// Separate vertical edges and Polar's soft edges: everything the fast loops leave out.
+#[allow(clippy::too_many_arguments)]
+fn render_general(
+    frame: &mut Frame,
+    warp: &Warp,
+    p: &Params,
+    edges: usize,
+    split: Option<[usize; 2]>,
+    softened: bool,
+    puffed: Option<impl Fn(f32, f32) -> [f32; 2] + Sync>,
+    ripples: Option<Vec<Px>>,
+) {
+    let (w, h) = (frame.width, frame.height);
+    let size = [w as f32, h as f32];
+    // With edges of their own the wrap happens here, not in `Adjust`.
+    let adj = Adjust::new(p, w, h, frame.scale, if split.is_some() { 0 } else { edges });
+    let edge = match split {
+        Some(m) if m.contains(&0) => majestic_core::sample::Edge::Transparent,
+        Some(_) => majestic_core::sample::Edge::Repeat,
+        None => Adjust::edge(edges),
+    };
+    let src = Padded::of(w, h, frame.pixels, edge);
+    let sample = |at: [f32; 2], d: [f32; 2]| -> Px {
+        let read = |k: f32| {
+            let q = adj.point(at, d, k);
+            let q = split.map_or(q, |m| per_axis(q, size, m));
+            src.at(q[0], q[1])
+        };
+        if !adj.splits() {
+            return read(adj.rgb[0]);
+        }
+        let [r, g, b] = adj.rgb.map(read);
+        [r[0], g[1], b[2], (r[3] + g[3] + b[3]) / 3.0]
+    };
+    par::rows(frame.pixels, w, |y0, band| {
+        for (i, px) in band.iter_mut().enumerate() {
+            let at = [(i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5];
+            let delta = |q: [f32; 2]| [q[0] - at[0], q[1] - at[1]];
+            *px = if softened {
+                let (q, other, fade) = warp.soft_polar(at);
+                let mut out = sample(at, delta(q));
+                if let Some((q, share)) = other {
+                    let b = sample(at, delta(q));
+                    out = [0, 1, 2, 3].map(|c| out[c] + (b[c] - out[c]) * share);
+                }
+                out.map(|v| v * fade)
+            } else if let Some(f) = &puffed {
+                sample(at, f(at[0], at[1]))
+            } else if let Some(d) = ripples.as_ref().and_then(|f| f.get(y0 * w + i)) {
+                sample(at, [d[0], d[1]])
+            } else {
+                sample(at, delta(warp.source(at)))
+            };
+        }
+    });
 }
 
 #[cfg(test)]

@@ -211,7 +211,8 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let margin = |axis: &str, len: usize| {
         if p.e("edgeMode") == 1 {
             let reach = (widest * p.f(axis) / 100.0 * p.f("widthGreen").max(p.f("widthBlue")) / 100.0).clamp(0.0, 1e6);
-            (reach.ceil() as usize).min(len / 2)
+            // (Even, so that it is whole pixels at half size too.)
+            (reach.ceil() as usize).min(len / 2).next_multiple_of(2)
         } else {
             0
         }
@@ -219,21 +220,23 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let (mx, my) = (margin("widthX", w), margin("widthY", h));
     let padded = mx > 0 || my > 0;
     let plan = Plan::with_widths(&sigmas, &weights, p, w + 2 * mx, h + 2 * my);
-    let base_level = if padded { 0 } else { plan.base_level() };
+    let base_level = plan.base_level();
     let base = if base_level == 1 {
         majestic_core::pyramid::down2_map(frame.pixels, w, h, |px| bright_px(px, thr, knee, from))
     } else {
-        let b = bright_pass(frame.pixels, w, h, thr, knee, from);
-        if padded { mirrored(&b, mx, my) } else { b }
+        bright_pass(frame.pixels, w, h, thr, knee, from)
     };
+    let (mx, my) = (mx >> base_level, my >> base_level);
+    let (cw, ch) = (base.width, base.height);
+    let base = if padded { mirrored(&base, mx, my) } else { base };
 
     // 2. Every blur layer, summed with its weight (see `glow`).
     let mut glow = plan.glow(base, base_level);
     if padded {
-        let mut cut = Image::new(w, h);
-        majestic_core::par::rows(&mut cut.data, w.max(1), |y0, band| {
+        let mut cut = Image::new(cw, ch);
+        majestic_core::par::rows(&mut cut.data, cw.max(1), |y0, band| {
             for (j, o) in band.iter_mut().enumerate() {
-                *o = glow.data[(my + y0 + j / w) * glow.width + mx + j % w];
+                *o = glow.data[(my + y0 + j / cw) * glow.width + mx + j % cw];
             }
         });
         glow = cut;

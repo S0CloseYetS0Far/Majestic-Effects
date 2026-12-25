@@ -108,6 +108,9 @@ const OWN: &[ParamDef] = &[
     slider("streaksV", "Vertical Streaks %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
     popup("edgeDetect", "Glow From Edges", &["Off", "Screen", "Add", "Edges Only"], 0),
     slider("texture", "Light Texture %", 0.0, 0.0, 400.0, 0.0, 200.0, 0),
+    // Added in 1.24 (Glow From Edges).
+    slider("edgeSmooth", "Edge Smooth", 0.0, 0.0, 100.0, 0.0, 10.0, 1),
+    slider("edgeThin", "Edge Thin %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + LIGHT.len() + WIDTHS.len() }>(&[OWN, LIGHT, WIDTHS]);
 
@@ -294,19 +297,33 @@ fn noisy(img: &mut Image, p: &Params, time: f64, s: f64, origin: (usize, usize),
 }
 
 /// The outlines of the light (Sobel on its mean), mixed with it as *Glow From Edges* says.
-fn outlines(base: &Image, how: usize) -> Image {
+fn outlines(base: &Image, how: usize, thin: f32) -> Image {
     let (w, h) = (base.width, base.height);
     let mut out = Image::new(w, h);
     let mean = |x: usize, y: usize| {
         let q = &base.data[y.min(h - 1) * w + x.min(w - 1)];
         (q[0] + q[1] + q[2]) / 3.0
     };
-    par::each(&mut out.data, |i, o| {
-        let (x, y) = (i % w, i / w);
+    let slope = |x: usize, y: usize| {
         let (l, r, u, d) = (x.saturating_sub(1), x + 1, y.saturating_sub(1), y + 1);
         let gx = mean(r, u) + 2.0 * mean(r, y) + mean(r, d) - mean(l, u) - 2.0 * mean(l, y) - mean(l, d);
         let gy = mean(l, d) + 2.0 * mean(x, d) + mean(r, d) - mean(l, u) - 2.0 * mean(x, u) - mean(r, u);
-        let e = fast::min((gx * gx + gy * gy).sqrt() * 0.5, 1.0);
+        (gx, gy)
+    };
+    let strength = |(gx, gy): (f32, f32)| fast::min((gx * gx + gy * gy).sqrt() * 0.5, 1.0);
+    par::each(&mut out.data, |i, o| {
+        let (x, y) = (i % w, i / w);
+        let g = slope(x, y);
+        let mut e = strength(g);
+        // Thinning: a pixel that is not the crest across its edge is taken down.
+        if thin > 0.0 && e > 0.0 {
+            let (sx, sy) = if g.0.abs() >= g.1.abs() { (1usize, 0usize) } else { (0, 1) };
+            let before = strength(slope(x.saturating_sub(sx), y.saturating_sub(sy)));
+            let after = strength(slope((x + sx).min(w - 1), (y + sy).min(h - 1)));
+            if e < before || e <= after {
+                e *= 1.0 - thin;
+            }
+        }
         let q = base.data[i];
         for c in 0..3 {
             let edge = e * if mean(x, y) > 0.0 { q[c] / mean(x, y) } else { 1.0 };
@@ -508,7 +525,11 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let (after, streaks) = (pc("afterGlow", 50.0, 400.0) as f32, pc("streaks", 25.0, 400.0) as f32);
             let how = p.e("edgeDetect");
             if how > 0 {
-                base = outlines(&base, how);
+                let smooth = fin(p.f("edgeSmooth"), 0.0).clamp(0.0, 100.0) * s as f64;
+                if smooth > 0.1 {
+                    majestic_core::blur::gaussian(&mut base, smooth, smooth);
+                }
+                base = outlines(&base, how, pc("edgeThin", 0.0, 100.0) as f32);
             }
             let texture = (p.f("texture") / 100.0) as f32;
             if texture > 0.0 {

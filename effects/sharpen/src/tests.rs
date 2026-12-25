@@ -22,7 +22,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Sharpen");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 9 + 14 + 4);
+    assert_eq!(flat_len(PARAMS), 9 + 14 + 4 + 11);
 }
 
 #[test]
@@ -105,4 +105,39 @@ fn detail_sizes_amounts_median_radius_and_colour_band() {
     assert!(band.data.iter().any(|p| (p[0] - p[2]).abs() > 0.2));
     let dark = run(&card, &[("mode", &[2.0]), ("bandLevel", &[0.0])]);
     assert_eq!(dark.data[20 * 48 + 2][0], 0.0);
+}
+
+#[test]
+fn median_sizes_per_channel() {
+    // One speck in every channel.
+    let mut img = Image { width: 15, height: 15, data: vec![[0.2, 0.2, 0.2, 1.0]; 225] };
+    img.data[7 * 15 + 7] = [0.9, 0.9, 0.9, 1.0];
+    let each: &[(&str, &[f64])] = &[("mode", &[1.0]), ("medianBy", &[1.0])];
+    let plain = run(&img, each);
+    let o = run(&img, &[each, &[("medianRed", &[0.0])]].concat());
+    assert_eq!(o.data[7 * 15 + 7][0], 0.9, "red left alone");
+    assert_eq!(o.data[7 * 15 + 7][1], plain.data[7 * 15 + 7][1]);
+}
+
+#[test]
+fn grain_remove_smooths_noise_and_keeps_edges() {
+    let (w, h) = (48, 24);
+    let mut img = Image::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let v = if x < 24 { 0.2 } else { 0.8 } + ((x * 7 + y * 13) % 5) as f32 * 0.02 - 0.04;
+            img.data[y * w + x] = [v, v, v, 1.0];
+        }
+    }
+    let go = |set: &[(&str, &[f64])]| run(&img, &[&[("mode", &[3.0][..]), ("grainLuma", &[100.0][..])], set].concat());
+    let rough = |o: &Image, x0: usize| (x0..x0 + 8).map(|x| (o.data[12 * w + x + 1][0] - o.data[12 * w + x][0]).abs()).sum::<f32>();
+    let o = go(&[]);
+    assert!(rough(&o, 6) < rough(&img, 6) * 0.4, "{} {}", rough(&o, 6), rough(&img, 6));
+    assert!(o.data[12 * w + 24][0] - o.data[12 * w + 23][0] > 0.45, "edge kept");
+    assert!(rough(&go(&[("grainLuma", &[0.0])]), 6) > rough(&o, 6), "grey grain is brightness");
+    let edges = go(&[("grainShow", &[1.0])]);
+    assert!(edges.data[12 * w + 24][0] > 0.9 && edges.data[12 * w + 8][0] < 0.1);
+    for (w, h) in [(0, 0), (1, 1), (1, 9)] {
+        run(&Image::new(w, h), &[("mode", &[3.0]), ("grainWidth", &[100.0])]);
+    }
 }

@@ -21,7 +21,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_SwishPan");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 20);
+    assert_eq!(flat_len(PARAMS), 21);
 }
 
 #[test]
@@ -165,4 +165,17 @@ fn odd_sizes_and_values_do_not_panic() {
             run(&img, &[("progress", &[50.0]), ("edges", &[2.0]), ("blur", &val), ("blurAngle", &val)]);
         }
     }
+}
+
+#[test]
+fn blur_bias_moves_the_streak() {
+    let go = |bias: f64| {
+        let img = majestic_core::testing::test_card(false);
+        let flat = majestic_core::params::with(PARAMS, [img.width as f64, img.height as f64], &[("progress", &[40.0]), ("blurBias", &[bias])]);
+        let mut o = img.clone();
+        let mut f = Frame { width: o.width, height: o.height, pixels: &mut o.data, scale: 1.0 };
+        render(&mut f, &Params::new(PARAMS, &flat), 0.0).unwrap();
+        o
+    };
+    assert!(go(0.0) != go(50.0) && go(100.0) != go(50.0));
 }

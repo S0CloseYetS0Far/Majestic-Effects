@@ -184,6 +184,10 @@ const OWN: &[ParamDef] = &[
     slider("trackShiftX", "Track Shift X %", 0.0, -200.0, 200.0, -50.0, 50.0, 1),
     slider("trackShiftY", "Track Shift Y %", 0.0, -200.0, 200.0, -50.0, 50.0, 1),
     checkbox("trackColor", "Track Color", false),
+    // Added in 1.24: flares on the brightest spots, not only the first.
+    slider("trackSpots", "Track Spots", 1.0, 1.0, 4.0, 1.0, 4.0, 0),
+    // Percent of the frame width the picture is softened by before looking for the spots.
+    slider("trackBlur", "Track Blur %", 0.0, 0.0, 50.0, 0.0, 10.0, 1),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + LIGHT.len() }>(&[OWN, LIGHT]);
 
@@ -571,20 +575,28 @@ impl Flare {
         // dot product; behind the source the distance to the ray is `r`.
         if r2 < self.ray_reach2 && !self.rays.is_empty() {
             let behind = self.ray_w2 / (self.ray_w2 + r2);
-            for ray in &self.rays {
+            let one = |ray: &Ray, along: f32, across: f32, win: f32| {
+                if along <= 0.0 {
+                    ray.peak * behind * win
+                } else {
+                    let f = 1.0 - along * ray.inv_len;
+                    if f > 0.0 { ray.peak * f * f * win * self.ray_w2 / (self.ray_w2 + across * across) } else { 0.0 }
+                }
+            };
+            // With an even count the second half of the rays points opposite the first: both
+            // lie on one line, so its distance is worked out once.
+            let even = self.rays.len() % 2 == 0;
+            let (first, second) = self.rays.split_at(if even { self.rays.len() / 2 } else { self.rays.len() });
+            for (i, ray) in first.iter().enumerate() {
                 let across = dy * ray.cos - dx * ray.sin;
                 let win = window(across * across, self.ray_inv_cut);
                 if win <= 0.0 {
                     continue;
                 }
                 let along = dx * ray.cos + dy * ray.sin;
-                if along <= 0.0 {
-                    k += ray.peak * behind * win;
-                } else {
-                    let f = 1.0 - along * ray.inv_len;
-                    if f > 0.0 {
-                        k += ray.peak * f * f * win * self.ray_w2 / (self.ray_w2 + across * across);
-                    }
+                k += one(ray, along, across, win);
+                if let Some(other) = second.get(i) {
+                    k += one(other, -along, across, win);
                 }
             }
         }
@@ -699,26 +711,31 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         return Ok(());
     }
     let only = p.e("output") == 1;
-    // Auto-track: the light sits on the brightest spot, and fades out below the threshold.
-    let (mut source, mut fade, mut tint) = (None, 1.0f32, [1.0f32; 3]);
+    // Auto-track: a light sits on each of the brightest spots and fades out below the threshold.
+    let mut flares: Vec<(Flare, f32)> = Vec::new();
     if p.b("track") {
-        let (mut spot, level) = brightest_spot(frame.pixels, w, h);
+        let n = p.f("trackSpots").round().clamp(1.0, 4.0) as usize;
+        let blur = p.f("trackBlur") / 100.0 * w as f64;
         let thr = (p.f("trackThreshold").clamp(0.0, 100.0) / 100.0) as f32;
-        fade = fast::clamp((level - thr) / 0.1 + 1.0, 0.0, 1.0);
-        if p.b("trackColor") {
-            tint = spot_color(frame.pixels, w, h, spot);
+        for (mut spot, level) in brightest_spots(frame.pixels, w, h, n, blur) {
+            let fade = fast::clamp((level - thr) / 0.1 + 1.0, 0.0, 1.0);
+            if fade <= 0.0 {
+                continue;
+            }
+            let tint = if p.b("trackColor") { spot_color(frame.pixels, w, h, spot) } else { [1.0; 3] };
+            spot[0] += p.f("trackShiftX") / 100.0 * w as f64;
+            spot[1] += p.f("trackShiftY") / 100.0 * h as f64;
+            flares.extend(Flare::with_source(p, w, h, time, Some(spot), tint).map(|f| (f, fade)));
         }
-        spot[0] += p.f("trackShiftX") / 100.0 * w as f64;
-        spot[1] += p.f("trackShiftY") / 100.0 * h as f64;
-        source = Some(spot);
+    } else {
+        flares.extend(Flare::new(p, w, h, time).map(|f| (f, 1.0)));
     }
-    let flare = if fade > 0.0 { Flare::with_source(p, w, h, time, source, tint) } else { None };
-    let Some(flare) = flare else {
+    if flares.is_empty() {
         if only {
             frame.pixels.fill([0.0; 4]);
         }
         return Ok(());
-    };
+    }
     let mode = if p.e("blend") == 1 {
         Blend::Screen
     } else {
@@ -727,24 +744,19 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let inv_gamma = (1.0 / p.f("gamma").max(0.1)) as f32;
     let sigma = p.f("blurFlare") / 100.0 * w as f64;
     if inv_gamma != 1.0 || sigma > 0.25 {
-        graded(frame, &flare, mode, only, fade, inv_gamma, sigma);
+        graded(frame, &flares, mode, only, inv_gamma, sigma);
         return Ok(());
     }
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         let mut line = vec![[0.0f32; 3]; w];
+        let mut spare = vec![[0.0f32; 3]; if flares.len() > 1 { w } else { 0 }];
         for (y, row) in band
             .chunks_exact_mut(w)
             .enumerate()
             .map(|(i, r)| (y0 + i, r))
         {
-            let yc = y as f32 + 0.5;
-            for (x, l) in line.iter_mut().enumerate() {
-                *l = flare.base_at(x as f32 + 0.5, yc);
-            }
-            flare.add_ghosts_row(yc, &mut line);
-            flare.tint_spot_row(yc, &mut line);
-            for (o, l) in row.iter_mut().zip(&line) {
-                let l = [l[0] * fade, l[1] * fade, l[2] * fade];
+            flare_row(&flares, y as f32 + 0.5, &mut line, &mut spare);
+            for (o, &l) in row.iter_mut().zip(&line) {
                 let light = [l[0], l[1], l[2], light_alpha(l)];
                 let under = if only { [0.0; 4] } else { *o };
                 *o = blend(under, light, mode);
@@ -754,25 +766,43 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     Ok(())
 }
 
+/// The light of every flare along the row with centre `yc`, each times its fade. `spare` is a
+/// second row, needed only with more than one flare.
+fn flare_row(flares: &[(Flare, f32)], yc: f32, line: &mut [[f32; 3]], spare: &mut [[f32; 3]]) {
+    for (n, (flare, fade)) in flares.iter().enumerate() {
+        let out: &mut [[f32; 3]] = if n == 0 { &mut *line } else { &mut *spare };
+        for (x, l) in out.iter_mut().enumerate() {
+            *l = flare.base_at(x as f32 + 0.5, yc);
+        }
+        flare.add_ghosts_row(yc, out);
+        flare.tint_spot_row(yc, out);
+        for l in out.iter_mut() {
+            *l = [l[0] * fade, l[1] * fade, l[2] * fade];
+        }
+        if n > 0 {
+            for (a, b) in line.iter_mut().zip(spare.iter()) {
+                *a = [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+            }
+        }
+    }
+}
+
 /// [`draw`]'s compositing with *Flare Gamma* and *Blur Flare*.
 #[inline(never)]
-fn graded(frame: &mut Frame, flare: &Flare, mode: Blend, only: bool, fade: f32, inv_gamma: f32, sigma: f64) {
+fn graded(frame: &mut Frame, flares: &[(Flare, f32)], mode: Blend, only: bool, inv_gamma: f32, sigma: f64) {
     let (w, h) = (frame.width, frame.height);
     let lay = |o: &mut majestic_core::Px, l: [f32; 3]| {
-        let mut l = [l[0] * fade, l[1] * fade, l[2] * fade];
+        let mut l = l;
         if inv_gamma != 1.0 {
-            l = l.map(|v| if v > 0.0 { v.powf(inv_gamma) } else { 0.0 });
+            l = l.map(|v| if v > 0.0 { fast::min(v.powf(inv_gamma), 65_504.0) } else { 0.0 });
         }
         let light = [l[0], l[1], l[2], light_alpha(l)];
         let under = if only { [0.0; 4] } else { *o };
         *o = blend(under, light, mode);
     };
     let line_at = |yc: f32, line: &mut [[f32; 3]]| {
-        for (x, l) in line.iter_mut().enumerate() {
-            *l = flare.base_at(x as f32 + 0.5, yc);
-        }
-        flare.add_ghosts_row(yc, line);
-        flare.tint_spot_row(yc, line);
+        let mut spare = vec![[0.0f32; 3]; if flares.len() > 1 { line.len() } else { 0 }];
+        flare_row(flares, yc, line, &mut spare);
     };
     if sigma > 0.25 {
         let (step, soft) = blurred(w, h, sigma, line_at);
@@ -855,42 +885,74 @@ fn spot_color(px: &[majestic_core::Px], w: usize, h: usize, spot: [f64; 2]) -> [
     if top > 0.0 && top.is_finite() { sum.map(|v| v / top) } else { [1.0; 3] }
 }
 
-/// The centre of the brightest spot of the picture (buffer pixels) and its brightness (the
-/// largest channel, averaged over 8 × 8 blocks so a lone hot pixel doesn't win), refined to the
-/// brightness-weighted centre of the blocks around it.
-pub fn brightest_spot(px: &[majestic_core::Px], w: usize, h: usize) -> ([f64; 2], f32) {
+/// The centres of the picture's `count` brightest spots (buffer pixels), brightest first, each
+/// with its brightness (the largest channel, averaged over 8 × 8 blocks so a lone hot pixel
+/// doesn't win, then over `blur` pixels), refined to the brightness-weighted centre of the
+/// blocks around it. Spots are at least an eighth of the frame diagonal apart.
+pub fn brightest_spots(px: &[majestic_core::Px], w: usize, h: usize, count: usize, blur: f64) -> Vec<([f64; 2], f32)> {
     const B: usize = 8;
-    let (bw, bh) = (w.div_ceil(B), h.div_ceil(B));
+    let (bw, bh) = (w.div_ceil(B).max(1), h.div_ceil(B).max(1));
     let mut blocks = vec![0.0f32; bw * bh];
     for (i, p) in px.iter().enumerate() {
-        let (x, y) = (i % w, i / w);
+        let (x, y) = (i % w.max(1), i / w.max(1));
         if let Some(b) = blocks.get_mut((y / B) * bw + x / B) {
             *b += fast::max(fast::max(p[0], p[1]), p[2]);
         }
     }
-    let (mut best, mut at) = (f32::MIN, 0usize);
-    for (i, b) in blocks.iter().enumerate() {
-        if *b > best {
-            best = *b;
-            at = i;
-        }
-    }
-    let (cx, cy) = ((at % bw) as isize, (at / bw) as isize);
-    let (mut sx, mut sy, mut sw) = (0.0f64, 0.0f64, 0.0f64);
-    for dy in -1..=1isize {
-        for dx in -1..=1isize {
-            let (x, y) = (cx + dx, cy + dy);
-            if x < 0 || y < 0 || x as usize >= bw || y as usize >= bh {
-                continue;
+    // A running box average, across then down.
+    let reach = if blur > 0.0 { ((blur / B as f64).round() as usize).min(bw.max(bh)) } else { 0 };
+    if reach > 0 {
+        for (step, len, lines, next) in [(1, bw, bh, bw), (bw, bh, bw, 1)] {
+            for l in 0..lines {
+                let line: Vec<f32> = (0..len).map(|i| blocks.get(l * next + i * step).copied().unwrap_or(0.0)).collect();
+                for i in 0..len {
+                    let around = line.get(i.saturating_sub(reach)..(i + reach + 1).min(len)).unwrap_or(&[]);
+                    if let Some(b) = blocks.get_mut(l * next + i * step) {
+                        *b = around.iter().sum::<f32>() / around.len().max(1) as f32;
+                    }
+                }
             }
-            let v = f64::from(blocks[y as usize * bw + x as usize]).max(0.0).powi(4);
-            sx += v * (x as f64 + 0.5);
-            sy += v * (y as f64 + 0.5);
-            sw += v;
         }
     }
-    let spot = if sw > 0.0 { [sx / sw * B as f64, sy / sw * B as f64] } else { [w as f64 / 2.0, h as f64 / 2.0] };
-    (spot.map(|v| v.min(w.max(h) as f64)), best / (B * B) as f32)
+    let apart = ((bw as f64).hypot(bh as f64) / 8.0).max(2.0);
+    let mut taken = vec![false; blocks.len()];
+    let mut spots = Vec::new();
+    for _ in 0..count {
+        let (mut best, mut at) = (f32::MIN, None);
+        for (i, (b, t)) in blocks.iter().zip(&taken).enumerate() {
+            if !t && *b > best {
+                best = *b;
+                at = Some(i);
+            }
+        }
+        // All black or all non-finite: still one spot (the threshold fades it out).
+        let at = match at {
+            Some(at) => at,
+            None if spots.is_empty() => 0,
+            None => break,
+        };
+        let (cx, cy) = ((at % bw) as isize, (at / bw) as isize);
+        let (mut sx, mut sy, mut sw) = (0.0f64, 0.0f64, 0.0f64);
+        for dy in -1..=1isize {
+            for dx in -1..=1isize {
+                let (x, y) = (cx + dx, cy + dy);
+                if x < 0 || y < 0 || x as usize >= bw || y as usize >= bh {
+                    continue;
+                }
+                let v = f64::from(blocks.get(y as usize * bw + x as usize).copied().unwrap_or(0.0)).max(0.0).powi(4);
+                sx += v * (x as f64 + 0.5);
+                sy += v * (y as f64 + 0.5);
+                sw += v;
+            }
+        }
+        let spot = if sw > 0.0 { [sx / sw * B as f64, sy / sw * B as f64] } else { [w as f64 / 2.0, h as f64 / 2.0] };
+        spots.push((spot.map(|v| v.min(w.max(h) as f64)), best / (B * B) as f32));
+        for (i, t) in taken.iter_mut().enumerate() {
+            let d = ((i % bw) as f64 - cx as f64).hypot((i / bw) as f64 - cy as f64);
+            *t |= d <= apart;
+        }
+    }
+    spots
 }
 
 #[cfg(test)]

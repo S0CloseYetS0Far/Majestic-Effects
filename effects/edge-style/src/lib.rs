@@ -32,6 +32,9 @@
 //! styles. Glass and Distort have *Distort Amount*, *Dispersion* (red and blue bent apart) and
 //! *Wrap*. *One Way* keeps only the slopes rising towards *Light Angle* in Edges in Direction.
 //!
+//! *Second Width* softens the edge image of Double Edges before its own edges are found (wider
+//! pairs of lines); *Offset Color* is added to every style but Pencil Strokes.
+//!
 //! *Mix* blends with the original; alpha is kept.
 
 #![deny(
@@ -85,7 +88,13 @@ const OWN: &[ParamDef] = &[
     slider("greenWeight", "Green Weight %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
     slider("blueWeight", "Blue Weight %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
 ];
-pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
+/// Added in 1.24.
+const MORE: &[ParamDef] = &[
+    // Double Edges: the edge image softened by this before its own edges are found.
+    slider("doubleWidth", "Second Width", 0.0, 0.0, 200.0, 0.0, 10.0, 1),
+    color("offsetColor", "Offset Color", [0.0, 0.0, 0.0, 1.0]),
+];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() + MORE.len() }>(&[OWN, FILTER, MORE]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.edgestyle",
@@ -187,7 +196,11 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     // Double Edges: the edges of the edge image, so every edge becomes two parallel lines.
     let grads = sobel_all(&l, w, h);
     let grads = if mode == 6 {
-        let edges1: Vec<f32> = par::map(w * h, |i| (grads[i][0] * grads[i][0] + grads[i][1] * grads[i][1]).sqrt());
+        let mut edges1: Vec<f32> = par::map(w * h, |i| (grads[i][0] * grads[i][0] + grads[i][1] * grads[i][1]).sqrt());
+        let second = fin(p.f("doubleWidth"), 0.0).clamp(0.0, 200.0) * s;
+        if second > 0.05 {
+            majestic_core::blur::gaussian1(&mut edges1, w, h, second, second);
+        }
         sobel_all(&edges1, w, h)
     } else {
         grads
@@ -251,9 +264,11 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (ts, tc) = (fin(p.f("turnColors"), 0.0) as f32).to_radians().sin_cos();
     let sat = (fin(p.f("saturation"), 100.0).clamp(0.0, 1000.0) / 100.0) as f32;
     let weight = ["redWeight", "greenWeight", "blueWeight"].map(|id| (fin(p.f(id), 100.0).clamp(0.0, 1000.0) / 100.0) as f32);
+    let oc = p.color("offsetColor");
+    let add = [oc[0], oc[1], oc[2]];
     let shaded = sat != 1.0 || weight != [1.0; 3];
     // Plain edges: nothing but the strength of the slope.
-    if mode == 0 && channels.is_none() && !shaded {
+    if mode == 0 && channels.is_none() && !shaded && add == [0.0; 3] {
         par::each(frame.pixels, |i, px| {
             let g = grads[i];
             let v = (((g[0] * g[0] + g[1] * g[1]).sqrt() - thr).max(0.0) * strength).min(1.0);
@@ -344,6 +359,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             } else {
                 out
             };
+            let out = if add == [0.0; 3] { out } else { [0, 1, 2].map(|k| (out[k] + add[k]).max(0.0)) };
             let al = px[3];
             for k in 0..3 {
                 px[k] = (before[k] + (out[k] - before[k]) * mix) * al;

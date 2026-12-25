@@ -51,7 +51,7 @@ use majestic_core::color::LUMA_709;
 use majestic_core::fast::sin_turns;
 use majestic_core::noise::{Gradient, hash2, hash32, unit};
 use majestic_core::par;
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, point, popup, slider};
 use majestic_core::sample::{Edge, Padded, Wrap};
 use majestic_core::transition::{PROGRESS, keep, progress, threshold};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px};
@@ -98,6 +98,13 @@ pub const PARAMS: &[ParamDef] = &[
     slider("sortLength", "Sort Max Length (0 = all)", 0.0, 0.0, 10_000.0, 0.0, 800.0, 0),
     slider("sortInner", "Sort Inner Radius %", 0.0, 0.0, 500.0, 0.0, 100.0, 1),
     slider("sortSweep", "Sort Degrees", 360.0, 0.0, 360.0, 0.0, 360.0, 0),
+    // Added in 1.24.
+    slider("damageShift", "Damage Shift Amount %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    checkbox("damageInvert", "Damage Invert", true),
+    checkbox("damagePixelate", "Damage Pixelate", true),
+    checkbox("damageSplit", "Damage Color Split", true),
+    checkbox("damageNoise", "Damage Noise Flare", true),
+    slider("damageFlow", "Damage Flow %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -340,7 +347,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         0.0
                     };
                     for c in 0..3 {
-                        let v = (px[c] / a).max(0.0).powf(gamma) * dip * warm[c] + n;
+                        let v = majestic_core::fast::min((px[c] / a).max(0.0).powf(gamma), 65_504.0) * dip * warm[c] + n;
                         px[c] = v.max(0.0) * a;
                     }
                     *px = px.map(|v| v * (1.0 - pr));
@@ -474,8 +481,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     ];
                     let smear = num("shakeBlur", 0.0, 0.0, 400.0) / 100.0;
                     let split = num("shakeSplit", 0.0, 0.0, 400.0) / 100.0;
-                    let taps = if smear > 0.0 { ((shake[0].hypot(shake[1]) * smear / 2.0) as usize + 2).min(16) } else { 1 };
+                    // (Colours apart read three times as much: fewer steps in a plug-in, to stay in its budget.)
+                    let most = if cfg!(target_arch = "wasm32") && split > 0.0 { 12 } else { 16 };
+                    let taps = if smear > 0.0 { ((shake[0].hypot(shake[1]) * smear / 2.0) as usize + 2).min(most) } else { 1 };
                     let extras = num("damageExtras", 50.0, 0.0, 100.0) / 100.0;
+                    let jump = num("damageShift", 100.0, 0.0, 1000.0) / 100.0;
+                    let flow = num("damageFlow", 0.0, 0.0, 100.0) / 100.0;
+                    // Which extra glitches are on, in the order they are picked.
+                    let kinds = ["damageInvert", "damagePixelate", "damageSplit", "damageNoise"].map(|id| p.b(id));
                     let (wsn, wcs) = (fin(p.f("angle"), 0.0) + fin(p.f("waveDisplace"), 90.0) % 360.0 - 90.0).to_radians().sin_cos();
                     let wave = [wcs as f32, wsn as f32];
                     let vortex_rotate = e * (fin(p.f("vortexRotate"), 0.0) % 36000.0 / 360.0) as f32;
@@ -596,12 +609,17 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                                         *px = at(x, y);
                                         continue;
                                     }
-                                    let (mut qx, mut qy) = (x + (unit(hash32(hh)) - 0.5) * 4.0 * bw, y + (unit(hash32(hh ^ 7)) - 0.5) * bh);
+                                    if flow > 0.0 && unit(hash32(hh ^ 0xf10)) < flow {
+                                        // Flow: the block drawn out from its left edge.
+                                        *px = at(x - (x - gx * bw * 2.0) * 0.9 * jump, y);
+                                        continue;
+                                    }
+                                    let (mut qx, mut qy) = (x + (unit(hash32(hh)) - 0.5) * 4.0 * bw * jump, y + (unit(hash32(hh ^ 7)) - 0.5) * bh * jump);
                                     let glitch = hash32(hh ^ 99);
-                                    if unit(glitch) >= extras {
+                                    let kind = glitch % 4;
+                                    if unit(glitch) >= extras || !kinds[kind as usize] {
                                         [qx, qy]
                                     } else {
-                                        let kind = glitch % 4;
                                         if kind == 1 {
                                             let step = (bh / 3.0).max(2.0);
                                             (qx, qy) = (((qx / step).floor() + 0.5) * step, ((qy / step).floor() + 0.5) * step);

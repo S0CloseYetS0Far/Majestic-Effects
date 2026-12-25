@@ -26,8 +26,9 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_LensWarp");
     assert_eq!(v["category"], "Majestic VFX");
-    // 14 values up to 1.20.0, the ten adjustments and fifteen shape and wave controls.
-    assert_eq!(flat_len(PARAMS), 14 + 10 + 15);
+    // 14 values up to 1.20.0, the ten adjustments and fifteen shape and wave controls, then
+    // six of 1.24.
+    assert_eq!(flat_len(PARAMS), 14 + 10 + 15 + 6);
 }
 
 #[test]
@@ -190,4 +191,42 @@ fn displace_angle_turns_the_push_and_the_puddle_grid_matches_every_pixel() {
         .sum::<f32>()
         / (56.0 * 56.0);
     assert!(off < 0.004, "{off}");
+}
+
+#[test]
+fn soft_radii_soft_polar_edges_and_vertical_edges() {
+    let at = [170.0, 50.0];
+    for mode in [5.0, 8.0] {
+        let go = |set: &[(&str, &[f64])]| {
+            let base: &[(&str, &[f64])] = &[("mode", &[mode]), ("radius", &[80.0]), ("height", &[10.0]), ("wavelength", &[40.0])];
+            warp(&[base, set].concat(), 0.3)
+        };
+        let moved = |w: &Warp| (0..200).map(|x| dist(w.source([x as f32, 50.0]), [x as f32, 50.0])).sum::<f32>();
+        let soft = go(&[("outerSoft", &[200.0]), ("innerSoft", &[200.0])]);
+        assert!(moved(&soft) != moved(&go(&[])), "{mode}");
+        assert_eq!(go(&[("outerSoft", &[0.0])]).source(at), go(&[]).source(at));
+    }
+    let mut img = Image::new(100, 100);
+    img.data.iter_mut().enumerate().for_each(|(i, p)| *p = [(i % 100) as f32 / 100.0, (i / 100) as f32 / 100.0, 0.5, 1.0]);
+    let polar: &[(&str, &[f64])] = &[("mode", &[3.0]), ("amount", &[100.0])];
+    let go = |set: &[(&str, &[f64])]| run(&img, &[polar, set].concat());
+    let plain = go(&[]);
+    // The seam is straight down from the centre: a hard step in red without softening.
+    let step = |o: &Image| (o.data[80 * 100 + 49][0] - o.data[80 * 100 + 50][0]).abs();
+    assert!(step(&plain) > 0.5 && step(&go(&[("polarSoftSeam", &[10.0])])) < 0.1);
+    for id in ["polarSoftOuter", "polarSoftInner"] {
+        let soft = go(&[(id, &[50.0])]);
+        assert!(soft.data.iter().zip(&plain.data).all(|(a, b)| a[3] <= b[3] + 1e-5), "{id}");
+        assert!(soft.data.iter().any(|p| p[3] < 0.5), "{id}");
+    }
+    // Vertical edges: a shifted picture, transparent above and mirrored to the side.
+    let shift: &[(&str, &[f64])] = &[("amount", &[0.0]), ("picShiftX", &[30.0]), ("picShiftY", &[30.0])];
+    let both = run(&img, shift);
+    assert_eq!(run(&img, &[shift, &[("edgesY", &[4.0])]].concat()), both, "the same as Edges");
+    let o = run(&img, &[shift, &[("edgesY", &[1.0])]].concat());
+    assert!(o.data[10 * 100 + 60][3] == 0.0 && o.data[60 * 100 + 10][3] == 1.0);
+    let hostile: &[(&str, &[f64])] = &[("edgesY", &[1e300]), ("polarSoftSeam", &[f64::NAN]), ("outerSoft", &[1e300]), ("mode", &[3.0])];
+    for (w, h) in [(0, 0), (1, 1), (3, 2)] {
+        run(&Image::new(w, h), hostile);
+    }
 }

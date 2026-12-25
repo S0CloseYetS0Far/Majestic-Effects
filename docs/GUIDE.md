@@ -356,6 +356,9 @@ triggers (Edge Brightness, Size, Zone, Falloff, Shift Out, Stays Outside), centr
 Brightness, Size, Radius, Falloff), Track Shift X/Y, Track Color. Saturation, hue and atmosphere
 come from the shared light controls.
 
+**Added in 1.24:** Track Spots (a flare on each of up to 4 brightest spots), Track Blur % (softens
+the picture before looking for spots, so small glints are passed over).
+
 ### M_SpeedBlur
 
 | Parameter | Default | |
@@ -376,6 +379,8 @@ come from the shared light controls.
 shutter is open.
 
 **Added in 1.23:** Output Black And White.
+
+**Added in 1.24:** Vertical Edges (Same As Edges / Transparent / Repeat / Tile / Reflect).
 
 ### M_NoiseWarp
 
@@ -398,6 +403,8 @@ Zoom/Rotate/Shift, Edges Tile/Reflect, Size X, Flow Speed X/Y, Second Size (Doub
 
 **Added in 1.23:** Smear Center, Smear Brightness, Smear White Balance, Second Complexity and Second
 Seed (Double Bubble).
+
+**Added in 1.24:** Vertical Edges ("Same as Edges" by default; also for Color Smear).
 
 ### M_ChromaSplit
 
@@ -507,6 +514,9 @@ keeping its transparency.
 
 **Added in 1.23:** Bubble Profile, Octave Scale, Middle Color 2 and 3.
 
+**Added in 1.24:** Random Cell Size % (cells and bubbles of different sizes in Cells, Cracks,
+Bubbles).
+
 ### M_ColorTweak
 
 The everyday colour adjustments in one place, applied in this order: **Channels** (reorder R,
@@ -562,6 +572,9 @@ squares, hexagons or circles, where each cell is a small lens showing the pictur
 **Added in 1.22:** Cell Rel Height %, Grid Angle, Edge Softness %, Smooth Colors, Lens Turn, View
 Distance, Wrap, Circle Size %. Not on Roman Tile: rel height / grid angle.
 
+**Added in 1.24:** Circle Overlap for circles larger than 100 %
+(Clipped/Average/Screen/Max/Min/Multiply), Tile Shape Hexagon for Roman Tile.
+
 ### M_EdgeStyle
 
 Finds the edges of the brightness (Sobel, after a soft blur of **Width** px) and draws with
@@ -574,6 +587,8 @@ the same way) or **Sketch** (dark lines on white). **Strength %** sets how stron
 Seed.
 
 **Added in 1.23:** Edge Saturation %, Red/Green/Blue Weight %.
+
+**Added in 1.24:** Second Width (Double Edges), Offset Color (all styles but Pencil Strokes).
 
 ### M_Kaleido
 
@@ -602,6 +617,9 @@ Tile/Reflect.
 
 **Added in 1.23:** Wave Displace Angle and Wave 2 Displace Angle.
 
+**Added in 1.24:** Inner / Outer Softness (fade widths of Ripples and Puddle; 0 = built in), Polar
+Soften Outer Edge / Inner Edge / Seam %, Vertical Edges ("Same as Edges" by default).
+
 ### M_Shake
 
 Camera shake from smooth random curves over time: **Amplitude** (px), **Rotation** (degrees),
@@ -617,6 +635,9 @@ Motion Blur + Length, Color Separation, Edges now also Mirror / Tile.
 **Added in 1.23:** Horizontal/Vertical Frequency, wave frequency per axis and horizontal wave phase,
 Twitchy Stillness and Burst Frequency, Drift, Center Bias, Z Distance, Red/Green/Blue amount and
 time offset, Color Randomness + Frequency.
+
+**Added in 1.24:** Wave: Rotation / Zoom Frequency %, Wave Phase (rotation) / (zoom), Vertical
+Edges.
 
 ### M_Blur
 
@@ -634,6 +655,9 @@ it acts on the soft layer, as before).
 **Added in 1.23:** Alpha Size, Scale Red/Green/Blue/Alpha % (Channels), Scale Color/Brightness %
 (Chroma Only), Output Black And White.
 
+**Added in 1.24:** Shift Red/Green/Blue X and Y (move each colour on its own, Channels style),
+Offset Red/Green/Blue/Alpha % (lift or lower that channel's darks).
+
 ### M_Sharpen
 
 **Unsharp Mask** (*Amount* of the detail lost to a blur of *Radius* is added back; *Threshold*
@@ -645,6 +669,9 @@ as relief on grey).
 **Added in 1.22:** Tiny/Small/Medium/Large Details %, Sharpen Brightness/Color/Red/Green/Blue %,
 Median Size "Radius" with Median Radius + Height %, Median By (Brightness/Each Channel), Band Color,
 Band Level %.
+
+**Added in 1.24:** Median Red/Green/Blue/Alpha % (window per channel, Median By Each Channel), style
+Grain Remove with Grain Smooth, Smooth Brightness/Color %, Edge Width/Scale/Threshold, Grain Show.
 
 ### M_Glint
 
@@ -678,6 +705,8 @@ colour, Aura Brightness, coloured Darks and dark halo (colour, width, Protect Li
 Height/Drift/Jumps, Halation spread/inside/edge band, After Glow colour and width, Vertical Streaks,
 Glow From Edges, Light Texture.
 
+**Added in 1.24:** Glow From Edges: Edge Smooth, Edge Thin %.
+
 ### M_PrismLens
 
 The picture (or, with **Threshold**, only its bright parts) reflected, mirrored, inside facets of a
@@ -696,6 +725,9 @@ Source Wrap, Glow (+ width, threshold), three-point colour Gradient.
 Reflection Saturation and Hue, and Combine *Composite* (the facets lie over the picture like glass;
 the default).
 
+**Added in 1.24:** Spacing Bias % (bunches copies to one end), Chromatic Steps (3 to 16 colour
+steps), Floating Lights + Brightness, Size, Drift X/Y (soft lights drifting over the reflections).
+
 ### M_FilmDamage
 
 Old film, new damage on every frame: **Scratches** (vertical lines that stay put for a few
@@ -712,6 +744,9 @@ Color, In Darks, In Brights. Flicker Rate / Wave / Wave Frequency / Color; Softn
 **Added in 1.23:** Scratch Taper, Light Scratch Length, Stain Second Color + %, Weave Speed, Frame
 Border (black bar in the gate), Vignette Height, Grain Red/Green/Blue, Grain Stays, Gamma, Glow
 (Width, Threshold, Color).
+
+**Added in 1.24:** Damage Steps (3:2 Pulldown, 18 or 12 pictures per second; holds the whole
+damage), Pulldown Phase (0-4).
 
 ### M_VideoDamage
 
@@ -730,6 +765,8 @@ Darken, Bright Noise + Threshold, Flow Amount; Noise Size, Tint, Vignette; VHS B
 Streak Opacity; TV Negative Ghosts; Scan Lines line/gap colors, noise, brightness, gamma; JPEG
 damage for brightness/color and how long errors stay.
 
+**Added in 1.24:** TV: Fish Eye % (bulges or pinches the TV picture; corners stay).
+
 ### M_PixelSort
 
 Glitch-art sorting: along rows or columns (*Direction*), the runs of pixels whose brightness is
@@ -742,6 +779,8 @@ Average, Minimum, Maximum.
 
 **Added in 1.23:** Vary Start % (Radial and Circular).
 
+**Added in 1.24:** Ray Thickness (Radial and Circular), Ray Length % (Radial).
+
 ### M_PaintStyle
 
 **Oil** (the Kuwahara filter: smooth strokes, sharp edges; **Radius**), **Cartoon** (smoothed
@@ -753,6 +792,9 @@ that swell with darkness). Lines are in **Ink Color** on **Paper Color**.
 Outline Strength %, Band Phase/Softness %, three Hatch levels, Line Weight %, Line Shift, Etch Wave
 %/Length, Source Color %, Source Paper %, Ink Outlines %, Tint Darks/Lights.
 
+**Added in 1.24:** Etch Warp and Etch Warp Smooth, Dab Shape (Round/Square/Diamond/Dash), Dab Angle,
+Dab Vary Angle %, Dab Vary Size %.
+
 ### M_Scramble
 
 **Diffuse** (each pixel from a random one within **Amount** px: frosted glass), **Tile
@@ -763,6 +805,8 @@ strips slid opposite ways). **Shuffle Speed** reshuffles over time.
 Widths, Order, Progress, Motion Blur; Edges (repeat, transparent, tile, mirror).
 
 **Added in 1.23:** tile swap distance across/down, tile Z Distance, strip Shift, strip Slow Start.
+
+**Added in 1.24:** Tiles: Rotate Swap Direction (turns where each swapped tile is taken from).
 
 ### M_VintageColor
 
@@ -791,6 +835,10 @@ Brightness %, Offset Darks %, Saturation %, Hue Shift, Glow % and Glow Width, Ba
 
 **Added in 1.23:** Middle Color 2 and 3, Moire Ring Offset X / Y.
 
+**Added in 1.24:** Edge Softness Red / Green / Blue % (edge softness per colour in Spots, Tiles,
+Neurons), Glow Width Red / Green / Blue % (glow spread per colour, every texture), Weave Horizontal
+/ Vertical Octaves (finer fibres along each thread direction).
+
 ### M_CloudsFX
 
 Fractal clouds as **Multi Color** (four colours), **Perspective** (a cloudy sky receding to a
@@ -803,6 +851,9 @@ Speed, Vortex Inner Radius %, Perspective Distance %, Brightness %, Offset Darks
 Hue Shift, Background Brightness %; Composite gains Add and Difference.
 
 **Added in 1.23:** Color 5 (switch), Perspective Swing, Perspective Lens Width %.
+
+**Added in 1.24:** Boil Amount % (churning fine billows added to the clouds), Boil Speed (how fast
+they churn, apart from Evolution Speed).
 
 ### M_Aurora
 
@@ -828,6 +879,8 @@ Height**). Animate Radius for a rack focus.
 
 **Added in 1.23:** Output Black And White.
 
+**Added in 1.24:** Defocus Tint (colours the defocused picture).
+
 ### M_EdgeBlur
 
 **Edge-Aware Blur** (the guided filter: flat areas and skin smoothed, edges kept; **Edge
@@ -839,6 +892,9 @@ Threshold / Strength / Width (Edge Blur), Smooth Luma / Chroma %, Show: Matte.
 
 **Added in 1.23:** Use Alpha Edges (Edge Blur), Reduce Shine / Shine Threshold, Soften Shadows /
 Shadow Threshold (Skin Smooth).
+
+**Added in 1.24:** Grow Edges (widens or shrinks the matte of Edge Blur and Skin Smooth), Soften
+Matte, Skin Tint.
 
 ### M_WarpTools
 
@@ -854,6 +910,10 @@ and Depth, warp "Echo Repeat" (stepped copies with exposure bias).
 **Added in 1.23:** Swivel and Tilt (Transform), Spiral Strands and Zoom % (Infinite Zoom), Stretch
 Smooth, Echo Center, Echo Amount.
 
+**Added in 1.24:** Strip Count (0 = by Strip Size), Strip Size Vary %, Strip Slow Fade % (slow
+strips fade), Stretch Border Width % (leaves out the source's side borders), Stretch Shift % (moves
+the evenly scaled middle), Vertical Wrap.
+
 ### M_Zebra
 
 Monitor checks: **Zebra** stripes over areas brighter than **Level** (or in a **Color**),
@@ -866,6 +926,8 @@ Channel %, Min/Max Luma %, Low Color, Scale Chroma/Luma %, Mix With Source %. Ba
 below-limit pixels (negative values by default) in Low Color (blue).
 
 **Added in 1.23:** Red/Green/Blue Phase (Color Contour Stripes).
+
+**Added in 1.24:** Output Matte, Stripe Saturation % (contour styles).
 
 ### M_Lighting
 
@@ -912,6 +974,9 @@ Blur/Focus Depth/Depth Of Field, Combine modes; Static: Mono Noise, Color Noise,
 
 **Added in 1.23:** Vary Turbulence, Flicker Octaves.
 
+**Added in 1.24:** Perspective % (near motes sit farther from the middle; with Depth Drift they
+stream past the camera).
+
 ### M_MuzzleFlash
 
 A muzzle flash at **Position** firing along **Angle**: hot core, main flame and **Prongs** side
@@ -933,6 +998,8 @@ Multiply, Add, Screen, Difference, Overlay. Sides / Points now goes up to 500.
 
 **Added in 1.23:** Rotate Before Stretch.
 
+**Added in 1.24:** Background Brightness % (the layer under the shape).
+
 ### M_Grunge
 
 Stains, speckles, scratches and dirty edges in a **Dirt Color**, still or new every frame.
@@ -942,6 +1009,9 @@ Stains, speckles, scratches and dirty edges in a **Dirt Color**, still or new ev
 
 **Added in 1.23:** 11 more Combine modes, Emboss Light Angle, Background Brightness, Edge Width,
 Invert Edges, Stain Opacity, Shake Across/Down, Blink Together.
+
+**Added in 1.24:** Edge Frame Height %, Edge Frame Shift X / Y (shape and place of the frame the
+edge dirt follows), Blur Dirt Across % / Down %.
 
 ### M_LaserBeam
 
@@ -992,6 +1062,8 @@ nearest solid pixels. **Output**: the layer with the new matte, or the matte alo
 **Added in 1.23:** Noise Octaves, Width Across, Shift, Noise Stays, Post Blur Shape (Gaussian /
 Triangle / Box).
 
+**Added in 1.24:** Output "Layer, Color Unmultiplied" (colour at full strength under the new matte).
+
 ### M_Lightning
 
 An electric bolt from **Start** to **End**: jagged at every scale (**Detail**, **Wiggle** %),
@@ -1004,6 +1076,9 @@ Motion, Glow Color Gradient with Glow End Color, Glow Width Red/Green/Blue.
 
 **Added in 1.23:** two Bend Points, Core Brightness/Blur, Branch Tint, Branches Only, Secondary
 Bolts (count, width, length, tint), Vary Width, Bolt Noise, Loop Speed, Glow Spread, After Glow.
+
+**Added in 1.24:** Vary Bolt Hue %, Vary Branch Hue %, Swivel, Tilt (bolts turned in space, in
+perspective).
 
 ### M_Sparkles
 
@@ -1027,6 +1102,8 @@ Swing and Perspective Distance %; Output gains Exclusion.
 
 **Added in 1.23:** Boxes Across / Boxes Down (0 = use Spacing).
 
+**Added in 1.24:** Background Brightness % (dims or lifts the layer under the grid).
+
 ### M_LightLeak
 
 Soft blooms of coloured light (**Color 1/2/3**) drifting in from the frame edges at **Drift
@@ -1038,6 +1115,9 @@ Flicker Speed, Random Motion (+ speed), Shift, Glow (+ width, threshold).
 
 **Added in 1.23:** Color 1/2/3 Blob Size, Brightness and Speed (brightness 0 switches that group
 off), Noise Height.
+
+**Added in 1.24:** Color 1/2/3 Blob Angle and Blob Shift (turn and move each colour group on its
+own).
 
 ### M_DropShadow
 
@@ -1073,6 +1153,9 @@ Pixelate Wipe Width %. Vortex now follows Amount.
 Inner/Outer Radius, Shake Zoom and Tilt, Sort By red/green/blue/darkest/brightest channel, Sort Max
 Length, Sort Inner Radius, Sort Degrees.
 
+**Added in 1.24:** Damage Shift Amount, Damage Invert / Pixelate / Color Split / Noise Flare
+switches, Damage Flow % (blocks drawn out sideways).
+
 ### M_WipeShapes
 
 Patterned wipes: **Wedge**, **Double Wedge**, **Four Wedges**, **Rings**, **Dots**, **Cells**,
@@ -1086,6 +1169,9 @@ grid and field patterns.
 **Added in 1.23:** Edge Hardness, glow width per colour, Glow Noise and speed, Pattern Shift X/Y,
 Noise Detail, Ring Bulge, Radial Gradient, Moire Spread.
 
+**Added in 1.24:** Moire A/B Frequency, Width, Rotate (rotate shows when Width is not 100); Weave
+Speed Across / Down.
+
 ### M_SwishPan
 
 A whip pan: the layer slides off along **Direction** (**Distance** % of the frame) with motion
@@ -1096,6 +1182,8 @@ Linear.
 Angle, Brightness %.
 
 **Added in 1.23:** Red/Green/Blue Blur, Offset Darks.
+
+**Added in 1.24:** Blur Bias % (streak behind or ahead of the moving picture).
 
 ### M_LightDissolve
 
@@ -1115,6 +1203,9 @@ Burn: Burn Color and Edge Width.
 Flash Gamma, Vary Flash Size, Flash Afterglow, Bolt Ends with Start/End points and Vary End Point,
 Bolt Width, Bolt Glow Width, Leak Flicker (+ speed), Flare Hotspot/Rays/Rings/Ring Size.
 
+**Added in 1.24:** Glow style: After Glow %, After Glow Width %, After Glow Color, After Glow
+Stretch X/Y % (a second, wider glow under the first).
+
 ### M_MotionTransition
 
 **Card Flip** (turns in perspective until edge-on), **Film Roll** (slips out of the gate),
@@ -1132,6 +1223,9 @@ ghost.
 **Added in 1.23:** Brightness, Mid Brightness, Swing Scale/Shear, Zoom Lens Distortion, Camera Shake
 Rate, Boost Threshold, Darken Darks, card drop shadow, film glow/flicker/shake, Strip Stagger/Shift,
 TV Bars/Color Stripes/Jitter.
+
+**Added in 1.24:** Style "Floating Strips" (rectangles of the picture float off at their own
+depths), Floating Strips: Count and Depth.
 
 ### M_ShapeReveal
 
@@ -1151,6 +1245,9 @@ edge line Opacity / Softness / Shift, Edge Glow %, Glow Width, Glow Color.
 
 **Added in 1.23:** glow width per colour, Glow Noise and speed, Rectangle Angle, Checker Style (Grow
 Squares).
+
+**Added in 1.24:** Clock Wedge Opening % (a second hand opens the other way), Diffuse Picture
+(scatters the picture near the edge).
 
 ### M_NoiseReveal
 
@@ -1199,6 +1296,9 @@ loses the same share of its area for every percent of progress.
 **Added in 1.23:** Tile Motion "Scramble"; Tile Shape hexagons/triangles/diamonds/stars that open as
 growing holes (Shape Angle, Softness, Border Width and Color).
 
+**Added in 1.24:** Shape Glow %, Shape Glow Width, Shape Glow Color (hexagon/triangle/diamond/star
+shapes only, like the border).
+
 ### M_BlowoutFade
 
 | Parameter | Default | |
@@ -1217,6 +1317,8 @@ growing holes (Shape Angle, Softness, Border Width and Color).
 Height, Highlight Threshold, Defocus Brightness.
 
 **Added in 1.23:** Lens Noise, Noise Frequency (on the out-of-focus part).
+
+**Added in 1.24:** Iris Roundness %, Iris Rim Brightness %, Noise Seed.
 
 ### Time effects
 
@@ -1258,6 +1360,9 @@ a 4K frame costs about what a 1080p one did for the tracking and blur.
 
 **Added in 1.23:** Scale Lights %, Offset Darks %, Result Saturation %.
 
+**Added in 1.24:** Edges options Tile and Reflect (streaks up to half a frame), Output Black And
+White.
+
 ### M_FlowRetime
 
 Plays the layer slower, faster or backwards and makes the missing in-between frames. **Native
@@ -1289,6 +1394,8 @@ viewer to Half resolution.
 
 **Added in 1.23:** Emphasize Edges (0 = as before).
 
+**Added in 1.24:** View "Motion Vectors" (measured motion drawn as lines), Vector View Scale %.
+
 ### M_TimeTools
 
 **Native helper only** (it reads other frames). On footage or a precomp:
@@ -1307,6 +1414,9 @@ viewer to Half resolution.
 Brightness, blends Screen/In Front/Minimum; Freeze "Hold Frames" (stepped frame rate); Time Displace
 Black/White Shift, from first frame, interpolation, "Slices" (direction, count, offset); Mosh Vary
 Interval and Block Height.
+
+**Added in 1.24:** Split Opacity (all frames / current frame / opaque), Split Clamp Color % (colour
+no stronger than the opacity).
 
 ### M_Deflicker
 
@@ -1373,6 +1483,8 @@ Darks %, Saturation %, Hue Shift for A, B and the Result; A Blur and B Blur.
 
 **Added in 1.23:** Rack Blur Shape (soft, or a round or 3 to 7 sided aperture).
 
+**Added in 1.24:** Kernel Width %, Kernel Height %, Convolve Brightness %.
+
 ### M_MoCurves
 
 **Native helper only.** Keyframe **Scale**, **Rotation** and **Shift** about **Center**: the
@@ -1412,6 +1524,9 @@ each pixel's blur: depth-scaled convolution).
 **Added in 1.22:** Near/Far Size %, Near/Far Fog %, Rel Height %, Roundness %, Glow Color, Depth
 From (Brightness/Alpha).
 
+**Added in 1.24:** Glow Width Near/Far %, Glow Color Near/Far, Bokeh Cat's Eye %, Bokeh Lens Noise %
+(Disc, Polygon and Kernel Layer shapes).
+
 ### M_NightSky
 
 The sky from **Latitude** / **Longitude** at a date and time (**Year**, **Month**, **Day**,
@@ -1447,6 +1562,8 @@ the layer whips off that way, further for faster moves with **Match Speed** (**D
 **Added in 1.22:** all the SwishPan additions plus Rotate, Scale and Angle Offset.
 
 **Added in 1.23:** Red/Green/Blue Blur, Offset Darks.
+
+**Added in 1.24:** Blur Bias %.
 
 ### M_LutStack
 
@@ -1573,6 +1690,9 @@ The maths of every tool is written at the top of `effects/looks/src/lib.rs`.
 **Added in 1.22:** Halation: Combine (Add, Screen, Halation Only).
 
 **Added in 1.23:** a Tint tool (Grade stage) and Halation Color Spread.
+
+**Added in 1.24:** Skin Soften: Reduce Shine, Shine Saturation, Shine Threshold, Soften Shadows,
+Shadow Threshold; Halation: Inside Softness, Edge Band Width, Edge Band Falloff.
 
 ## Similar effects
 
@@ -1923,12 +2043,14 @@ The package holds the plug-ins, the helper, the presets, the M_EaseGraph panel
 * `tools/bench_effectcraft.py standard|fast` times the effects inside EffectCraft itself
   (`MAJESTIC_HELPER` picks another helper program to time). `effectcraft-helper-majestic.exe
   --check` prints a checksum of every effect at its defaults and at each option: save the list
-  before a speed-up and compare it after, to see that no picture changed. Optical flow
+  before a speed-up and compare it after, to see that no picture changed (`--check M_Glint
+  folder` also saves that effect's pictures there). Optical flow
   (M_FlowMotionBlur, M_FlowRetime, one M_TimeTools mode) varies slightly with the split.
 * To look for crashes, hangs and broken pixels: `effectcraft-helper-majestic.exe --stress 2000`
   renders every effect with random and extreme settings (add effect names to test only those), and
   `--worst 90` lists the settings that take more than 90 ms at 1080p. `tools/bench` with
-  `--sweep <plugin.wasm>` checks each setting's end against EffectCraft's time and memory limits.
+  `--sweep <plugin.wasm>` checks each setting's end against EffectCraft's time and memory limits,
+  and with `--mix 250 <plugin.wasm>` that many random combinations of settings.
 
 ## Licence
 

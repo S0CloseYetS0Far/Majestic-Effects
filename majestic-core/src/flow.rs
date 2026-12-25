@@ -732,7 +732,7 @@ pub fn path_blur(
     edge: Edge,
 ) -> Vec<Px> {
     let (w, h) = (img.width, img.height);
-    let mut out = img.data.clone();
+    let mut out = par::to_vec(&img.data);
     if shutter <= 0.0 || w == 0 || h == 0 || ahead.d.len() != w * h || behind.d.len() != w * h {
         return out;
     }
@@ -743,42 +743,34 @@ pub fn path_blur(
     // as the same streak has at 1080p (2 px apart at 4K), so a 4K frame isn't sampled 2 × 2
     // times as densely for the same look.
     let spacing = ((w * h) as f32 / BLUR_SPACING_PIXELS).sqrt().max(1.0);
-    par::rows(&mut out, w, |y0, band| {
-        for (y, row) in band
-            .chunks_exact_mut(w)
-            .enumerate()
-            .map(|(i, r)| (y0 + i, r))
-        {
-            for (x, o) in row.iter_mut().enumerate() {
-                let i = y * w + x;
-                let (fa, fb) = (
-                    ahead.d.get(i).copied().unwrap_or([0.0; 2]),
-                    behind.d.get(i).copied().unwrap_or([0.0; 2]),
-                );
-                let len = half
-                    * ((fa[0] * fa[0] + fa[1] * fa[1]).sqrt()
-                        + (fb[0] * fb[0] + fb[1] * fb[1]).sqrt());
-                if len < 0.25 {
-                    continue;
-                }
-                let n = ((len / spacing).ceil() as usize).clamp(2, max);
-                let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
-                let mut acc = [0.0f32; 4];
-                for k in 0..n {
-                    // τ in (−s/2, s/2), evenly spaced; the half after the centre follows the
-                    // motion ahead, the half before it the motion behind.
-                    let tau = shutter * ((k as f32 + 0.5) / n as f32 - 0.5);
-                    let v = if tau >= 0.0 { fa } else { fb };
-                    let t = tau.abs();
-                    let p = src.at(cx - t * v[0], cy - t * v[1]);
-                    for c in 0..4 {
-                        acc[c] += p[c];
-                    }
-                }
-                let inv = 1.0 / n as f32;
-                *o = [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
+    par::tiles(&mut out, w, |x, y, o| {
+        let i = y * w + x;
+        let (fa, fb) = (
+            ahead.d.get(i).copied().unwrap_or([0.0; 2]),
+            behind.d.get(i).copied().unwrap_or([0.0; 2]),
+        );
+        let len = half * ((fa[0] * fa[0] + fa[1] * fa[1]).sqrt() + (fb[0] * fb[0] + fb[1] * fb[1]).sqrt());
+        if len < 0.25 {
+            return;
+        }
+        let n = ((len / spacing).ceil() as usize).clamp(2, max);
+        let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+        // Both ends inside the frame: every sample is.
+        let inside = src.inside(cx - half * fa[0], cy - half * fa[1]) && src.inside(cx - half * fb[0], cy - half * fb[1]);
+        let mut acc = [0.0f32; 4];
+        for k in 0..n {
+            // τ in (−s/2, s/2), evenly spaced; the half after the centre follows the
+            // motion ahead, the half before it the motion behind.
+            let tau = shutter * ((k as f32 + 0.5) / n as f32 - 0.5);
+            let v = if tau >= 0.0 { fa } else { fb };
+            let t = tau.abs();
+            let (px, py) = (cx - t * v[0], cy - t * v[1]);
+            let p = if inside { src.at_inside(px, py) } else { src.at(px, py) };
+            for c in 0..4 {
+                acc[c] += p[c];
             }
         }
+        *o = acc.map(|v| v * (1.0 / n as f32));
     });
     out
 }

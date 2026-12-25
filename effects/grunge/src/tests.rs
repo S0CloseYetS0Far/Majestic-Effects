@@ -20,7 +20,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Grunge");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 6 + 4 + 2 + 11 + 4 + 8);
+    assert_eq!(flat_len(PARAMS), 6 + 4 + 2 + 11 + 4 + 8 + 5);
 }
 
 #[test]
@@ -99,4 +99,16 @@ fn later_combines_edges_background_emboss_angle_shake_and_blink() {
     assert_eq!(go(&[shaking[0], ("shakeX", &[0.0]), ("shakeY", &[0.0])]), base);
     let blinking: &[(&str, &[f64])] = &[("blink", &[100.0])];
     assert_ne!(go(&[blinking[0], ("blinkTogether", &[0.0])]), go(blinking));
+}
+
+#[test]
+fn edge_frame_and_blur_directions() {
+    let go = |set: &[(&str, &[f64])]| run(&white(), &[&[("edges", &[100.0][..]), ("stains", &[0.0]), ("speckles", &[0.0]), ("scratches", &[0.0])][..], set].concat(), 0.0);
+    for (id, v) in [("edgeHeight", 50.0), ("edgeShiftX", 30.0), ("edgeShiftY", 20.0)] {
+        assert_ne!(go(&[]), go(&[(id, &[v])]), "{id}");
+    }
+    let soft = |extra: &[(&str, &[f64])]| go(&[&[("blurDirt", &[6.0][..])][..], extra].concat());
+    assert_eq!(soft(&[]), soft(&[("blurAcross", &[100.0]), ("blurDown", &[100.0])]));
+    assert_ne!(soft(&[]), soft(&[("blurAcross", &[0.0])]));
+    assert_ne!(soft(&[]), soft(&[("blurDown", &[0.0])]));
 }

@@ -16,6 +16,9 @@
 //! read. The lenses can turn their view (*Lens Turn*), and the whole view can be drawn nearer or
 //! farther (*View Distance*), *Wrap* filling past the frame. *Circle Size* sets the circles.
 //!
+//! Fly's-eye circles larger than their cells (*Circle Size* over 100 %) are clipped to the cell
+//! unless *Circle Overlap* says how to combine them. Roman Tile can lay hexagons (*Tile Shape*).
+//!
 //! *Gap* draws grout lines between cells in *Gap Color*. *Grid Origin* moves the grid.
 
 #![deny(
@@ -60,7 +63,13 @@ const OWN: &[ParamDef] = &[
     popup("wrap", "Wrap", &["Repeat", "Tile", "Reflect"], 0),
     slider("circle", "Circle Size %", 100.0, 0.0, 200.0, 0.0, 150.0, 0),
 ];
-pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
+/// Added in 1.24.
+const MORE: &[ParamDef] = &[
+    // Fly's Eye circles larger than their cells: how two lenses share a pixel.
+    popup("overlap", "Circle Overlap", &["Clipped", "Average", "Screen", "Max", "Min", "Multiply"], 0),
+    popup("tileShape", "Tile Shape", &["Square", "Hexagon"], 0),
+];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() + MORE.len() }>(&[OWN, FILTER, MORE]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.mosaic",
@@ -243,9 +252,59 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     };
     // A lens's view: the offset from the cell's centre, magnified and turned.
     let view = move |dx: f32, dy: f32| ((dx * lc_ - dy * ls) * lens, (dx * ls + dy * lc_) * lens);
+    let overlap = if mode == 4 { p.e("overlap") } else { 0 };
+    // Every circle over a grid point, combined, and how much of the pixel they cover.
+    let lenses = |x: f32, y: f32| -> (Px, f32) {
+        let (cx, cy) = (((x - x0) / size).floor(), ((y - y0) / size).floor());
+        let (mut acc, mut cover, mut weight) = ([0.0f32; 4], 0.0f32, 0.0f32);
+        for j in -1..=1 {
+            for i in -1..=1 {
+                let ccx = x0 + (cx + i as f32 + 0.5) * size;
+                let ccy = y0 + (cy + j as f32 + 0.5) * size;
+                let (dx, dy) = (x - ccx, y - ccy);
+                let t = ((size / 2.0 * circle - (dx * dx + dy * dy).sqrt() - gap) / (1.0 + soft) + 0.5).clamp(0.0, 1.0);
+                if t <= 0.0 {
+                    continue;
+                }
+                let d = view(dx, dy);
+                let v = at(ccx + d.0, ccy + d.1);
+                let union = cover + t - cover * t;
+                if overlap == 1 {
+                    weight += t;
+                    for k in 0..4 {
+                        acc[k] += v[k] * t;
+                    }
+                } else {
+                    for k in 0..4 {
+                        let both = match overlap {
+                            2 => acc[k] + v[k] - acc[k] * v[k],
+                            3 => acc[k].max(v[k]),
+                            4 => acc[k].min(v[k]),
+                            _ => acc[k] * v[k],
+                        };
+                        acc[k] = (acc[k] * cover * (1.0 - t) + v[k] * t * (1.0 - cover) + both * cover * t) / union;
+                    }
+                }
+                cover = union;
+            }
+        }
+        if overlap == 1 && weight > 0.0 {
+            acc = acc.map(|v| v / weight);
+        }
+        (acc, cover)
+    };
     majestic_core::par::rows(frame.pixels, w, |yb, band| {
         for (i, px) in band.iter_mut().enumerate() {
             let (x, y) = to_grid((i % w) as f32 + 0.5, (yb + i / w) as f32 + 0.5);
+            if overlap > 0 {
+                let (v, cover) = lenses(x, y);
+                let before = *px;
+                for k in 0..4 {
+                    let v = gap_px[k] + (v[k] - gap_px[k]) * cover;
+                    px[k] = before[k] + (v - before[k]) * mix;
+                }
+                continue;
+            }
             let (val, edge_dist): (Px, f32) = match mode {
                 0 => {
                     let (cx, cy) = cell_of(x, y);
@@ -322,7 +381,10 @@ fn roman(frame: &mut Frame, p: &Params, size: f32, gap: f32, gap_px: Px, mix: f3
     let ld = [a.sin() as f32, -a.cos() as f32];
     let src = Padded::of(w, h, frame.pixels, Edge::Repeat);
     // Every tile's centre and colour, worked out once (cells −1 … cols, −1 … rows).
-    let (gc, gr) = ((w as f32 / size).ceil() as i32 + 2, (h as f32 / size).ceil() as i32 + 2);
+    // Hexagons: every other row half a tile along, rows closer together.
+    let hex = p.e("tileShape") == 1;
+    let pitch = if hex { size * SQRT3 / 2.0 } else { size };
+    let (gc, gr) = ((w as f32 / size).ceil() as i32 + 2, (h as f32 / pitch).ceil() as i32 + 2);
     let gidx = |i: i32, j: i32| ((j + 1).clamp(0, gr) as usize) * (gc + 1) as usize + (i + 1).clamp(0, gc) as usize;
     let mut points = vec![[0.0f32; 2]; ((gc + 1) * (gr + 1)) as usize];
     let mut colours = vec![[0.0f32; 4]; points.len()];
@@ -331,7 +393,8 @@ fn roman(frame: &mut Frame, p: &Params, size: f32, gap: f32, gap_px: Px, mix: f3
             let hh = majestic_core::noise::hash2(i as u32, j as u32, seed);
             let jx = (majestic_core::noise::unit(hh) - 0.5) * 2.0 * vary;
             let jy = (majestic_core::noise::unit(majestic_core::noise::hash32(hh)) - 0.5) * 2.0 * vary;
-            let c = [(i as f32 + 0.5 + jx) * size, (j as f32 + 0.5 + jy) * size];
+            let along = if hex && j & 1 != 0 { 1.0 } else { 0.5 };
+            let c = [(i as f32 + along + jx) * size, (j as f32 + 0.5 + jy) * pitch];
             let mut col = src.at(c[0], c[1]);
             for (ox, oy) in [(-0.2, -0.2), (0.2, -0.2), (-0.2, 0.2), (0.2, 0.2)] {
                 let q = src.at(c[0] + ox * size, c[1] + oy * size);
@@ -348,17 +411,19 @@ fn roman(frame: &mut Frame, p: &Params, size: f32, gap: f32, gap_px: Px, mix: f3
     majestic_core::par::rows(frame.pixels, w, |yb, band| {
         for (k, px) in band.iter_mut().enumerate() {
             let (x, y) = ((k % w) as f32 + 0.5, (yb + k / w) as f32 + 0.5);
-            let (ci, cj) = ((x / size).floor() as i32, (y / size).floor() as i32);
+            let (ci, cj) = ((x / size).floor() as i32, (y / pitch).floor() as i32);
             // Nearest and second-nearest tile centres.
-            let mut cands = [([0.0f32; 2], 0.0f32, (0i32, 0i32)); 9];
+            let mut cands = [([0.0f32; 2], 0.0f32, (0i32, 0i32)); 12];
             let mut n = 0;
             for j in cj - 1..=cj + 1 {
-                for i in ci - 1..=ci + 1 {
+                // (Shifted rows reach one tile further back.)
+                for i in (ci - 1 - i32::from(hex)).max(-1)..=ci + 1 {
                     let c = point(i, j);
                     cands[n] = (c, (x - c[0]).powi(2) + (y - c[1]).powi(2), (i, j));
                     n += 1;
                 }
             }
+            let cands = &cands[..n];
             let (best, d1, bi) = cands.iter().copied().fold(([0.0; 2], f32::MAX, (0, 0)), |a, b| if b.1 < a.1 { b } else { a });
             // Distance to the nearest border: for each other centre c, the distance from the
             // point to the perpendicular bisector of best–c is (d_c² − d_best²) / (2·|c − best|).

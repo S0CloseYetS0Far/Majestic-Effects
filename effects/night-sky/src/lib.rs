@@ -391,6 +391,27 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             splats.push((px, py, len, colour, Shape::Streaks { g }));
         }
     }
+    // Thousands of big halos and streaks in a tiny preview: only the brightest that a plug-in
+    // has time for.
+    let cost = |q: &(f32, f32, f32, [f32; 3], Shape)| match q.4 {
+        Shape::Streaks { .. } => fast::min(q.2 * 2.0, h as f32) * (count * (count + 2)) as f32 * 8.0,
+        Shape::Halo { gr, .. } if gr < 48.0 => fast::min(q.2 * 2.0, w as f32) * fast::min(q.2 * 2.0 * tall, h as f32) * 4.0,
+        _ => 0.0,
+    };
+    let mut all: f32 = splats.iter().map(cost).sum();
+    let most = (w * h) as f32 * 300.0;
+    if cfg!(target_arch = "wasm32") && all > most {
+        let shine = |q: &(f32, f32, f32, [f32; 3], Shape)| match q.4 {
+            Shape::Streaks { g } | Shape::Halo { g, .. } => g,
+            Shape::Core { .. } => f32::MAX,
+        };
+        splats.sort_by(|a, b| shine(b).total_cmp(&shine(a)));
+        while all > most
+            && let Some(q) = splats.pop()
+        {
+            all -= cost(&q);
+        }
+    }
     // A very wide halo is smooth: it is drawn on a smaller copy of the frame and added back.
     let shrink_of = |shape: &Shape| match shape {
         Shape::Halo { gr, .. } if *gr >= 48.0 => (((*gr / 24.0) as usize).max(1)).next_power_of_two().min(32),

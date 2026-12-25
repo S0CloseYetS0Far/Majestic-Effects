@@ -39,7 +39,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_PrismLens");
     assert_eq!(v["category"], "Majestic VFX");
     // 18 own values and two points, then 18 values, 3 colours and 3 points; then the light controls.
-    assert_eq!(flat_len(PARAMS), 20 + (27 + 3 * 4 + 3 * 2) + 11 + 4);
+    assert_eq!(flat_len(PARAMS), 20 + (27 + 3 * 4 + 3 * 2) + 11 + 4 + 7);
 }
 
 #[test]
@@ -166,4 +166,21 @@ fn piles_of_big_facets_look_the_same_worked_out_coarser() {
     render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
     let bad = img.data.iter().enumerate().find(|(_, p)| (p[0] - 0.6).abs() > 0.01 || p[3] != 1.0);
     assert!(bad.is_none(), "{bad:?}");
+}
+
+#[test]
+fn bias_steps_and_floating_lights() {
+    let linear = [("mode", &[1.0][..])];
+    let with_set = |more: &[(&'static str, &'static [f64])]| {
+        let mut v: Vec<(&str, &[f64])> = linear.to_vec();
+        v.extend_from_slice(more);
+        run(&v)
+    };
+    let plain = with_set(&[]);
+    assert_eq!(with_set(&[("chromaSteps", &[3.0]), ("bias", &[0.0]), ("lights", &[0.0]), ("lightsSize", &[30.0])]), plain);
+    assert_ne!(with_set(&[("bias", &[100.0])]), plain);
+    assert_ne!(with_set(&[("chromaSteps", &[9.0]), ("chroma", &[30.0])]), with_set(&[("chroma", &[30.0])]));
+    let lit = with_set(&[("lights", &[32.0]), ("lightsSize", &[20.0])]);
+    let sum = |i: &Image| i.data.iter().map(|p| p[0] + p[1] + p[2]).sum::<f32>();
+    assert!(sum(&lit) > sum(&plain));
 }

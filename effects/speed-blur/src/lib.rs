@@ -44,7 +44,7 @@
 //! ([`speed_blur`]).
 //!
 //! Outside the frame the picture is transparent (or the edge pixels, with *Repeat Edge
-//! Pixels*). The blur is done on premultiplied colour, so transparent areas don't darken the
+//! Pixels*, or tiled or mirrored); *Vertical Edges* chooses above and below on its own. The blur is done on premultiplied colour, so transparent areas don't darken the
 //! streaks.
 //!
 //! *From - To* moves the picture from one place, size and turn to another while the shutter is
@@ -114,7 +114,9 @@ const OWN: &[ParamDef] = &[
     popup("shape", "Streak Shape", &["Box", "Triangle", "Gauss"], 0),
     popup("colour", "Output", &["Colour", "Black And White"], 0),
 ];
-pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
+/// Added in 1.24.
+const MORE: &[ParamDef] = &[popup("edgesY", "Vertical Edges", &["Same As Edges", "Transparent", "Repeat Edge Pixels", "Tile", "Reflect"], 0)];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() + MORE.len() }>(&[OWN, FILTER, MORE]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.speedblur",
@@ -656,7 +658,7 @@ fn halved(p: &Params, w: usize, h: usize) -> Vec<f64> {
 ///
 /// Long streaks in big frames are smooth, so they are made at half size; only what barely moves
 /// (around the fixed point) is then redone at full size.
-fn from_to(img: &Image, p: &Params, scale: f64, wrap: Wrap, edge: Edge, depth: u32) -> Image {
+fn from_to(img: &Image, p: &Params, scale: f64, wrap: Axes, edge: Edge, depth: u32) -> Image {
     let (w, h) = (img.width, img.height);
     let c = p.point("center", [w as f64, h as f64]);
     let c = if c[0].is_finite() && c[1].is_finite() { c } else { [w as f64 / 2.0, h as f64 / 2.0] };
@@ -693,7 +695,7 @@ fn from_to(img: &Image, p: &Params, scale: f64, wrap: Wrap, edge: Edge, depth: u
     let back = cdiv([1.0, 0.0], from.a);
     let read = |src: &Padded, zx: f64, zy: f64| {
         let q = cmul([zx - from.b[0], zy - from.b[1]], back);
-        src.at(wrap.fold((q[0] + c[0]) as f32, w as f32), wrap.fold((q[1] + c[1]) as f32, h as f32))
+        src.at(wrap.fold(0, (q[0] + c[0]) as f32, w as f32), wrap.fold(1, (q[1] + c[1]) as f32, h as f32))
     };
     // How far past the frame the path reads, from its corners.
     let (wf, hf) = (w as f64, h as f64);
@@ -714,7 +716,9 @@ fn from_to(img: &Image, p: &Params, scale: f64, wrap: Wrap, edge: Edge, depth: u
     let (bw, bh) = (w + 2 * mx, h + 2 * my);
     // A long streak, or a canvas much larger than the frame, would cost more than a plug-in is
     // given (instructions and memory): it is made at half size (a quarter for the longest).
-    let large = orbit || length > 400.0 * scale || bw.saturating_mul(bh) > w.saturating_mul(h) / 4 * 5;
+    // (Mix With Source holds one more copy of the frame.)
+    let tight = cfg!(target_arch = "wasm32") && p.f("mixSource") > 0.0 && w * h > 7_000_000;
+    let large = orbit || tight || length > 400.0 * scale || bw.saturating_mul(bh) > w.saturating_mul(h) / 4 * 5;
     let halvings = if orbit || length > 1600.0 * scale { 2 } else { 1 };
     if depth < halvings && large && w.min(h) >= 64 {
         let small = from_to(&majestic_core::pyramid::down2(img), &p.with_flat(&halved(p, w, h)), scale * 0.5, wrap, edge, depth + 1);
@@ -833,39 +837,221 @@ fn from_to(img: &Image, p: &Params, scale: f64, wrap: Wrap, edge: Edge, depth: u
     out
 }
 
+/// What *Edges* (across) and *Vertical Edges* (down) ask for, as options of *Edges*.
+fn edge_modes(p: &Params) -> [usize; 2] {
+    let across = p.e("edges");
+    [across, match p.e("edgesY") {
+        0 => across,
+        v => v - 1,
+    }]
+}
+
+/// The wrap of each axis. `split`: the two differ, so a repeated axis is clamped here.
+#[derive(Clone, Copy)]
+struct Axes {
+    modes: [usize; 2],
+    split: bool,
+}
+
+impl Axes {
+    fn read(p: &Params) -> Axes {
+        let modes = edge_modes(p);
+        Axes { modes, split: modes[0] != modes[1] }
+    }
+
+    fn fold(self, axis: usize, v: f32, n: f32) -> f32 {
+        match self.modes[axis] {
+            1 if self.split => v.clamp(0.5, (n - 0.5).max(0.5)),
+            2 => Wrap::Tile.fold(v, n),
+            3 => Wrap::Reflect.fold(v, n),
+            _ => v,
+        }
+    }
+}
+
+/// `pixels` grown by `m` on each side, each axis as its own mode says.
+fn grown(pixels: &[[f32; 4]], w: usize, h: usize, m: [usize; 2], modes: [usize; 2]) -> Image {
+    let (ew, eh) = (w + 2 * m[0], h + 2 * m[1]);
+    let from = |i: usize, axis: usize, n: usize| -> Option<usize> {
+        let (v, n) = (i as i64 - m[axis] as i64, n as i64);
+        match modes[axis] {
+            1 => Some(v.clamp(0, n - 1) as usize),
+            2 => Some(v.rem_euclid(n) as usize),
+            3 => {
+                let u = v.rem_euclid(2 * n);
+                Some(if u >= n { 2 * n - 1 - u } else { u } as usize)
+            }
+            _ => (0..n).contains(&v).then_some(v as usize),
+        }
+    };
+    let mut out = Image::new(ew, eh);
+    let xs: Vec<Option<usize>> = (0..ew).map(|x| from(x, 0, w)).collect();
+    par::rows(&mut out.data, ew, |y0, band| {
+        for (j, row) in band.chunks_exact_mut(ew).enumerate() {
+            let Some(src) = from(y0 + j, 1, h).and_then(|y| pixels.get(y * w..y * w + w)) else { continue };
+            for (o, x) in row.iter_mut().zip(&xs) {
+                if let Some(v) = x.and_then(|x| src.get(x)) {
+                    *o = *v;
+                }
+            }
+        }
+    });
+    out
+}
+
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
     }
-    let wrap = match p.e("edges") {
-        2 => Wrap::Tile,
-        3 => Wrap::Reflect,
-        _ => Wrap::No,
-    };
+    let modes = edge_modes(p);
+    let split = modes[0] != modes[1];
     majestic_core::finish::filter(frame, p, time, |frame, p, _| {
-        if wrap == Wrap::No || p.e("type") == 3 {
+        let wraps = |m: usize| m >= 2;
+        if w == 0 || h == 0 || p.e("type") == 3 || (!split && !wraps(modes[0])) {
+            if p.e("type") == 0
+                && let Some(shrink) = too_big(p, w, h, [0, 0], frame.scale)
+            {
+                return smaller(frame, p, [0, 0], modes, shrink);
+            }
             return draw(frame, p);
         }
         // Blur the picture with its wrapped surroundings, as far as the blur reaches.
         let (motion, lo, hi) = plan(p, w, h, frame.scale);
+        // (The colours' own lengths and shifts are Directional's.)
         let shifted = ["shift", "redShift", "greenShift", "blueShift"].iter().map(|id| p.f(id).abs()).sum::<f64>() * frame.scale.abs();
         let longest = ["redLength", "greenLength", "blueLength"].iter().map(|id| p.f(id) / 100.0).fold(1.0, f64::max);
         let out = hi.abs().max(lo.abs());
         let reach = match motion {
             Motion::Zoom(_) => path_length(motion, 0.0, hi.max(0.0), w, h),
             Motion::Spin(_) => path_length(motion, 0.0, out, w, h),
-            _ => out * longest,
-        } + shifted + 2.0;
-        let (mx, my) = (reach.min(w as f64 * 0.5) as usize, reach.min(h as f64 * 0.5) as usize);
+            _ => out * longest + shifted,
+        } + 2.0;
+        // A straight streak reaches only its own way past each side.
+        let share = match motion {
+            Motion::Directional(d) => d.map(f64::abs),
+            _ => [1.0; 2],
+        };
+        // Two different edges: both are laid into the margin (half a frame at most, for memory)
+        // and past it is transparent. shortcut: longer streaks fade there.
+        let margin = |n: usize, axis: usize| {
+            let most = if split && modes[axis] == 0 { 0.0 } else if split { 0.5 } else { 4.0 };
+            (reach * share[axis] + 2.0).min(n as f64 * most) as usize
+        };
+        let (mx, my) = (margin(w, 0), margin(h, 1));
+        if let Some(shrink) = too_big(p, w, h, [mx, my], frame.scale) {
+            return smaller(frame, p, [mx, my], modes, shrink);
+        }
         let c = p.point("center", [w as f64, h as f64]);
         let flat = p.flat_with_point("center", [c[0] + mx as f64, c[1] + my as f64]);
-        let big = extended(frame.pixels, w, h, mx, my, wrap);
+        let flat = if split {
+            let inner = p.with_flat(&flat);
+            let flat = inner.flat_with("edges", 0.0);
+            inner.with_flat(&flat).flat_with("edgesY", 0.0)
+        } else {
+            flat
+        };
+        let big = if split {
+            grown(frame.pixels, w, h, [mx, my], modes)
+        } else {
+            extended(frame.pixels, w, h, mx, my, if modes[0] == 2 { Wrap::Tile } else { Wrap::Reflect })
+        };
         if let Some(out) = made(big, &p.with_flat(&flat), frame.scale)? {
             lay(frame.pixels, w, &out, [mx, my], p);
         }
         Ok(())
     })
+}
+
+/// How many times to halve a `w × h` picture grown by `m` on each side so that a plug-in's
+/// memory (1 GiB) and instructions are enough for it. The native program has no such limits.
+fn too_big(p: &Params, w: usize, h: usize, m: [usize; 2], scale: f64) -> Option<u32> {
+    cfg!(target_arch = "wasm32").then(|| halvings(p, w, h, m, scale)).filter(|n| *n > 0)
+}
+
+fn halvings(p: &Params, w: usize, h: usize, m: [usize; 2], scale: f64) -> u32 {
+    let (frame, area) = ((w * h) as f64, (w + 2 * m[0]) as f64 * (h + 2 * m[1]) as f64);
+    // How many pictures of the grown size there are at once at the most (measured), beside the
+    // frame and Mix With Source's copy of it.
+    let apart = p.e("type") == 0 && !Lines::read(p, scale).plain();
+    let pictures = match (apart, p.f("streaks") > 0.0) {
+        (false, _) => 5.7,
+        (true, false) => 6.9,
+        (true, true) => 7.5,
+    };
+    let held = if p.f("mixSource") > 0.0 { 2.0 } else { 1.0 };
+    // An exposure bias goes by passes, which cost more; colour by colour three times as much.
+    let most = match (p.f("bias") != 50.0, apart) {
+        (false, _) => 3.0,
+        (true, false) => 2.0,
+        (true, true) => 1.2,
+    };
+    let fits = |n: i32| {
+        let area = area / 4f64.powi(n);
+        area <= frame * most && (area * pictures + frame * held) * 16.0 < 1.06e9
+    };
+    (0..4).find(|n| fits(*n)).unwrap_or(4) as u32
+}
+
+/// The blur with wrapped surroundings on a smaller copy of the frame. Where the picture hardly
+/// moves (about the centre of a Zoom or Spin) nothing wraps: that part is made at full size.
+fn smaller(frame: &mut Frame, p: &Params, m: [usize; 2], modes: [usize; 2], shrink: u32) -> Result<(), Error> {
+    let (w, h, scale) = (frame.width, frame.height, frame.scale);
+    let mut small = majestic_core::pyramid::down2(&Image::from_pixels(w, h, frame.pixels));
+    for _ in 1..shrink {
+        small = majestic_core::pyramid::down2(&small);
+    }
+    let k = f64::from(1u32 << shrink);
+    let (sw, sh) = (small.width, small.height);
+    let m = m.map(|v| (v as f64 / k).ceil() as usize);
+    let c = p.point("center", [w as f64, h as f64]);
+    let inner = p.with_flat(&p.flat_with_point("center", [c[0] / k + m[0] as f64, c[1] / k + m[1] as f64])).flat_with("edgesY", 0.0);
+    // Both axes are laid into the margin; past it (never reached unless they differ) as before.
+    let split = modes[0] != modes[1];
+    let inner = p.with_flat(&inner).flat_with("edges", if split { 0.0 } else { modes[0] as f64 });
+    let big = grown(&small.data, sw, sh, m, modes);
+    let Some(out) = made(big, &p.with_flat(&inner), scale / k)? else { return Ok(()) };
+    let cut = |x: usize, y: usize| out.data.get((y + m[1]) * out.width + x + m[0]).copied().unwrap_or_default();
+    let small = Image { width: sw, height: sh, data: par::map(sw * sh, |i| cut(i % sw, i / sw)) };
+    drop(out);
+    let (motion, lo, hi) = plan(p, w, h, scale);
+    let near = match motion {
+        // Pixels of path per pixel of distance from the centre.
+        Motion::Spin(o) => Some((o, hi - lo)),
+        Motion::Zoom(o) => Some((o, hi.exp() - lo.exp())),
+        _ => None,
+    };
+    // The full-size part: up to 16 px of path about the centre, and as far again as that reads.
+    let mut corner = [0usize; 2];
+    let mut sharp = None;
+    if let Some((o, per)) = near {
+        let reach = 16.0 / per.max(1e-6) + 20.0;
+        let span = |k: usize, n: usize| ((o[k] - reach).clamp(0.0, n as f64) as usize, (o[k] + reach).ceil().clamp(0.0, n as f64) as usize);
+        let ((x0, x1), (y0, y1)) = (span(0, w), span(1, h));
+        if x1 > x0 && y1 > y0 {
+            corner = [x0, y0];
+            let (cw, ch) = (x1 - x0, y1 - y0);
+            let part = Image { width: cw, height: ch, data: par::map(cw * ch, |i| frame.pixels[(y0 + i / cw) * w + x0 + i % cw]) };
+            let flat = p.flat_with_point("center", [c[0] - x0 as f64, c[1] - y0 as f64]);
+            let flat = p.with_flat(&flat).flat_with("edges", 1.0);
+            let flat = p.with_flat(&flat).flat_with("edgesY", 0.0);
+            sharp = made(part, &p.with_flat(&flat), scale)?;
+        }
+    }
+    let amount = (p.f("mix") / 100.0) as f32;
+    par::each(frame.pixels, |i, px| {
+        let (x, y) = ((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
+        let mut v = majestic_core::sample::bilinear_edge(&small, x / k, y / k, Edge::Repeat);
+        if let (Some((o, per)), Some(s)) = (near, &sharp) {
+            let path = (x - o[0]).hypot(y - o[1]) * per;
+            let at = [(i % w).wrapping_sub(corner[0]), (i / w).wrapping_sub(corner[1])];
+            if path < 16.0 && at[0] < s.width && at[1] < s.height {
+                v = mix(s.data[at[1] * s.width + at[0]], v, ((path - 8.0) / 8.0).clamp(0.0, 1.0) as f32);
+            }
+        }
+        *px = if amount >= 1.0 { v } else { mix(*px, v, amount) };
+    });
+    Ok(())
 }
 
 /// The Directional controls beyond length and direction.
@@ -895,7 +1081,7 @@ impl Lines {
 }
 
 /// `src` blurred as the parameters say.
-fn blurred(src: &Image, p: &Params, scale: f64, wrap: Wrap, edge: Edge) -> Image {
+fn blurred(src: &Image, p: &Params, scale: f64, wrap: Axes, edge: Edge) -> Image {
     let (w, h) = (src.width, src.height);
     if p.e("type") == 3 {
         return from_to(src, p, scale, wrap, edge, 0);
@@ -938,9 +1124,8 @@ fn blurred(src: &Image, p: &Params, scale: f64, wrap: Wrap, edge: Edge) -> Image
         }
         out
     };
-    let green = streak(1);
+    let mut out = streak(1);
     let same = |c: usize| lines.length[c] == lines.length[1] && lines.shift[c] == lines.shift[1];
-    let mut out = green.clone();
     for c in [0, 2] {
         if !same(c) {
             let own = streak(c);
@@ -994,18 +1179,16 @@ fn made(src: Image, p: &Params, scale: f64) -> Result<Option<Image>, Error> {
     if amount.is_nan() || amount <= 0.0 || !(lo.is_finite() && hi.is_finite()) || !moves || w == 0 || h == 0 {
         return Ok(None);
     }
-    let wrap = match p.e("edges") {
-        2 => Wrap::Tile,
-        3 => Wrap::Reflect,
-        _ => Wrap::No,
-    };
+    let wrap = Axes::read(p);
     // (Tile and Reflect: beyond the wrapped surroundings, their edge again.)
-    let edge = if p.e("edges") == 0 { Edge::Transparent } else { Edge::Repeat };
+    let edge = if wrap.split || wrap.modes[0] == 0 { Edge::Transparent } else { Edge::Repeat };
     let streaks = (p.f("streaks") / 100.0) as f32;
     let sharp = streaks > 0.0 && p.e("streakOver") == 1;
     // Only what is brighter than the threshold, taken before the picture itself is given up.
     // Its streaks are soft: in big frames the Zoom, Spin and From - To ones are made at half size.
-    let half = (w * h > 1_000_000 && p.e("type") != 0) || (p.e("type") == 3 && w.min(h) >= 64);
+    let half = (w * h > 1_000_000 && p.e("type") != 0) || (p.e("type") == 3 && w.min(h) >= 64)
+        // Directional by passes (an exposure bias) or colour by colour: too much for a plug-in.
+        || (cfg!(target_arch = "wasm32") && w.min(h) >= 64 && (p.f("bias") != 50.0 || !Lines::read(p, scale).plain()));
     let bright = (streaks > 0.0).then(|| {
         let threshold = (p.f("streakThreshold") / 100.0) as f32;
         let above = |px: [f32; 4]| {

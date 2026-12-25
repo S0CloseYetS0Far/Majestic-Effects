@@ -11,7 +11,8 @@
 //!   choppier streaks.
 //!
 //! *Lines* can also be **Radial** (runs going out from *Center*) or **Circular** (running round
-//! it, from *Start Angle* over *Degrees*, outside *Inner Radius*); *Sort Angle* turns straight
+//! it, from *Start Angle* over *Degrees*, outside *Inner Radius*), *Ray Thickness* wide, the rays
+//! ending *Ray Length* out; *Sort Angle* turns straight
 //! lines. *Range* sorts inside or outside the brightness range, *Restarts* breaks runs at random
 //! places (*Seed*) and *Soften Ends* fades each run into the picture.
 //!
@@ -52,7 +53,13 @@ const OWN: &[ParamDef] = &[
     // Radial / Circular: each ray starts at its own radius, each ring at its own angle.
     slider("vary", "Vary Start %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
-pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
+/// Added in 1.24.
+const MORE: &[ParamDef] = &[
+    // Radial / Circular: how wide each ray or ring is (layer px), and where the rays end.
+    slider("thickness", "Ray Thickness", 1.0, 1.0, 500.0, 1.0, 30.0, 1),
+    slider("rayLength", "Ray Length % (0 = full)", 0.0, 0.0, 200.0, 0.0, 100.0, 1),
+];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() + MORE.len() }>(&[OWN, FILTER, MORE]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.pixelsort",
@@ -272,16 +279,24 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         let vary = (fin(p.f("vary"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
         let seed = sort.seed;
         let own = move |l: usize| unit(hash2(l as u32, 0x5eed, seed)) * vary;
+        let thick = (fin(p.f("thickness"), 1.0).clamp(1.0, 500.0) * s).max(1.0) as f32;
+        let length = (fin(p.f("rayLength"), 0.0).clamp(0.0, 200.0) / 100.0) as f32 * h as f32 / 2.0;
+        let end = if length > 0.0 { inner + length } else { f32::INFINITY };
         if shape == 1 {
-            let count = ((reach * std::f32::consts::PI) as usize).clamp(8, 40_000);
+            let count = ((reach * std::f32::consts::PI / thick) as usize).clamp(8, 40_000);
             along(frame.pixels, w, count, sort, |x, y| {
                 let (t, r) = polar(x, y)?;
                 let l = (t * count as f32) as usize;
-                (vary <= 0.0 || r >= inner + own(l) * far).then_some((l, r))
+                (r <= end && (vary <= 0.0 || r >= inner + own(l) * far)).then_some((l, r))
             });
         } else {
-            let count = (far.ceil() as usize + 1).min(w * h + 200_000);
-            along(frame.pixels, w, count, sort, |x, y| polar(x, y).map(|(t, r)| (r as usize, if vary > 0.0 { (t - own(r as usize)).rem_euclid(1.0) } else { t })));
+            let count = ((far / thick).ceil() as usize + 1).min(w * h + 200_000);
+            along(frame.pixels, w, count, sort, |x, y| {
+                polar(x, y).map(|(t, r)| {
+                    let l = (r / thick) as usize;
+                    (l, if vary > 0.0 { (t - own(l)).rem_euclid(1.0) } else { t })
+                })
+            });
         }
     }
     if mix < 1.0 {

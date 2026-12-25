@@ -100,6 +100,13 @@ pub const PARAMS: &[ParamDef] = &[
     popup("spiral", "Spiral Strands (Infinite Zoom)", &["No Spiral", "1 Clockwise", "1 Counterclockwise", "2 Clockwise", "2 Counterclockwise"], 0),
     slider("infZoom", "Zoom % (Infinite Zoom)", 100.0, 0.1, 100_000.0, 25.0, 400.0, 1),
     slider("stretchSmooth", "Stretch Smooth %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    // Added in 1.24.
+    slider("stripCount", "Strip Count (0 = by Strip Size)", 0.0, 0.0, 1000.0, 0.0, 100.0, 0),
+    slider("stripSizeVary", "Strip Size Vary %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("stripFade", "Strip Slow Fade %", 0.0, 0.0, 200.0, 0.0, 100.0, 0),
+    slider("stretchBorder", "Stretch Border Width %", 0.0, 0.0, 90.0, 0.0, 50.0, 1),
+    slider("stretchShift", "Stretch Shift %", 0.0, -90.0, 90.0, -50.0, 50.0, 1),
+    popup("wrapY", "Vertical Wrap", &["Same as Wrap", "No", "Tile", "Reflect"], 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -205,7 +212,19 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         3 => Some(Wrap::Reflect),
         _ => None,
     };
-    let folds = matches!(wrap_to, Some(Wrap::Tile | Wrap::Reflect));
+    // Vertical Wrap of its own, or Wrap for both.
+    let wrap_y = match p.e("wrapY") {
+        1 => Some(Wrap::No),
+        2 => Some(Wrap::Tile),
+        3 => Some(Wrap::Reflect),
+        _ => wrap_to,
+    };
+    let folded = [wrap_to, wrap_y].map(|wr| wr.filter(|&wr| wr != Wrap::No));
+    // Each axis: transparent past the edge, or held there. With one of each, the held one is
+    // clamped by hand.
+    let open = [wrap_to, wrap_y].map(|wr| wr == Some(Wrap::No) || (wr.is_none() && mode < 3));
+    let edge = if open[0] || open[1] { Edge::Transparent } else { Edge::Repeat };
+    let held = [edge == Edge::Transparent && !open[0], edge == Edge::Transparent && !open[1]];
     // The picture transform, applied to the point read.
     let num = |id: &str, fb: f64, lo: f64, hi: f64| fin(p.f(id), fb).clamp(lo, hi) as f32;
     let pic_zoom = num("picZoom", 100.0, 1.0, 10_000.0) / 100.0;
@@ -222,15 +241,9 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         [mx + (x * pc + y * ps) / pic_zoom, my + (-x * ps + y * pc) / pic_zoom]
     };
     if mode == 7 {
-        echo_repeat(frame, p, wrap_to.unwrap_or(Wrap::No), picture);
+        echo_repeat(frame, p, [wrap_to, wrap_y].map(|wr| wr.unwrap_or(Wrap::No)), picture);
         return Ok(());
     }
-    let edge = match wrap_to {
-        Some(Wrap::No) => Edge::Transparent,
-        Some(_) => Edge::Repeat,
-        None if mode >= 3 => Edge::Repeat,
-        None => Edge::Transparent,
-    };
     let src = Padded::of(w, h, frame.pixels, edge);
     let pos = p.point("position", size);
     let scale = (fin(p.f("scale"), 50.0).clamp(1.0, 1000.0) / 100.0) as f32;
@@ -268,8 +281,15 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         .flatten();
     let (wf, hf) = (w as f32, h as f32);
     let (cx, cy) = (wf / 2.0, hf / 2.0);
-    let strip = (fin(p.f("stripSize"), 40.0).clamp(1.0, 5000.0) as f32 * sc).max(1.0);
     let cols = p.e("stripAxis") == 1;
+    let count = num("stripCount", 0.0, 0.0, 1000.0).round();
+    let strip = if count >= 1.0 {
+        ((if cols { wf } else { hf }) / count).max(1.0)
+    } else {
+        (fin(p.f("stripSize"), 40.0).clamp(1.0, 5000.0) as f32 * sc).max(1.0)
+    };
+    let size_vary = num("stripSizeVary", 0.0, 0.0, 100.0) / 100.0;
+    let slow_fade = num("stripFade", 0.0, 0.0, 200.0) / 100.0;
     let s_off = fin(p.f("stripOffset"), 60.0).clamp(0.0, 10_000.0) as f32 * sc;
     let s_move = (fin(p.f("stripSpeed"), 120.0) * fin(time, 0.0)) as f32 * sc;
     let seed = fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32;
@@ -289,8 +309,31 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (ss, sa) = (ss as f32, sa as f32);
     let slanted = ss != 0.0 || sa != 1.0;
     let depth = num("stripDepth", 0.0, 0.0, 200.0) / 100.0;
+    let border = 1.0 - num("stretchBorder", 0.0, 0.0, 90.0) / 100.0;
+    let slide = num("stretchShift", 0.0, -90.0, 90.0) / 100.0;
+    // The strip at `across`: its number, with the strip edges moved by Size Vary.
+    let strip_at = |across: f32| {
+        let t = across / strip;
+        let mut k = t.floor() as i32;
+        if size_vary > 0.0 {
+            let edge = |k: i32| k as f32 + (majestic_core::noise::unit(majestic_core::noise::hash2(k as u32, 0x1d3b, seed)) - 0.5) * size_vary * 0.98;
+            if t < edge(k) {
+                k -= 1;
+            } else if t >= edge(k.saturating_add(1)) {
+                k += 1;
+            }
+        }
+        k as u32
+    };
+    // How far strip `k` is slid, and how much of it is left (the slow ones fade).
+    let strip_motion = |k: u32| {
+        let hh = majestic_core::noise::hash2(k, 0x5791, seed);
+        let pace = majestic_core::noise::unit(majestic_core::noise::hash32(hh));
+        let off = (majestic_core::noise::unit(hh) - 0.5) * 2.0 * s_off + s_move * (0.2 + 0.8 * pace);
+        (hh, off, (1.0 - slow_fade * (1.0 - pace)).max(0.0))
+    };
     // Corner Pin and Perspective as they are: a loop of their own.
-    if mode <= 1 && !moved && !rolled && wrap_to.is_none() && (mode == 1 || bulge == [0.0, 0.0]) {
+    if mode <= 1 && !moved && !rolled && wrap_to.is_none() && wrap_y.is_none() && (mode == 1 || bulge == [0.0, 0.0]) {
         let Some(m) = inv else {
             frame.pixels.fill([0.0; 4]);
             return Ok(());
@@ -310,6 +353,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (i, px) in band.iter_mut().enumerate() {
             let (x, y) = ((i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
+            let mut dim = 1.0;
             let q: Option<[f32; 2]> = match mode {
                 0 | 1 => inv.and_then(|m| {
                     let (mut xd, mut yd) = (f64::from(x), f64::from(y));
@@ -329,7 +373,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         u = (u - 0.5) / (1.0 + f64::from(bulge[0]) * 2.0 * bv * (1.0 - bv)).max(0.05) + 0.5;
                         v = (v - 0.5) / (1.0 + f64::from(bulge[1]) * 2.0 * bu * (1.0 - bu)).max(0.05) + 0.5;
                     }
-                    (zz > 0.0 && (folds || ((-0.001..=1.001).contains(&u) && (-0.001..=1.001).contains(&v)))).then(|| [(u * f64::from(wf)) as f32, (v * f64::from(hf)) as f32])
+                    let inside = |a: usize, v: f64| folded[a].is_some() || (-0.001..=1.001).contains(&v);
+                    (zz > 0.0 && inside(0, u) && inside(1, v)).then(|| [(u * f64::from(wf)) as f32, (v * f64::from(hf)) as f32])
                 }),
                 2 | 3 => 'transform: {
                     let (mut dx, mut dy) = (x - pos[0] as f32, y - pos[1] as f32);
@@ -351,7 +396,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     let (sx, sy) = (cx + rx, cy + ry);
                     if mode == 3 {
                         Some([wrap(sx, wf, mirror), wrap(sy, hf, mirror)])
-                    } else if folds || ((0.0..=wf).contains(&sx) && (0.0..=hf).contains(&sy)) {
+                    } else if (folded[0].is_some() || (0.0..=wf).contains(&sx)) && (folded[1].is_some() || (0.0..=hf).contains(&sy)) {
                         Some([sx, sy])
                     } else {
                         None
@@ -362,20 +407,22 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     // and g·(keep + (|d| − keep)/stretch) outside it, with g chosen so the frame
                     // edge reads the picture's edge: the middle is evenly scaled, the sides
                     // stretched.
-                    let d = (x - cx) / cx;
+                    let mut d = (x - cx) / cx;
+                    if slide != 0.0 {
+                        // The middle moved to `slide`, the frame edges still reading the edges.
+                        d = (d - slide) / if d >= slide { 1.0 - slide } else { 1.0 + slide };
+                    }
                     let a = d.abs();
                     let s = bend(a) / bend(1.0).max(1e-3);
-                    Some([cx + d.signum() * s * cx, y])
+                    Some([cx + d.signum() * s * cx * border, y])
                 }
                 6 if slanted || depth > 0.0 => {
                     // The same strips in a turned frame, each a little nearer or farther.
                     let (dx, dy) = (x - cx, y - cy);
                     let (tx, ty) = (dx * sa + dy * ss + cx, -dx * ss + dy * sa + cy);
                     let across = if cols { tx } else { ty };
-                    let k = (across / strip).floor() as i32 as u32;
-                    let hh = majestic_core::noise::hash2(k, 0x5791, seed);
-                    let off = (majestic_core::noise::unit(hh) - 0.5) * 2.0 * s_off
-                        + s_move * (0.2 + 0.8 * majestic_core::noise::unit(majestic_core::noise::hash32(hh)));
+                    let (hh, off, left) = strip_motion(strip_at(across));
+                    dim = left;
                     let near = (1.0 + (majestic_core::noise::unit(hh.rotate_left(11) ^ 0x39) - 0.5) * depth).max(0.05);
                     let (ox, oy) = if cols { (0.0, off) } else { (off, 0.0) };
                     let (dx, dy) = (dx / near - (ox * sa - oy * ss), dy / near - (ox * ss + oy * sa));
@@ -383,10 +430,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 }
                 6 => {
                     let (across, along, len) = if cols { (x, y, hf) } else { (y, x, wf) };
-                    let k = (across / strip).floor() as i32 as u32;
-                    let hh = majestic_core::noise::hash2(k, 0x5791, seed);
-                    let off = (majestic_core::noise::unit(hh) - 0.5) * 2.0 * s_off
-                        + s_move * (0.2 + 0.8 * majestic_core::noise::unit(majestic_core::noise::hash32(hh)));
+                    let (_, off, left) = strip_motion(strip_at(across));
+                    dim = left;
                     let a = wrap(along - off, len, mirror);
                     Some(if cols { [x, a] } else { [a, y] })
                 }
@@ -416,12 +461,16 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             *px = match q {
                 Some(q) => {
                     let mut q = picture(q);
-                    if let Some(wr) = wrap_to
-                        && folds
-                    {
-                        q = [wr.fold(q[0], wf), wr.fold(q[1], hf)];
+                    for (a, len) in [(0, wf), (1, hf)] {
+                        if let Some(wr) = folded[a] {
+                            q[a] = wr.fold(q[a], len);
+                        }
+                        if held[a] {
+                            q[a] = q[a].clamp(0.5, (len - 0.5).max(0.5));
+                        }
                     }
-                    src.at(q[0], q[1])
+                    let v = src.at(q[0], q[1]);
+                    if dim < 1.0 { v.map(|v| v * dim) } else { v }
                 }
                 None => [0.0; 4],
             };
@@ -441,7 +490,7 @@ type Pose = (f32, f32, f32, [f32; 2], f32);
 
 /// Echo Repeat: *Echo Steps* copies of the picture from the *From* transform to the picture
 /// transform, averaged; *Exposure Bias* leans the weight to the first (0 %) or last (100 %).
-fn echo_repeat(frame: &mut Frame, p: &Params, wrap_to: Wrap, picture: impl Fn([f32; 2]) -> [f32; 2] + Sync) {
+fn echo_repeat(frame: &mut Frame, p: &Params, wraps: [Wrap; 2], picture: impl Fn([f32; 2]) -> [f32; 2] + Sync) {
     let (w, h) = (frame.width, frame.height);
     let fin = |id: &str, fb: f64, lo: f64, hi: f64| {
         let v = p.f(id);
@@ -470,7 +519,8 @@ fn echo_repeat(frame: &mut Frame, p: &Params, wrap_to: Wrap, picture: impl Fn([f
         }
         poses
     };
-    let src = Padded::of(w, h, frame.pixels, if wrap_to == Wrap::No { Edge::Transparent } else { Edge::Repeat });
+    let edge = if wraps.contains(&Wrap::No) { Edge::Transparent } else { Edge::Repeat };
+    let src = Padded::of(w, h, frame.pixels, edge);
     let (wf, hf) = (w as f32, h as f32);
     let at = p.point("echoCenter", [w as f64, h as f64]);
     let (cx, cy) = (at[0] as f32, at[1] as f32);
@@ -482,8 +532,13 @@ fn echo_repeat(frame: &mut Frame, p: &Params, wrap_to: Wrap, picture: impl Fn([f
         let mut acc = [0.0f32; 4];
         for pose in poses {
             let mut q = picture(read(pose, x, y));
-            if wrap_to != Wrap::No {
-                q = [wrap_to.fold(q[0], wf), wrap_to.fold(q[1], hf)];
+            for (a, len) in [(0, wf), (1, hf)] {
+                if wraps[a] != Wrap::No {
+                    q[a] = wraps[a].fold(q[a], len);
+                    if edge == Edge::Transparent {
+                        q[a] = q[a].clamp(0.5, (len - 0.5).max(0.5));
+                    }
+                }
             }
             let v = src.at(q[0], q[1]);
             for ch in 0..4 {

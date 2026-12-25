@@ -324,68 +324,60 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         };
         near.get((y as usize).min(h.saturating_sub(1)) * w + (x as usize).min(w - 1)).copied().unwrap_or([0.0; 4])
     };
-    majestic_core::par::rows(frame.pixels, w, |y0, band| {
-        for (y, row) in band
-            .chunks_exact_mut(w)
-            .enumerate()
-            .map(|(i, r)| (y0 + i, r))
-        {
-            let py = y as f32 + 0.5;
-            let dy = py - cy;
-            for (x, o) in row.iter_mut().enumerate() {
-                let px = x as f32 + 0.5;
-                let dx = px - cx;
-                // The lens shift (see `radial_shift`): along (dx, dy) / r, of length
-                // fringe · (r / r_max)^falloff, with the curve from the table.
-                let r = (dx * dx + dy * dy).sqrt();
-                let u = if r > 1e-6 {
-                    fr * curve.at(r * inv_r_max) / r
-                } else {
-                    0.0
-                };
-                let (mut sx, mut sy) = (vx + dx * u, vy + dy * u);
-                if let Some((l, gain)) = &lens {
-                    let at = |x: usize, y: usize| l.get(y.min(h - 1) * w + x.min(w - 1)).copied().unwrap_or(0.0);
-                    let gx = (at(x + 1, y) - at(x.saturating_sub(1), y)) * 0.5 * gain;
-                    let gy = (at(x, y + 1) - at(x, y.saturating_sub(1))) * 0.5 * gain;
-                    sx += gx.clamp(-1.0, 1.0) * luma_warp;
-                    sy += gy.clamp(-1.0, 1.0) * luma_warp;
+    majestic_core::par::tiles(frame.pixels, w, |x, y, o| {
+        let py = y as f32 + 0.5;
+        let dy = py - cy;
+        let px = x as f32 + 0.5;
+        let dx = px - cx;
+        // The lens shift (see `radial_shift`): along (dx, dy) / r, of length
+        // fringe · (r / r_max)^falloff, with the curve from the table.
+        let r = (dx * dx + dy * dy).sqrt();
+        let u = if r > 1e-6 {
+            fr * curve.at(r * inv_r_max) / r
+        } else {
+            0.0
+        };
+        let (mut sx, mut sy) = (vx + dx * u, vy + dy * u);
+        if let Some((l, gain)) = &lens {
+            let at = |x: usize, y: usize| l.get(y.min(h - 1) * w + x.min(w - 1)).copied().unwrap_or(0.0);
+            let gx = (at(x + 1, y) - at(x.saturating_sub(1), y)) * 0.5 * gain;
+            let gy = (at(x, y + 1) - at(x, y.saturating_sub(1))) * 0.5 * gain;
+            sx += gx.clamp(-1.0, 1.0) * luma_warp;
+            sy += gy.clamp(-1.0, 1.0) * luma_warp;
+        }
+        if reshaped {
+            (sx, sy) = ((sx * tcs - sy * tsn) * ax, (sx * tsn + sy * tcs) * ay);
+        }
+        let mut out = [0.0f32; 4];
+        if spectrum.is_empty() {
+            for ch in 0..3 {
+                // Moving channel `ch` by `wt · shift` means reading it at p − wt · shift.
+                let s = sample(px - wt[ch] * sx, py - wt[ch] * sy);
+                out[ch] = s[ch];
+                out[3] = out[3].max(s[3]);
+            }
+        } else if !near.is_empty() {
+            for (k, share) in &spectrum {
+                let s = nearest(px - k * sx, py - k * sy);
+                out[0] += s[0] * share[0];
+                out[1] += s[1] * share[1];
+                out[2] += s[2] * share[2];
+                out[3] = majestic_core::fast::max(out[3], s[3]);
+            }
+        } else {
+            for (k, share) in &spectrum {
+                let s = sample(px - k * sx, py - k * sy);
+                for ch in 0..3 {
+                    out[ch] += s[ch] * share[ch];
                 }
-                if reshaped {
-                    (sx, sy) = ((sx * tcs - sy * tsn) * ax, (sx * tsn + sy * tcs) * ay);
-                }
-                let mut out = [0.0f32; 4];
-                if spectrum.is_empty() {
-                    for ch in 0..3 {
-                        // Moving channel `ch` by `wt · shift` means reading it at p − wt · shift.
-                        let s = sample(px - wt[ch] * sx, py - wt[ch] * sy);
-                        out[ch] = s[ch];
-                        out[3] = out[3].max(s[3]);
-                    }
-                } else if !near.is_empty() {
-                    for (k, share) in &spectrum {
-                        let s = nearest(px - k * sx, py - k * sy);
-                        out[0] += s[0] * share[0];
-                        out[1] += s[1] * share[1];
-                        out[2] += s[2] * share[2];
-                        out[3] = majestic_core::fast::max(out[3], s[3]);
-                    }
-                } else {
-                    for (k, share) in &spectrum {
-                        let s = sample(px - k * sx, py - k * sy);
-                        for ch in 0..3 {
-                            out[ch] += s[ch] * share[ch];
-                        }
-                        out[3] = out[3].max(s[3]);
-                    }
-                }
-                *o = if amount >= 1.0 {
-                    out
-                } else {
-                    mix(*o, out, amount)
-                };
+                out[3] = out[3].max(s[3]);
             }
         }
+        *o = if amount >= 1.0 {
+            out
+        } else {
+            mix(*o, out, amount)
+        };
     });
     Ok(())
 }

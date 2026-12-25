@@ -16,7 +16,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Shape");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 1 + 2 + 8 + 4 + 1 + 4 + 1 + 7 + 1);
+    assert_eq!(flat_len(PARAMS), 1 + 2 + 8 + 4 + 1 + 4 + 1 + 7 + 1 + 1);
 }
 
 #[test]
@@ -86,4 +86,15 @@ fn rotating_before_stretching_keeps_the_box() {
     assert_ne!(a, b);
     // A diamond in the same 60 x 20 box: the middle of the sides stays, the corners empty.
     assert!(b.data[30 * 80 + 40][3] > 0.99 && b.data[22 * 80 + 13][3] < 0.01 && a.data[22 * 80 + 13][3] > 0.99);
+}
+
+#[test]
+fn background_brightness_dims_only_the_layer() {
+    let grey = Image { width: 40, height: 30, data: vec![[0.5, 0.5, 0.5, 1.0]; 1200] };
+    let flat = with(PARAMS, [40.0, 30.0], &[("width", &[10.0]), ("height", &[10.0]), ("bgBrightness", &[50.0])]);
+    let mut o = grey.clone();
+    let mut frame = Frame { width: 40, height: 30, pixels: &mut o.data, scale: 1.0 };
+    render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
+    assert!(o.data.iter().any(|p| (p[0] - 0.25).abs() < 1e-5), "the layer at half");
+    assert!(o.data.iter().all(|p| p[3] == 1.0));
 }

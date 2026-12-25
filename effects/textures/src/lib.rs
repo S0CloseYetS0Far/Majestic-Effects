@@ -96,6 +96,15 @@ pub const PARAMS: &[ParamDef] = &[
     color("middle3", "Middle Color 3", [0.8, 0.8, 0.8, 1.0]),
     slider("moireX", "Moire Ring Offset X", 0.0, -100.0, 100.0, -3.0, 3.0, 2),
     slider("moireY", "Moire Ring Offset Y", 0.0, -100.0, 100.0, -3.0, 3.0, 2),
+    // Added in 1.24.
+    slider("softnessR", "Edge Softness Red %", 100.0, 0.0, 1000.0, 0.0, 400.0, 0),
+    slider("softnessG", "Edge Softness Green %", 100.0, 0.0, 1000.0, 0.0, 400.0, 0),
+    slider("softnessB", "Edge Softness Blue %", 100.0, 0.0, 1000.0, 0.0, 400.0, 0),
+    slider("glowRed", "Glow Width Red %", 100.0, 0.0, 1000.0, 0.0, 400.0, 0),
+    slider("glowGreen", "Glow Width Green %", 100.0, 0.0, 1000.0, 0.0, 400.0, 0),
+    slider("glowBlue", "Glow Width Blue %", 100.0, 0.0, 1000.0, 0.0, 400.0, 0),
+    slider("weaveOctH", "Weave Horizontal Octaves", 1.0, 1.0, 8.0, 1.0, 8.0, 1),
+    slider("weaveOctV", "Weave Vertical Octaves", 1.0, 1.0, 8.0, 1.0, 8.0, 1),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -156,10 +165,12 @@ pub struct Look {
     pub rings: [f32; 2],
     /// Noise Emboss: the direction the slope is taken, away from the light.
     pub light: [f32; 2],
+    /// Weave: octaves of fibres along the horizontal and the vertical threads (1 = none).
+    pub fibres: [f32; 2],
 }
 
 impl Look {
-    pub const PLAIN: Look = Look { thick: 1.0, soft: 1.0, bands: 1.0, rings: [0.0, 0.0], light: [1.0, 1.0] };
+    pub const PLAIN: Look = Look { thick: 1.0, soft: 1.0, bands: 1.0, rings: [0.0, 0.0], light: [1.0, 1.0], fibres: [1.0, 1.0] };
 
     /// Thickness and Softness for the patterns without edges of their own.
     fn tone(&self, k: usize, t: f32) -> f32 {
@@ -212,9 +223,18 @@ pub fn value_raw(k: usize, u: f32, v: f32, z: f32, oct: f32, g: &Gradient, seed:
         5 => {
             let (cx, cy) = (u.floor() as i64, v.floor() as i64);
             let (fx, fy) = (u.rem_euclid(1.0), v.rem_euclid(1.0));
-            let across = if (cx + cy).rem_euclid(2) == 0 { fy } else { fx };
+            let flat = (cx + cy).rem_euclid(2) == 0;
+            let across = if flat { fy } else { fx };
             let thread = sin_turns(across * 0.5).max(0.0);
-            thread * (0.6 + 0.4 * sin_turns((if (cx + cy).rem_euclid(2) == 0 { fx } else { fy }) * 0.5))
+            let shade = thread * (0.6 + 0.4 * sin_turns((if flat { fx } else { fy }) * 0.5));
+            // Fibres: noise stretched along the thread.
+            let n = look.fibres[usize::from(!flat)] - 1.0;
+            if n > 0.0 {
+                let (a, c) = if flat { (u, v * 10.0) } else { (u * 10.0, v) };
+                shade * (1.0 + n.min(1.0) * g.fbm(a, c, z, n.max(1.0), 0.6))
+            } else {
+                shade
+            }
         }
         6 => {
             let r = (u * u + v * v).sqrt();
@@ -318,14 +338,26 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let shift = ["shiftX", "shiftY"].map(|id| (fin(p.f(id), 0.0).clamp(-100.0, 100.0) * t_now).rem_euclid(4096.0) as f32);
     let warp = num("warp", 0.0, 0.0, 1000.0) / 100.0;
     let light_turn = num("lightAngle", 315.0, -1e6, 1e6) / 360.0;
-    let look = Look {
+    let mut look = Look {
         thick: num("thickness", 100.0, 0.0, 400.0) / 100.0,
         soft: num("softness", 100.0, 1.0, 1000.0) / 100.0,
         bands: num("bands", 100.0, 1.0, 1000.0) / 100.0,
         rings: [num("moireX", 0.0, -100.0, 100.0), num("moireY", 0.0, -100.0, 100.0)],
         // Away from the light: (1, 1) at 315°.
         light: [-sin_turns(light_turn) * std::f32::consts::SQRT_2, sin_turns(light_turn + 0.25) * std::f32::consts::SQRT_2],
+        fibres: [num("weaveOctH", 1.0, 1.0, 8.0), num("weaveOctV", 1.0, 1.0, 8.0)],
     };
+    // Softness per colour, for the textures with edges (Spots, Tiles, Neurons): when the three
+    // differ the texture is worked out once per colour.
+    let mut soft_rgb = None;
+    if matches!(kind, 3 | 4 | 8) {
+        let f = ["softnessR", "softnessG", "softnessB"].map(|id| num(id, 100.0, 0.0, 1000.0) / 100.0);
+        if f[0] == f[1] && f[1] == f[2] {
+            look.soft *= f[0];
+        } else {
+            soft_rgb = Some(f.map(|f| Look { soft: look.soft * f, ..look }));
+        }
+    }
     // The smooth noise textures (Plasma, Folded, Flux, Noise Emboss) are worked out on a coarser
     // grid, as fine as their finest octave needs; the ones with sharp edges at every pixel.
     let finest = size / 2f32.powf(oct - 1.0) / freq_y.max(1.0) / look.bands.max(1.0);
@@ -432,12 +464,20 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let balls = blobs(z);
         majestic_core::fill::coarse_field(w, h, step, |x, y| {
             let (u, v) = uv(x, y);
-            let val = if kind == 13 {
+            let val = if soft_rgb.is_some() {
+                0.0
+            } else if kind == 13 {
                 blob_value(&balls, u, v, look.bands).clamp(0.0, 1.0)
             } else {
                 value_raw(kind, u, v, z, oct, &g, seed, banded, &look)
             };
-            [val, 0.0, 0.0, 0.0]
+            match &soft_rgb {
+                Some(l) => {
+                    let [r, gr, b] = l.map(|l| value_raw(kind, u, v, z, oct, &g, seed, banded, &l));
+                    [r, gr, b, 0.0]
+                }
+                None => [val, 0.0, 0.0, 0.0],
+            }
         })
     };
     let levels = 6.0 * look.bands;
@@ -489,12 +529,20 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         [0, 1, 2, 3].map(|j| a[j] + (b[j] - a[j]) * f)
     };
     let glow = num("glow", 0.0, 0.0, 1000.0) / 100.0;
-    let halo = (glow > 0.0).then(|| {
-        let tones: Vec<f32> = majestic_core::par::map(w * h, |i| tone_of(field[i][0]));
-        glow_of(&tones, w, h, f64::from(num("glowWidth", 30.0, 1.0, 1000.0)) * s)
-    });
+    // The glow's tones are the green ones when each colour has its own softness.
+    let mid_channel = usize::from(soft_rgb.is_some());
+    // One blurred copy, or one per colour when their widths differ.
+    let halos: Vec<(Vec<f32>, usize)> = if glow > 0.0 {
+        let tones: Vec<f32> = majestic_core::par::map(w * h, |i| tone_of(field[i][mid_channel]));
+        let width = f64::from(num("glowWidth", 30.0, 1.0, 1000.0)) * s;
+        let f = ["glowRed", "glowGreen", "glowBlue"].map(|id| f64::from(num(id, 100.0, 0.0, 1000.0)) / 100.0);
+        let n = if f[0] == f[1] && f[1] == f[2] { 1 } else { 3 };
+        f.iter().take(n).map(|f| glow_of(&tones, w, h, width * f)).collect()
+    } else {
+        Vec::new()
+    };
     // The plain two-colour texture, with nothing new switched on.
-    let plain = !cycled && !graded && !colorful && mid.is_none() && stops.is_empty() && halo.is_none() && !banded && mode < 5 && under == 1.0;
+    let plain = !cycled && !graded && !colorful && mid.is_none() && stops.is_empty() && halos.is_empty() && !banded && soft_rgb.is_none() && mode < 5 && under == 1.0;
     if plain && look.thick == 1.0 && look.soft == 1.0 {
         let mode = Composite::from_index(mode);
         majestic_core::par::each(frame.pixels, |i, px| {
@@ -504,9 +552,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         });
         return Ok(());
     }
-    majestic_core::par::each(frame.pixels, |i, px| {
-        let mut t = tone_of(field[i][0]);
-        let mut rgba = if cycled {
+    let colored = |mut t: f32| {
+        if cycled {
             if invert {
                 t = 1.0 - t;
             }
@@ -519,18 +566,29 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             }
         } else {
             ramp(t)
+        }
+    };
+    majestic_core::par::each(frame.pixels, |i, px| {
+        let mut rgba = if soft_rgb.is_some() {
+            let [r, g, b] = [0, 1, 2].map(|c| colored(tone_of(field[i][c])));
+            [r[0], g[1], b[2], g[3]]
+        } else {
+            colored(tone_of(field[i][0]))
         };
-        if let Some((halo, sw)) = &halo {
+        if !halos.is_empty() {
             // Bilinear in the quarter-size copy.
             let (fx, fy) = (((i % w) as f32 - 1.0).max(0.0) / 4.0, ((i / w) as f32 - 1.0).max(0.0) / 4.0);
             let (x0, y0) = (fx as usize, fy as usize);
             let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-            let at = |x: usize, y: usize| halo.get((y * sw + x.min(sw - 1)).min(halo.len() - 1)).copied().unwrap_or(0.0);
-            let top = at(x0, y0) * (1.0 - tx) + at(x0 + 1, y0) * tx;
-            let bottom = at(x0, y0 + 1) * (1.0 - tx) + at(x0 + 1, y0 + 1) * tx;
-            let e = (top * (1.0 - ty) + bottom * ty) * glow;
             let tint = if colorful { [1.0; 4] } else { hi };
+            let mut e = 0.0;
             for c in 0..3 {
+                if let Some((halo, sw)) = halos.get(c) {
+                    let at = |x: usize, y: usize| halo.get((y * sw + x.min(sw - 1)).min(halo.len() - 1)).copied().unwrap_or(0.0);
+                    let top = at(x0, y0) * (1.0 - tx) + at(x0 + 1, y0) * tx;
+                    let bottom = at(x0, y0 + 1) * (1.0 - tx) + at(x0 + 1, y0 + 1) * tx;
+                    e = (top * (1.0 - ty) + bottom * ty) * glow;
+                }
                 rgba[c] += tint[c] * e;
             }
         }

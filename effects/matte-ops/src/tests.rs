@@ -79,3 +79,11 @@ fn noise_shape_and_blur_shape() {
         assert!(o != gauss && o.data[20 * 80 + 28][3] > 0.02 && o.data[20 * 80 + 28][3] < 0.6, "{shape}");
     }
 }
+
+#[test]
+fn unmultiplied_output_keeps_the_colour_in_soft_edges() {
+    let mut img = Image { width: 4, height: 4, data: vec![[0.4, 0.2, 0.0, 0.5]; 16] };
+    img.data[0] = [0.0; 4];
+    let o = run(&img, &[("output", &[3.0])]);
+    assert!((o.data[5][0] - 0.8).abs() < 1e-5 && (o.data[5][3] - 0.5).abs() < 1e-5, "{:?}", o.data[5]);
+}

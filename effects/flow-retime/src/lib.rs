@@ -139,6 +139,9 @@ pub const PARAMS: &[ParamDef] = &[
     slider("duration", "Duration % (Stretch)", 200.0, 1.0, 100_000.0, 25.0, 800.0, 1),
     slider("length", "Output Length in frames (Fit)", 300.0, 2.0, 1_000_000.0, 2.0, 1000.0, 0),
     slider("emphasize", "Emphasize Edges %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    // Added in 1.24.
+    popup("view", "View", &["Result", "Motion Vectors"], 0),
+    slider("vectorScale", "Vector View Scale %", 100.0, 0.0, 1000.0, 0.0, 400.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -393,6 +396,41 @@ pub fn flow_between(a: &Image, b: &Image, w: f32, s: &Settings, edges: f32) -> (
     (out, motion)
 }
 
+/// The picture darkened, with a line from each grid point along its motion (a dot at the start).
+fn vector_lines(px: &mut [Px], w: usize, h: usize, m: &Flow, scale: f32) {
+    for p in px.iter_mut() {
+        for v in p.iter_mut().take(3) {
+            *v *= 0.5;
+        }
+    }
+    // About 60 lines across.
+    let step = (w / 60).max(8);
+    let mut dot = |x: f32, y: f32, c: Px| {
+        if x >= 0.0 && y >= 0.0 && (x as usize) < w && (y as usize) < h
+            && let Some(p) = px.get_mut(y as usize * w + x as usize)
+        {
+            *p = c;
+        }
+    };
+    for gy in (step / 2..h).step_by(step) {
+        for gx in (step / 2..w).step_by(step) {
+            let v = m.at(gx as f32 + 0.5, gy as f32 + 0.5);
+            let (dx, dy) = (v[0] * scale, v[1] * scale);
+            if !(dx.is_finite() && dy.is_finite()) {
+                continue;
+            }
+            let n = dx.abs().max(dy.abs()).min(400.0).ceil().max(1.0);
+            let len = dx.hypot(dy);
+            let k = if len > 400.0 { 400.0 / len } else { 1.0 };
+            for i in 0..=n as usize {
+                let t = i as f32 / n * k;
+                dot(gx as f32 + dx * t, gy as f32 + dy * t, [0.2, 1.0, 0.3, 1.0]);
+            }
+            dot(gx as f32, gy as f32, [1.0, 1.0, 1.0, 1.0]);
+        }
+    }
+}
+
 /// Why nothing happens on an adjustment layer without a Source Layer (shown on the effect).
 pub const NEEDS_SOURCE: &str = "M_FlowRetime: no frames to retime here. EffectCraft gives adjustment layers no frames at other times: set Source Layer to the clip below (or apply the effect to the clip itself).";
 
@@ -458,6 +496,17 @@ pub fn render(
     let shutter = (finite_or(p.f("shutter"), 0.0).clamp(0.0, 720.0) / 360.0) as f32;
     let blur = shutter > 0.0 && pos.per_frame.abs() > 1e-6;
     let wt = pos.w as f32;
+
+    if p.e("view") == 1 {
+        // The motion measured from the frame at the position to the next one, as lines.
+        if let (Some(a), Some(b)) = (source(host, from, &pos, pos.k, w, h), source(host, from, &pos, pos.k + 1, w, h)) {
+            let m = flowcache::flow(&flowcache::pyramid(&a.data, w, h), &flowcache::pyramid(&b.data, w, h), &s);
+            majestic_core::par::copy(frame.pixels, &a.data);
+            let scale = (finite_or(p.f("vectorScale"), 100.0).clamp(0.0, 1000.0) / 100.0) as f32;
+            vector_lines(frame.pixels, w, h, &m, scale);
+        }
+        return Ok(());
+    }
 
     // The two frames around the position (only one when it is on a frame or Nearest is used).
     let (k, wt) = if method == Method::Nearest {

@@ -373,7 +373,8 @@ fn the_running_sum_streak_matches_many_samples() {
         for split in [0.0f32, 0.5] {
             let (lo, hi) = (2.0f32, 17.0f32);
             let k = [1.0 + split, 1.0, 1.0 - split];
-            let fast = streak(&src.data, W, H, vertical, k.map(|k| (lo * k, hi * k)), edge);
+            let mut fast = src.data.clone();
+            streak(&mut fast, W, H, vertical, k.map(|k| (lo * k, hi * k)), edge);
             let n = 400;
             let xf: Vec<Xf> = (0..n)
                 .map(|i| {

@@ -59,6 +59,8 @@ pub const PARAMS: &[ParamDef] = &[
     slider("tileDistance", "Tiles: Z Distance", 1.0, 0.05, 100.0, 0.2, 4.0, 2),
     slider("stripShift", "Strips: Shift", 0.0, -5000.0, 5000.0, -200.0, 200.0, 1),
     slider("slowStart", "Strips: Slow Start %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
+    // Added in 1.24.
+    angle("tileTurn", "Tiles: Rotate Swap Direction", 0.0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -125,6 +127,9 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     };
     let (rx, ry) = (reach("reachX", tx), reach("reachY", ty));
     let far = num("tileDistance", 1.0, 0.05, 100.0);
+    // Where a swapped tile is taken from, turned about the tile's own place.
+    let (ts, tc) = num("tileTurn", 0.0, -1e6, 1e6).to_radians().sin_cos();
+    let turns = ts != 0.0 || tc != 1.0;
     let shift = num("stripShift", 0.0, -5000.0, 5000.0) * s;
     let slow = num("slowStart", 100.0, 0.0, 100.0) / 100.0;
     // How far strip `n` has slid.
@@ -169,7 +174,11 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                             // Farther away, the tile shows more of the picture, smaller.
                             (fx, fy) = ((fx - wide / 2.0) * far + wide / 2.0, (fy - size / 2.0) * far + size / 2.0);
                         }
-                        at(fx + ox * wide, fy + oy * size)
+                        let (mut dx, mut dy) = ((ox - cx) * wide, (oy - cy) * size);
+                        if turns {
+                            (dx, dy) = (dx * tc - dy * ts, dx * ts + dy * tc);
+                        }
+                        at(fx + cx * wide + dx, fy + cy * size + dy)
                     } else {
                         at(x, y)
                     }

@@ -62,6 +62,8 @@ pub const PARAMS: &[ParamDef] = &[
     slider("greenBlur", "Green Blur %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
     slider("blueBlur", "Blue Blur %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
     slider("offsetDarks", "Offset Darks %", 0.0, -800.0, 200.0, -100.0, 100.0, 0),
+    // Added in 1.24.
+    slider("blurBias", "Blur Bias %", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -303,7 +305,10 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             }
         });
     }
+    // Where the streak sits on the moving picture: behind it (0) or ahead of it (100).
+    let bias = num("blurBias", 50.0, 0.0, 100.0) / 100.0 - 0.5;
     let pan = |px: &mut [[f32; 4]], off: f32, blur: f32| {
+        let off = off + bias * blur;
         if wide {
             pan_wide(px, w, h, dir, off, along, blur.max(1.0), wrap, &turn);
         } else {
@@ -316,9 +321,15 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         let src = par::to_vec(frame.pixels);
         // One colour at a time, gathered into the frame: no more than one copy each way.
         frame.pixels.fill([0.0; 4]);
+        let (mut px, mut done) = (Vec::new(), None);
         for (c, (k, own)) in [1.0 + split, 1.0, 1.0 - split].into_iter().zip(per).enumerate() {
-            let mut px = par::to_vec(&src);
-            pan(&mut px, off * k, blur * k.max(0.2) * own);
+            // (Two colours that move alike are made once.)
+            if done != Some((k, own)) {
+                drop(std::mem::take(&mut px));
+                px = par::to_vec(&src);
+                pan(&mut px, off * k, blur * k.max(0.2) * own);
+                done = Some((k, own));
+            }
             par::each(frame.pixels, |i, o| {
                 o[c] = px[i][c];
                 o[3] += px[i][3] / 3.0;

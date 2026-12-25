@@ -28,6 +28,10 @@
 //! * **Pointillize**: round dabs of the picture's colours, *Radius* big, on paper.
 //! * **Painted Cartoon**: Brush Strokes cut into flat bands and outlined as Cartoon.
 //!
+//! *Etch Warp* bends the etching's lines by the picture's brightness (softened by *Etch Warp
+//! Smooth*). Pointillize dabs can be square, diamonds or dashes, turned (*Dab Angle*) and vary
+//! in angle and size.
+//!
 //! *Sharpen* crisps the picture before it is painted. *Seed* and *Jitter Frames* redraw the
 //! grain, strokes and dabs (every so many frames). Cartoon has *Outline Strength*, *Band Phase*
 //! and *Band Softness*. The line styles have three *Hatch* darkness levels, *Line Weight*, *Line
@@ -88,7 +92,18 @@ const OWN: &[ParamDef] = &[
     color("tintDarks", "Tint Darks", [0.0, 0.0, 0.0, 1.0]),
     color("tintLights", "Tint Lights", [1.0, 1.0, 1.0, 1.0]),
 ];
-pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
+/// Added in 1.24.
+const MORE: &[ParamDef] = &[
+    // Etching: the lines bent by the picture's brightness.
+    slider("etchWarp", "Etch Warp", 0.0, -500.0, 500.0, -40.0, 40.0, 1),
+    slider("etchSmooth", "Etch Warp Smooth", 8.0, 0.0, 200.0, 0.0, 40.0, 1),
+    // Pointillize.
+    popup("dabShape", "Dab Shape", &["Round", "Square", "Diamond", "Dash"], 0),
+    angle("dabAngle", "Dab Angle", 0.0),
+    slider("dabVaryAngle", "Dab Vary Angle %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("dabVarySize", "Dab Vary Size %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() + MORE.len() }>(&[OWN, FILTER, MORE]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.paintstyle",
@@ -214,8 +229,17 @@ fn cartoon(sm: &mut [[f32; 3]], w: usize, h: usize, p: &Params, s: f64) {
     });
 }
 
-/// Round dabs of the picture's colours on paper, one to a grid cell, moved about at random.
-fn pointillize(col: &[[f32; 3]], w: usize, h: usize, r: f32, paper: [f32; 4], seed: u32) -> Vec<[f32; 3]> {
+/// The shape of the Pointillize dabs.
+struct Dab {
+    shape: usize,
+    /// Turns.
+    angle: f32,
+    vary_angle: f32,
+    vary_size: f32,
+}
+
+/// Dabs of the picture's colours on paper, one to a grid cell, moved about at random.
+fn pointillize(col: &[[f32; 3]], w: usize, h: usize, r: f32, dab: Dab, paper: [f32; 4], seed: u32) -> Vec<[f32; 3]> {
     use majestic_core::noise::{hash2, unit};
     let cell = (r * 1.1).max(1.0);
     par::map(w * h, |i| {
@@ -229,7 +253,20 @@ fn pointillize(col: &[[f32; 3]], w: usize, h: usize, r: f32, paper: [f32; 4], se
                 let hh = hash2(cx as u32, cy as u32, 0x9a1f ^ seed);
                 let px = (cx as f32 + unit(hash2(hh, 1, seed))) * cell;
                 let py = (cy as f32 + unit(hash2(hh, 2, seed))) * cell;
-                let k = (r - ((x - px) * (x - px) + (y - py) * (y - py)).sqrt() + 0.5).clamp(0.0, 1.0);
+                let size = if dab.vary_size > 0.0 { r * (1.0 - dab.vary_size * unit(hash2(hh, 3, seed))) } else { r };
+                let inside = if dab.shape == 0 {
+                    size - ((x - px) * (x - px) + (y - py) * (y - py)).sqrt()
+                } else {
+                    let turn = dab.angle + dab.vary_angle * (unit(hash2(hh, 4, seed)) - 0.5);
+                    let (sn, cs) = (sin_turns(turn), sin_turns(turn + 0.25));
+                    let (u, v) = ((x - px) * cs + (y - py) * sn, (y - py) * cs - (x - px) * sn);
+                    match dab.shape {
+                        1 => size * 0.8 - u.abs().max(v.abs()),
+                        2 => (size * 1.15 - u.abs() - v.abs()) * std::f32::consts::FRAC_1_SQRT_2,
+                        _ => (1.0 - (u / size.max(0.1)).hypot(v / (size * 0.4).max(0.1))) * size * 0.4,
+                    }
+                };
+                let k = (inside + 0.5).clamp(0.0, 1.0);
                 if k > 0.0
                     && let Some(d) = dabs.get_mut(n)
                 {
@@ -289,7 +326,15 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             cartoon(&mut sm, w, h, p, s);
             sm
         }
-        6 => pointillize(&col, w, h, radius as f32, paper, seed),
+        6 => {
+            let dab = Dab {
+                shape: p.e("dabShape"),
+                angle: (fin(p.f("dabAngle"), 0.0).rem_euclid(360.0) / 360.0) as f32,
+                vary_angle: pct("dabVaryAngle", 0.0).clamp(0.0, 1.0),
+                vary_size: pct("dabVarySize", 0.0).clamp(0.0, 1.0),
+            };
+            pointillize(&col, w, h, radius as f32, dab, paper, seed)
+        }
         0 | 1 => {
             let mut sm = kuwahara(&col, w, h, radius.round().max(1.0) as usize);
             if mode == 1 {
@@ -309,6 +354,15 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let under = pct("sourcePaper", 0.0).clamp(0.0, 1.0);
             let inked = pct("inkOutlines", 0.0).clamp(0.0, 4.0);
             let edge = (inked > 0.0).then(|| outlines(&col, w, h, pct("edges", 20.0).clamp(0.0, 1.0), 0));
+            let warp = (fin(p.f("etchWarp"), 0.0).clamp(-500.0, 500.0) * s) as f32 / spacing;
+            let bend: Option<Vec<f32>> = (mode == 3 && warp != 0.0).then(|| {
+                let mut l: Vec<f32> = par::map(w * h, |i| luma(col[i]).clamp(0.0, 1.0));
+                let soft = fin(p.f("etchSmooth"), 8.0).clamp(0.0, 200.0) * s / 2.0;
+                if soft > 0.05 {
+                    majestic_core::blur::gaussian1(&mut l, w, h, soft, soft);
+                }
+                l
+            });
             par::map(w * h, |i| {
                     let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
                     let d = (1.0 - luma(col[i]).clamp(0.0, 1.0)).clamp(0.0, 1.0);
@@ -340,7 +394,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     } else {
                         // Etching: lines across Line Angle, thickness ∝ darkness, waved by it.
                         let wave = wavy * d * sin_turns((x * cs + y * sn) / (spacing * long));
-                        let dist = line(turn + 0.25, wave);
+                        let dist = line(turn + 0.25, wave + bend.as_ref().map_or(0.0, |l| (l[i] - 0.5) * warp));
                         ((d * 0.5 * weight - dist) / aa + 0.5).clamp(0.0, 1.0)
                     };
                     let src = straight(&px[i]);

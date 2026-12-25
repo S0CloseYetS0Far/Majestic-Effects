@@ -122,6 +122,8 @@ const OWN: &[ParamDef] = &[
     slider("jpegLuma", "JPEG: Damage Brightness %", 100.0, 0.0, 300.0, 0.0, 200.0, 0),
     slider("jpegChroma", "JPEG: Damage Color %", 100.0, 0.0, 300.0, 0.0, 200.0, 0),
     slider("jpegHold", "JPEG: Errors Stay (seconds)", 0.0, 0.0, 10.0, 0.0, 1.0, 2),
+    // Added in 1.24.
+    slider("fishEye", "TV: Fish Eye %", 0.0, -100.0, 100.0, -100.0, 100.0, 0),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
 
@@ -572,6 +574,20 @@ fn box_row(row: &[Px], r: usize) -> Vec<Px> {
         .collect()
 }
 
+/// A curved tube: the middle bulges (`k` > 0) or pinches (`k` < 0); the corners stay put.
+fn fish_eye(img: &mut Image, k: f32) {
+    let (w, h) = (img.width, img.height);
+    let k = if k > 0.0 { k } else { k * 0.5 };
+    let src = majestic_core::sample::Padded::of(w, h, &img.data, majestic_core::sample::Edge::Repeat);
+    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+    par::tiles(&mut img.data, w, |x, y, o| {
+        let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+        let r2 = ((dx / cx) * (dx / cx) + (dy / cy) * (dy / cy)) / 2.0;
+        let f = (1.0 + k * r2) / (1.0 + k);
+        *o = src.at(cx + dx * f, cy + dy * f);
+    });
+}
+
 /// A tube switching off, `k` of the way (0–1): the picture squeezes to a bright line, then to a
 /// dot, then goes dark.
 fn switch_off(img: &mut Image, k: f32) {
@@ -780,6 +796,10 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 }
             }
         });
+        let bend = num("fishEye", 0.0, -100.0, 100.0) / 100.0;
+        if bend != 0.0 {
+            fish_eye(&mut out, bend);
+        }
         let off = pct("turnOff", 0.0);
         if off > 0.0 {
             switch_off(&mut out, off);

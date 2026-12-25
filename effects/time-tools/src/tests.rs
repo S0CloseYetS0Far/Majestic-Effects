@@ -53,7 +53,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_TimeTools");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 20 + 17 + 2 * 4);
+    assert_eq!(flat_len(PARAMS), 20 + 17 + 2 * 4 + 2);
 }
 
 #[test]
@@ -194,4 +194,13 @@ fn streamed_displace_and_batched_average_match_and_ask_once() {
     render(&mut Frame { width: W, height: H, pixels: &mut px, scale: 1.0 }, &Params::new(PARAMS, &flat), 5.0, &mut host).unwrap();
     assert!((px[0][0] - 0.6).abs() < 1e-5 && (px[1][0] - 0.4).abs() < 1e-5, "{:?}", &px[..2]);
     assert_eq!(host.asked.len(), 2);
+}
+
+#[test]
+fn rgb_split_opacity_and_clamp() {
+    let base: &[(&str, &[f64])] = &[("mode", &[1.0]), ("redOffset", &[10.0]), ("blueOffset", &[0.0])];
+    let opaque = run(5.0, &[base, &[("splitOpacity", &[2.0])]].concat()).0;
+    assert!((opaque[0][3] - 1.0).abs() < 1e-6);
+    let clamped = run(5.0, &[base, &[("splitClamp", &[100.0])]].concat()).0;
+    assert!(clamped[0][0] <= clamped[0][3]);
 }

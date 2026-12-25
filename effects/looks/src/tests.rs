@@ -473,3 +473,46 @@ fn tint_tool_and_halation_color_spread() {
     spread.push(("halColorSpread", &[200.0]));
     assert_ne!(run(&card, hal), run(&card, &spread));
 }
+
+#[test]
+fn skin_shine_and_shadows_move_only_bright_or_dark_skin() {
+    let base: &[(&str, &[f64])] = &[("skinOn", &[1.0]), ("skinShineThr", &[50.0])];
+    let bright = flat(16, 16, [0.95, 0.72, 0.6]);
+    let dark = flat(16, 16, [0.45, 0.3, 0.22]);
+    let on = |img: &Image, id: &'static str, v: f64| {
+        let v = [v];
+        let mut set = base.to_vec();
+        set.push((id, &v));
+        px(&run(img, &set), 8, 8)
+    };
+    assert!(on(&bright, "skinShine", 100.0)[0] < px(&run(&bright, base), 8, 8)[0] - 0.05);
+    assert!(on(&bright, "skinShineSat", 0.0)[0] - on(&bright, "skinShineSat", 0.0)[2] < 0.3);
+    assert!(on(&dark, "skinShadow", 100.0)[0] > px(&run(&dark, base), 8, 8)[0] + 0.05);
+}
+
+#[test]
+fn halation_edge_band_and_inside_softness() {
+    let mut img = flat(64, 64, [0.0; 3]);
+    for y in 12..52 {
+        for x in 12..52 {
+            let v = if x % 2 == 0 { 1.0 } else { 0.9 };
+            img.data[y * 64 + x] = [v, v, v, 1.0];
+        }
+    }
+    let base: &[(&str, &[f64])] = &[("halOn", &[1.0]), ("halCombine", &[2.0]), ("halSpread", &[0.0]), ("halSize", &[4.0])];
+    let with_set = |id: &'static str, v: f64| {
+        let v = [v];
+        let mut set = base.to_vec();
+        set.push((id, &v));
+        run(&img, &set)
+    };
+    let full = run(&img, base);
+    assert!(px(&with_set("halBand", 3.0), 32, 32)[0] < px(&full, 32, 32)[0] * 0.7);
+    let add: &[(&str, &[f64])] = &[("halOn", &[1.0]), ("halAmount", &[0.0])];
+    let sharp = run(&img, add);
+    let mut set = add.to_vec();
+    set.push(("halInner", &[5.0]));
+    let soft = run(&img, &set);
+    let step = |i: &Image| (px(i, 32, 32)[0] - px(i, 33, 32)[0]).abs();
+    assert!(step(&soft) < step(&sharp) * 0.5);
+}

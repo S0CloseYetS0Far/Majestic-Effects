@@ -23,6 +23,8 @@
 //! *Edge Strength* scales what is found and *Edge Width* widens the blurred band around it.
 //! *Smooth Luma* and *Smooth Chroma* say how much of the change reaches brightness and colour
 //! (grain removal that keeps one of them). *Show* = Matte displays where the effect works.
+//! *Grow Edges* widens (negative: shrinks) that matte, *Soften Matte* feathers it, and *Skin
+//! Tint* colours what Skin Smooth selects.
 //!
 //! *Amount* blends with the original. Alpha is kept.
 
@@ -70,7 +72,14 @@ const OWN: &[ParamDef] = &[
     slider("shadows", "Soften Shadows %", 0.0, -100.0, 100.0, -100.0, 100.0, 0),
     slider("shadowThreshold", "Shadow Threshold %", 60.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
-pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
+/// Added in 1.24.
+const MORE: &[ParamDef] = &[
+    // Edge Blur and Skin Smooth: the matte of where they work (layer px).
+    slider("growEdges", "Grow Edges", 0.0, -100.0, 100.0, -20.0, 20.0, 1),
+    slider("softenMatte", "Soften Matte", 0.0, 0.0, 200.0, 0.0, 30.0, 1),
+    color("skinTint", "Skin Tint", [1.0, 1.0, 1.0, 1.0]),
+];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() + MORE.len() }>(&[OWN, FILTER, MORE]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.edgeblur",
@@ -92,12 +101,13 @@ pub fn box_mean<const N: usize>(v: &[[f32; N]], w: usize, h: usize, r: usize) ->
 
 /// [`box_mean`] over `(2·rx + 1) × (2·ry + 1)`.
 pub fn box_mean_xy<const N: usize>(v: &[[f32; N]], w: usize, h: usize, rx: usize, ry: usize) -> Vec<[f32; N]> {
-    box_mean_into(v.to_vec(), w, h, rx, ry)
+    box_mean_into(v.to_vec(), w, h, [rx, ry], [0.0; 2])
 }
 
-/// [`box_mean_xy`] that gives up `v`: the result is made in its place (a buffer less).
-fn box_mean_into<const N: usize>(mut v: Vec<[f32; N]>, w: usize, h: usize, rx: usize, ry: usize) -> Vec<[f32; N]> {
-    let n = (2 * rx + 1) as f64;
+/// [`box_mean_xy`] that gives up `v`: the result is made in its place (a buffer less). The next
+/// value at each end of a window counts `part` as much as the others.
+fn box_mean_into<const N: usize>(mut v: Vec<[f32; N]>, w: usize, h: usize, [rx, ry]: [usize; 2], part: [f64; 2]) -> Vec<[f32; N]> {
+    let n = (2 * rx + 1) as f64 + 2.0 * part[0];
     let at = |src: &[[f32; N]], x: isize, y: isize| -> [f32; N] {
         let (x, y) = (x.clamp(0, w as isize - 1) as usize, y.clamp(0, h as isize - 1) as usize);
         src.get(y * w + x).copied().unwrap_or([0.0; N])
@@ -116,8 +126,15 @@ fn box_mean_into<const N: usize>(mut v: Vec<[f32; N]>, w: usize, h: usize, rx: u
             }
             for (x, o) in row.iter_mut().enumerate() {
                 let x = x as isize;
-                *o = acc.map(|a| (a / n) as f32);
                 let (add, sub) = (at(&v, x + ri + 1, y), at(&v, x - ri, y));
+                if part[0] == 0.0 {
+                    *o = acc.map(|a| (a / n) as f32);
+                } else {
+                    let end = at(&v, x - ri - 1, y);
+                    for c in 0..N {
+                        o[c] = ((acc[c] + part[0] * f64::from(end[c] + add[c])) / n) as f32;
+                    }
+                }
                 for c in 0..N {
                     acc[c] += f64::from(add[c]) - f64::from(sub[c]);
                 }
@@ -125,7 +142,7 @@ fn box_mean_into<const N: usize>(mut v: Vec<[f32; N]>, w: usize, h: usize, rx: u
         }
     });
     // The column pass, a block of columns per job, walked row by row.
-    let n = (2 * ry + 1) as f64;
+    let n = (2 * ry + 1) as f64 + 2.0 * part[1];
     let ri = ry as isize;
     let blocks = if par::threads() > 1 { (par::threads() * 2).min(w) } else { 1 };
     let per = w.div_ceil(blocks.max(1)).max(1);
@@ -153,10 +170,18 @@ fn box_mean_into<const N: usize>(mut v: Vec<[f32; N]>, w: usize, h: usize, rx: u
             }
         }
         for (y, out) in dst.iter_mut().enumerate() {
-            for (o, acc) in out.iter_mut().zip(&acc) {
-                *o = acc.map(|a| (a / n) as f32);
-            }
             let y = y as isize;
+            if part[1] == 0.0 {
+                for (o, acc) in out.iter_mut().zip(&acc) {
+                    *o = acc.map(|a| (a / n) as f32);
+                }
+            } else {
+                for (((o, acc), a), b) in out.iter_mut().zip(&acc).zip(row(y - ri - 1)).zip(row(y + ri + 1)) {
+                    for c in 0..N {
+                        o[c] = ((acc[c] + part[1] * f64::from(a[c] + b[c])) / n) as f32;
+                    }
+                }
+            }
             for ((acc, add), sub) in acc.iter_mut().zip(row(y + ri + 1)).zip(row(y - ri)) {
                 for c in 0..N {
                     acc[c] += f64::from(add[c]) - f64::from(sub[c]);
@@ -173,16 +198,38 @@ pub fn guided(c: &[[f32; 3]], w: usize, h: usize, r: usize, eps: f32) -> Vec<[f3
     guided_xy(c, w, h, [r, r], eps)
 }
 
-/// [`guided`] over windows of radius `r = [across, down]`.
+/// [`guided`] over windows of radius `r = [across, down]`. Wide windows are averaged on a grid
+/// of 2 × 2 pixels: the averages (of every pixel) and the lines fitted to them change so slowly
+/// there that a quarter of the work gives the same picture. (Not with a tiny `eps`, as in Deband:
+/// there the lines turn sharply at every edge.)
 pub fn guided_xy(c: &[[f32; 3]], w: usize, h: usize, r: [usize; 2], eps: f32) -> Vec<[f32; 3]> {
     let lum = |p: &[f32; 3]| LUMA_709[0] * p[0] + LUMA_709[1] * p[1] + LUMA_709[2] * p[2];
     // I, I², p0..2, I·p0..2
-    let stats: Vec<[f32; 8]> = par::map(c.len(), |j| {
-        let p = &c[j];
+    let stat = |p: &[f32; 3]| {
         let i = lum(p);
         [i, i * i, p[0], p[1], p[2], i * p[0], i * p[1], i * p[2]]
-    });
-    let m = box_mean_into(stats, w, h, r[0], r[1]);
+    };
+    let coarse = r[0].min(r[1]) >= HALF_FROM && w.min(h) >= 16 && eps >= 2.4e-3;
+    let (gw, gh) = if coarse { (w.div_ceil(2), h.div_ceil(2)) } else { (w, h) };
+    // A window of 2r + 1 pixels in grid cells of two: r + ½ cells, the last ones in part.
+    let part = if coarse { r.map(|r| if r % 2 == 0 { 0.75 } else { 0.25 }) } else { [0.0; 2] };
+    let r = if coarse { r.map(|r| (r - 1) / 2) } else { r };
+    let stats: Vec<[f32; 8]> = if coarse {
+        par::map(gw * gh, |j| {
+            let (x, y) = (j % gw * 2, j / gw * 2);
+            let mut sum = [0.0f32; 8];
+            for (x, y) in [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)] {
+                let s = stat(&c[y.min(h - 1) * w + x.min(w - 1)]);
+                for (o, v) in sum.iter_mut().zip(s) {
+                    *o += v * 0.25;
+                }
+            }
+            sum
+        })
+    } else {
+        par::map(c.len(), |j| stat(&c[j]))
+    };
+    let m = box_mean_into(stats, gw, gh, r, part);
     let ab: Vec<[f32; 6]> = par::map(m.len(), |j| {
         let s = &m[j];
         let var = (s[1] - s[0] * s[0]).max(0.0);
@@ -196,11 +243,64 @@ pub fn guided_xy(c: &[[f32; 3]], w: usize, h: usize, r: [usize; 2], eps: f32) ->
         o
     });
     drop(m);
-    let mab = box_mean_into(ab, w, h, r[0], r[1]);
-    par::map(c.len().min(mab.len()), |j| {
-        let (i, q) = (lum(&c[j]), &mab[j]);
+    let mab = box_mean_into(ab, gw, gh, r, part);
+    let line = |p: &[f32; 3], q: &[f32; 6]| {
+        let i = lum(p);
         [0, 1, 2].map(|k| q[k] * i + q[3 + k])
+    };
+    if !coarse {
+        return par::map(c.len().min(mab.len()), |j| line(&c[j], &mab[j]));
+    }
+    // Between the grid's cells: a pixel lies a quarter cell from its own cell's middle.
+    par::map(c.len(), |j| {
+        let (x, y) = (j % w, j / w);
+        let near = |v: usize, n: usize| (v / 2, if v % 2 == 1 { (v / 2 + 1).min(n - 1) } else { (v / 2).saturating_sub(1) });
+        let ((x0, x1), (y0, y1)) = (near(x, gw), near(y, gh));
+        let (a, b, d, e) = (&mab[y0 * gw + x0], &mab[y0 * gw + x1], &mab[y1 * gw + x0], &mab[y1 * gw + x1]);
+        let mut q = [0.0f32; 6];
+        for k in 0..6 {
+            q[k] = a[k] * 0.5625 + (b[k] + d[k]) * 0.1875 + e[k] * 0.0625;
+        }
+        line(&c[j], &q)
     })
+}
+
+/// Window radius from which [`guided_xy`] averages on the half-size grid.
+const HALF_FROM: usize = 6;
+
+/// Each value's largest (`grow`) or smallest neighbour within `r` across, or down.
+fn spread_line(v: &[f32], w: usize, h: usize, r: usize, grow: bool, across: bool) -> Vec<f32> {
+    let pick = if grow { f32::max } else { f32::min };
+    par::map(v.len(), |i| {
+        let (x, y) = (i % w, i / w);
+        let (at, n, step) = if across { (x, w, 1) } else { (y, h, w) };
+        let first = i - at * step;
+        (at.saturating_sub(r)..=(at + r).min(n - 1)).map(|k| v[first + k * step]).fold(v[i], pick)
+    })
+}
+
+/// *Grow Edges* and *Soften Matte* on the matte of where the effect works.
+fn refine(mut m: Vec<f32>, w: usize, h: usize, p: &Params, s: f64) -> Vec<f32> {
+    let px = |id: &str| {
+        let v = p.f(id) * s;
+        if v.is_finite() { v.clamp(-200.0, 200.0) } else { 0.0 }
+    };
+    let grow = px("growEdges");
+    let r = grow.abs().round().min(100.0) as usize;
+    if r > 0 {
+        m = spread_line(&spread_line(&m, w, h, r, grow > 0.0, true), w, h, r, grow > 0.0, false);
+    }
+    let soft = px("softenMatte").max(0.0);
+    let r = (soft / 2.0).ceil() as usize;
+    if soft > 0.05 {
+        let one: Vec<[f32; 1]> = par::map(m.len(), |i| [m[i]]);
+        let once = box_mean(&one, w, h, r);
+        let twice = box_mean(&once, w, h, r);
+        // Fades in over the first pixel, so an animated softness has no jump.
+        let k = soft.min(1.0) as f32;
+        m = par::map(m.len(), |i| m[i] + (twice[i][0] - m[i]) * k);
+    }
+    m
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
@@ -259,6 +359,7 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 let wide = box_mean(&one, w, h, spread);
                 edge = par::map(edge.len(), |i| (wide[i][0] * (spread as f32 + 1.0)).min(1.0).max(edge[i]));
             }
+            let edge = refine(edge, w, h, p, s);
             let done = par::map(w * h, |i| {
                 let (a, b) = (col[i], blurred[i]);
                 [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * edge[i])
@@ -288,6 +389,9 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 let d = (chroma * chroma + ((l - sl) / 3.0).powi(2)).sqrt();
                 ((range - d) / (range * 0.5)).clamp(0.0, 1.0)
             });
+            let mask = refine(mask, w, h, p, s);
+            let tint = p.color("skinTint");
+            let tint = [tint[0], tint[1], tint[2]];
             let g = guided_xy(&col, w, h, radii, keep * keep);
             let back = pct("texture", 30.0).clamp(0.0, 2.0);
             let fine = (back > 0.0).then(|| box_mean(&col, w, h, 1));
@@ -304,6 +408,9 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                     let l = lum_of(o);
                     let d = ((lift_at - l).max(0.0) * lift - (l - shine_at).max(0.0) * shine) * mask[i];
                     o = o.map(|v| v + d);
+                }
+                if tint != [1.0; 3] {
+                    o = [0, 1, 2].map(|k| o[k] * (1.0 + (tint[k] - 1.0) * mask[i]));
                 }
                 o
             });

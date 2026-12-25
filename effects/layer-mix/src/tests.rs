@@ -52,7 +52,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_LayerMix");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 29 + 14 + 1);
+    assert_eq!(flat_len(PARAMS), 29 + 14 + 1 + 3);
 }
 
 #[test]
@@ -200,4 +200,16 @@ fn inputs_and_result_can_be_graded_and_blurred() {
         let o = run(front, Some(back), &[(id, &[6.0])]).unwrap();
         assert!(o[10 * W + 23][3] > 0.001 && o[10 * W + 20][3] < 0.5, "{id}");
     }
+}
+
+#[test]
+fn convolve_kernel_width_height_and_brightness() {
+    let mut dot = vec![[0.0, 0.0, 0.0, 1.0]; W * H];
+    dot[10 * W + 20] = [1.0; 4];
+    let block: Vec<Px> = (0..W * H).map(|i| if (8..12).contains(&(i / W)) && (18..22).contains(&(i % W)) { [1.0; 4] } else { [0.0; 4] }).collect();
+    let go = |id: &'static str, v: f64| run(&dot, Some(&block), &[("mode", &[6.0]), ("kernelSize", &[3.0]), ("boost", &[0.0]), (id, &[v])]).unwrap();
+    let plain = go("convBright", 100.0);
+    assert!(go("kernelWide", 300.0)[10 * W + 23][0] > 0.01 && plain[10 * W + 23][0] == 0.0);
+    assert!(go("kernelTall", 300.0)[13 * W + 20][0] > 0.01 && plain[13 * W + 20][0] == 0.0);
+    assert!((go("convBright", 200.0)[10 * W + 20][0] - 2.0 * plain[10 * W + 20][0]).abs() < 1e-5);
 }

@@ -21,8 +21,8 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_Textures");
     assert_eq!(v["category"], "Majestic VFX");
     // 11 original parameters (18 values), 22 newer ones (one of them a colour), then two
-    // switches, two colours and two sliders.
-    assert_eq!(flat_len(PARAMS), 18 + 22 + 3 + 12);
+    // switches, two colours and two sliders, then eight sliders.
+    assert_eq!(flat_len(PARAMS), 18 + 22 + 3 + 12 + 8);
 }
 
 #[test]
@@ -147,4 +147,30 @@ fn detailed_noise_matches_the_plain_formula() {
             run(&img, &[("kind", &[kind as f64]), ("complexity", &[8.0])], 1.0);
         }
     }
+}
+
+#[test]
+fn softness_and_glow_width_per_colour_and_weave_octaves() {
+    let go = |kind: f64, set: &[(&str, &[f64])]| {
+        let k = [kind];
+        let mut all: Vec<(&str, &[f64])> = vec![("size", &[30.0]), ("kind", &k), ("low", &[0.0, 0.0, 0.0, 1.0]), ("high", &[1.0, 1.0, 1.0, 1.0])];
+        all.extend_from_slice(set);
+        run(&blank(), &all, 0.0)
+    };
+    for kind in [3.0, 4.0, 8.0] {
+        // All three together are the same as Softness.
+        let all = go(kind, &[("softnessR", &[300.0]), ("softnessG", &[300.0]), ("softnessB", &[300.0])]);
+        assert_eq!(all, go(kind, &[("softness", &[300.0])]), "{kind}");
+        // Only red softer: red changes, green and blue stay.
+        let (plain, red) = (go(kind, &[]), go(kind, &[("softnessR", &[500.0])]));
+        assert!(plain.data.iter().zip(&red.data).any(|(a, b)| (a[0] - b[0]).abs() > 0.05), "{kind}");
+        assert!(plain.data.iter().zip(&red.data).all(|(a, b)| (a[1] - b[1]).abs() < 1e-5 && (a[2] - b[2]).abs() < 1e-5), "{kind}");
+    }
+    let (even, wide) = (go(8.0, &[("glow", &[100.0])]), go(8.0, &[("glow", &[100.0]), ("glowBlue", &[300.0])]));
+    assert!(even.data.iter().zip(&wide.data).all(|(a, b)| a[0] == b[0] && a[1] == b[1]));
+    assert!(even.data.iter().zip(&wide.data).any(|(a, b)| (a[2] - b[2]).abs() > 0.02));
+    for id in ["weaveOctH", "weaveOctV"] {
+        assert_ne!(go(5.0, &[(id, &[4.0])]), go(5.0, &[]), "{id}");
+    }
+    assert_eq!(go(0.0, &[("softnessR", &[500.0]), ("weaveOctH", &[4.0])]), go(0.0, &[]));
 }

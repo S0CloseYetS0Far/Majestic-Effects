@@ -48,13 +48,15 @@
 // Tests may unwrap and panic: a failing test is supposed to stop.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-use majestic_core::color::{Blend, blend, light_alpha};
+use majestic_core::bokeh::kernel;
+use majestic_core::color::{Blend, blend, light_alpha, luma};
+use majestic_core::sample::{Edge, Padded};
 use majestic_core::fast;
 use majestic_core::glow::{Plan, glow, layer_sigmas, layer_weights, levels};
 use majestic_core::params::{
     AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, popup, slider,
 };
-use majestic_core::pyramid::{down2_map, up2_row};
+use majestic_core::pyramid::{down_levels, down2_map, up2, up2_row};
 use majestic_core::transition::{PROGRESS, progress};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px};
 
@@ -122,6 +124,10 @@ pub const PARAMS: &[ParamDef] = &[
     // Uneven lens dirt on the out-of-focus picture.
     slider("lensNoise", "Lens Noise %", 0.0, 0.0, 400.0, 0.0, 200.0, 0),
     slider("noiseFreq", "Noise Frequency", 40.0, 0.1, 500.0, 1.0, 100.0, 1),
+    // Added in 1.24.
+    slider("roundness", "Iris Roundness %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("rim", "Iris Rim Brightness %", 0.0, -100.0, 100.0, -100.0, 100.0, 0),
+    slider("noiseSeed", "Noise Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -192,6 +198,63 @@ fn blur_frame(frame: &mut Frame, sigma: f64, height: f64) {
     }
 }
 
+/// [`majestic_core::bokeh::iris`] with a polygon's sides bent towards a circle (`round`, 0–1)
+/// and the disc's rim brighter (`rim` > 0) or dimmer than its middle.
+#[allow(clippy::too_many_arguments)]
+fn shaped_iris(img: &Image, radius: f32, blades: u32, turn: f32, boost: f32, thr: f32, round: f32, rim: f32) -> Image {
+    let (w, h) = (img.width, img.height);
+    if radius < 0.5 || w == 0 || h == 0 {
+        return img.clone();
+    }
+    let mut lit = img.clone();
+    if boost > 0.0 {
+        majestic_core::par::each(&mut lit.data, |_, px| {
+            if px[3] <= 1e-6 {
+                return;
+            }
+            let l = luma([px[0], px[1], px[2]]) / px[3];
+            let k = 1.0 + boost * smooth((l - thr) / fast::max(1.0 - thr, 0.05));
+            *px = [px[0] * k, px[1] * k, px[2] * k, px[3]];
+        });
+    }
+    let mut level = 0u32;
+    while level < 4 && radius / (1u32 << level) as f32 > 6.0 && (w >> (level + 1)) >= 8 && (h >> (level + 1)) >= 8 {
+        level += 1;
+    }
+    let small = down_levels(&lit, level);
+    let r = radius / (1u32 << level) as f32;
+    let n = ((r * r * 0.8) as usize).clamp(16, 48);
+    let disc = kernel(n, 0, turn);
+    let mut ker = kernel(n, blades, turn);
+    for (k, c) in ker.iter_mut().zip(&disc) {
+        *k = [k[0] + (c[0] - k[0]) * round, k[1] + (c[1] - k[1]) * round];
+    }
+    // Weight by the sample's distance from the middle, as on the round disc.
+    let wts: Vec<f32> = disc.iter().map(|c| fast::max(1.0 + rim * (2.0 * (c[0] * c[0] + c[1] * c[1]) - 1.0), 0.0)).collect();
+    let total = fast::max(wts.iter().sum(), 1e-6);
+    let (sw, sh) = (small.width, small.height);
+    let src = Padded::new(&small, Edge::Repeat);
+    let mut out = Image::new(sw, sh);
+    majestic_core::par::rows(&mut out.data, sw, |y0, band| {
+        for (i, o) in band.iter_mut().enumerate() {
+            let (x, y) = ((i % sw) as f32 + 0.5, (y0 + i / sw) as f32 + 0.5);
+            let mut acc = [0.0f32; 4];
+            for (k, wt) in ker.iter().zip(&wts) {
+                let q = src.at(x + k[0] * r, y + k[1] * r);
+                for c in 0..4 {
+                    acc[c] += q[c] * wt;
+                }
+            }
+            *o = acc.map(|v| v / total);
+        }
+    });
+    let mut big = out;
+    for l in (0..level).rev() {
+        big = up2(&big, w.div_ceil(1 << l), h.div_ceil(1 << l));
+    }
+    big
+}
+
 pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
@@ -227,7 +290,14 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             let turn = (fin(p.f("irisRotation"), 0.0) as f32).to_radians();
             let boost = (fin(p.f("irisBoost"), 200.0).clamp(0.0, 2000.0) / 100.0) as f32 * f;
             let thr = (p.f("irisThreshold") / 100.0) as f32;
-            let o = majestic_core::bokeh::iris(&Image::from_pixels(w, h, frame.pixels), r, blades, turn, boost, thr);
+            let pct = |id: &str| (fin(p.f(id), 0.0).clamp(-100.0, 100.0) / 100.0) as f32;
+            let (round, rim) = (if blades >= 3 { pct("roundness").max(0.0) } else { 0.0 }, pct("rim"));
+            let img = Image::from_pixels(w, h, frame.pixels);
+            let o = if round == 0.0 && rim == 0.0 {
+                majestic_core::bokeh::iris(&img, r, blades, turn, boost, thr)
+            } else {
+                shaped_iris(&img, r, blades, turn, boost, thr, round, rim)
+            };
             if o.data.len() == frame.pixels.len() {
                 majestic_core::par::copy(frame.pixels, &o.data);
             }
@@ -237,7 +307,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         let grain = (p.f("lensNoise") / 100.0) as f32 * f;
         if grain > 0.0 {
             let freq = p.f("noiseFreq") as f32 / w as f32;
-            let noise = majestic_core::noise::Gradient::new(0xb10);
+            let noise = majestic_core::noise::Gradient::new(0xb10 ^ (p.f("noiseSeed") as u32).wrapping_mul(0x9e37_79b9));
             let step = majestic_core::fill::grid_step(1.0 / freq.max(1e-9));
             let dirt = majestic_core::fill::coarse_field(w, h, step, |x, y| [fast::max(1.0 + grain * noise.at(x * freq, y * freq, 0.5), 0.0); 4]);
             majestic_core::par::each(frame.pixels, |i, o| {

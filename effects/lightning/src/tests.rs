@@ -122,6 +122,25 @@ fn second_pass_controls() {
     }
     // Merging keeps the line: short pieces of a thick line become few.
     let s = segments([0.0, 0.0], [100.0, 0.0], 8, 0.0, 0, 0.0, 40.0, 1, 35.0, 0.6);
-    let m = merge(&s);
+    let m = merge(&s, 0.0);
     assert!(m.len() < s.len() / 2 && m[0].a == [0.0, 0.0] && m[m.len() - 1].b == [100.0, 0.0]);
+}
+
+#[test]
+fn hue_variation_and_leaning_in_space() {
+    let base = [("bolts", &[4.0][..])];
+    let go = |more: &[(&'static str, &'static [f64])]| {
+        let mut v: Vec<(&str, &[f64])> = base.to_vec();
+        v.extend_from_slice(more);
+        run(&black(), &v, 0.0)
+    };
+    let plain = go(&[]);
+    assert_eq!(go(&[("varyHue", &[0.0]), ("swivel", &[0.0]), ("tilt", &[0.0])]), plain);
+    for id in ["varyHue", "varyBranchHue", "swivel", "tilt"] {
+        let v: &[f64] = if id.starts_with("vary") { &[100.0] } else { &[60.0] };
+        let out = go(&[(id, v)]);
+        assert_ne!(out, plain, "{id}");
+        assert!(out.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
+    }
+    go(&[("swivel", &[90.0]), ("tilt", &[1e7]), ("varyHue", &[100.0]), ("coreBlur", &[500.0]), ("bolts", &[16.0])]);
 }

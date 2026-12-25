@@ -19,7 +19,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_LightLeak");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), (9 + 28 + 11) + 4 * (3 + 1 + 1) + 2);
+    assert_eq!(flat_len(PARAMS), (9 + 28 + 11 + 3) + 4 * (3 + 1 + 1) + 2 + 3 * 2);
 }
 
 #[test]
@@ -100,4 +100,16 @@ fn each_colour_has_its_own_size_brightness_and_speed() {
     }
     let noisy: [(&str, &[f64]); 1] = [("noiseAmp", &[100.0])];
     assert_ne!(run(&grey(), &[noisy[0], ("noiseHeight", &[20.0])], 1.3), run(&grey(), &noisy, 1.3));
+}
+
+#[test]
+fn each_colour_group_turns_and_moves_on_its_own() {
+    let flat = |set: &[(&str, &[f64])]| with(PARAMS, [200.0, 100.0], set);
+    let at = |set: &[(&str, &[f64])]| blobs(&Params::new(PARAMS, &flat(set)), 200.0, 100.0, 1.0);
+    let plain = at(&[]);
+    let moved = at(&[("shift2", &[150.0, 50.0]), ("angle2", &[90.0])]);
+    assert_eq!(moved[0].c, plain[0].c);
+    assert_eq!(moved[1].c, [plain[1].c[0] + 50.0, plain[1].c[1]]);
+    assert_eq!(moved[0].cos, plain[0].cos);
+    assert!((moved[1].cos - plain[1].cos).abs() > 1e-3 || (moved[1].sin - plain[1].sin).abs() > 1e-3);
 }

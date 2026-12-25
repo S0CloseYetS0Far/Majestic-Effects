@@ -340,7 +340,7 @@ fn main() {
         }
         Some("--check") => {
             let only = args.get(1).map(String::as_str);
-            check(&served(), only);
+            check(&served(), only, args.get(2).map(String::as_str));
             0
         }
         Some("--stress") => {
@@ -981,7 +981,40 @@ fn test_picture(w: usize, h: usize, shift: f64) -> Vec<Px> {
 
 /// [`test_picture`], drawn once and then copied, so the bench times the effect and not the
 /// drawing of its input.
+///
+/// The time it takes is added to [`HOST_NANOS`]: it's the host's work, not the effect's.
 fn bench_frame(w: usize, h: usize, shift: f64) -> Vec<Px> {
+    let t = std::time::Instant::now();
+    let px = drawn_frame(w, h, shift);
+    HOST_NANOS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    px
+}
+
+/// Time spent in [`bench_frame`] so far.
+static HOST_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the effect refuses to work with these settings, as those do that need a layer chosen.
+fn needs_layer(e: &Effect, flat: &[f64]) -> bool {
+    let (w, h) = (64, 36);
+    let mut px = test_picture(w, h, 0.0);
+    let mut frame = Frame { width: w, height: h, pixels: &mut px, scale: 1.0 };
+    let params = Params::new(e.def.params, flat);
+    let done = match e.kind {
+        Kind::Still(f) => f(&mut frame, &params, 0.5),
+        Kind::Time(f) => f(&mut frame, &params, 0.55, &mut BenchHost { w, h, flat: flat.to_vec() }),
+    };
+    matches!(done, Err(majestic_core::Error::Message(_)))
+}
+
+/// Milliseconds `f` takes, without the frames it asks the bench's host for.
+fn effect_ms(f: impl FnOnce()) -> f64 {
+    let host = || HOST_NANOS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+    let (t, before) = (std::time::Instant::now(), host());
+    f();
+    (t.elapsed().as_secs_f64() * 1000.0 - (host() - before)).max(0.0)
+}
+
+fn drawn_frame(w: usize, h: usize, shift: f64) -> Vec<Px> {
     use std::sync::Mutex;
     static DRAWN: Mutex<Vec<(usize, usize, f64, Vec<Px>)>> = Mutex::new(Vec::new());
     let mut d = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
@@ -1021,8 +1054,9 @@ impl TimeHost for BenchHost {
 
 /// Prints a checksum of every effect's picture at its defaults, at each popup option, with each
 /// checkbox flipped and with all sliders half way: run it before and after a speed-up and
-/// compare the two lists to see that no picture changed. `only` limits it to one effect name.
-fn check(effects: &[Effect], only: Option<&str>) {
+/// compare the two lists to see that no picture changed. `only` limits it to one effect name;
+/// with a folder in `save`, each picture is also written there as raw 32-bit RGBA floats.
+fn check(effects: &[Effect], only: Option<&str>, save: Option<&str>) {
     use majestic_core::params::Kind as P;
     let (w, h) = (640usize, 360usize);
     // Coloured, textured and partly transparent, unlike the bench's grey card.
@@ -1076,6 +1110,13 @@ fn check(effects: &[Effect], only: Option<&str>) {
             .is_ok();
             let sum = px.iter().flatten().fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ u64::from(v.to_bits())).wrapping_mul(0x100_0000_01b3));
             println!("{} {name} {sum:016x}{}", e.def.name, if ok { "" } else { " error" });
+            if let Some(dir) = save {
+                let bytes: Vec<u8> = px.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+                let file = std::path::Path::new(dir).join(format!("{} {name}.f32", e.def.name));
+                if let Err(e) = std::fs::write(&file, bytes) {
+                    println!("  can't write {}: {e}", file.display());
+                }
+            }
         }
     }
 }
@@ -1095,9 +1136,10 @@ fn bench(effects: &[Effect], w: usize, h: usize) {
         } else {
             vec![]
         };
-        // Layer parameters name a layer (the bench host serves any of them).
+        // Where the effect needs one, layer parameters name a layer (the bench host serves any).
         let chosen: &[f64] = &[1.0];
-        for p in e.def.params.iter().filter(|p| matches!(p.kind, majestic_core::params::Kind::Layer)) {
+        let needs = needs_layer(e, &with(e.def.params, [w as f64, h as f64], &set));
+        for p in e.def.params.iter().take_while(|_| needs).filter(|p| matches!(p.kind, majestic_core::params::Kind::Layer)) {
             set.push((p.id, chosen));
         }
         let flat = with(e.def.params, [w as f64, h as f64], &set);
@@ -1105,7 +1147,7 @@ fn bench(effects: &[Effect], w: usize, h: usize) {
         let mut sum = 0u64;
         for _ in 0..3 {
             let mut px = picture.clone();
-            let t = Instant::now();
+            let (t, host_before) = (Instant::now(), HOST_NANOS.load(std::sync::atomic::Ordering::Relaxed));
             let mut frame = Frame {
                 width: w,
                 height: h,
@@ -1126,7 +1168,8 @@ fn bench(effects: &[Effect], w: usize, h: usize) {
                 }
             }
             .is_ok();
-            best = best.min(t.elapsed().as_secs_f64());
+            let host = HOST_NANOS.load(std::sync::atomic::Ordering::Relaxed) - host_before;
+            best = best.min(t.elapsed().as_secs_f64() - host as f64 / 1e9);
             // A checksum of the exact bits, to compare runs with different thread counts.
             sum = px.iter().flatten().fold(0xcbf2_9ce4_8422_2325u64, |h, v| {
                 (h ^ u64::from(v.to_bits())).wrapping_mul(0x100_0000_01b3)

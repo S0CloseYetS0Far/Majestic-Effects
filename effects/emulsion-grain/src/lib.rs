@@ -288,7 +288,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let time = if hold > 1.0 && time.is_finite() { (time * 24.0 / hold + 1e-6).floor() * hold / 24.0 } else { time };
     let seed = frame_seed(p.f("seed"), time, p.e("animate") == 0);
     let octaves = p.f("octaves").round().clamp(1.0, 6.0) as usize;
-    let noise = octave_grain(w, h, p.f("size") * frame.scale, seed, octaves);
+    let mut noise = octave_grain(w, h, p.f("size") * frame.scale, seed, octaves);
     // Per channel: the colour grain of each channel at its own size (film's blue layer is
     // typically the coarsest), and each channel's amount.
     let pc = |id: &str| {
@@ -297,18 +297,22 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     };
     let amt = [pc("redAmount"), pc("greenAmount"), pc("blueAmount")];
     let sizes = [pc("redSize"), pc("greenSize"), pc("blueSize")];
-    let own: Vec<Option<Image>> = sizes
-        .iter()
-        .enumerate()
-        .map(|(c, k)| ((k - 1.0).abs() > 1e-3).then(|| octave_grain(w, h, p.f("size") * frame.scale * f64::from(k.max(0.1)), seed ^ (0x51 + c as u32), octaves)))
-        .collect();
+    // A field of its own replaces its channel of the shared one at once: five whole pictures of
+    // grain would not fit a plug-in's memory at 4K.
+    let mut own = |c: usize, img: Image| majestic_core::par::each(&mut noise.data, |i, n| n[c] = img.data[i][c]);
+    for (c, k) in sizes.iter().enumerate() {
+        if (k - 1.0).abs() > 1e-3 {
+            own(c, octave_grain(w, h, p.f("size") * frame.scale * f64::from(k.max(0.1)), seed ^ (0x51 + c as u32), octaves));
+        }
+    }
     let mono_size = pc_wide(p.f("monoSize"));
     let mono_octaves = match p.f("monoOctaves").round().clamp(0.0, 6.0) as usize {
         0 => octaves,
         n => n,
     };
-    let mono = ((mono_size - 1.0).abs() > 1e-3 || mono_octaves != octaves)
-        .then(|| octave_grain(w, h, p.f("size") * frame.scale * f64::from(mono_size), seed, mono_octaves));
+    if (mono_size - 1.0).abs() > 1e-3 || mono_octaves != octaves {
+        own(3, octave_grain(w, h, p.f("size") * frame.scale * f64::from(mono_size), seed, mono_octaves));
+    }
     let k = (p.f("color") / 100.0) as f32;
     let norm = 1.0 / ((1.0 - k) * (1.0 - k) + k * k).sqrt();
     let (wm, wc) = ((1.0 - k) * norm, k * norm);
@@ -322,7 +326,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let same = pos[0] == pos[1] && pos[1] == pos[2];
     let tint = p.color("tint");
     let amt = [0, 1, 2].map(|c| amt[c] * tint[c].clamp(0.0, 100.0));
-    let n = Noise { main: &noise, own: &own, mono: mono.as_ref(), amt, wm, wc };
+    let n = Noise { field: &noise, amt, wm, wc };
     if same && mids == 1.0 && pos[0] == 0.5 {
         apply(frame, &n, |l| [sigma * response(l, sh, hi); 3]);
     } else {
@@ -331,11 +335,9 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     Ok(())
 }
 
-/// The grain fields and how much of each each channel takes.
+/// The grain field (one per colour and the shared one) and how much of each a channel takes.
 struct Noise<'a> {
-    main: &'a Image,
-    own: &'a [Option<Image>],
-    mono: Option<&'a Image>,
+    field: &'a Image,
     amt: [f32; 3],
     wm: f32,
     wc: f32,
@@ -343,21 +345,11 @@ struct Noise<'a> {
 
 /// Adds the grain, `strength` of it per channel at each brightness.
 fn apply(frame: &mut Frame, grain: &Noise, strength: impl Fn(f32) -> [f32; 3] + Sync) {
-    let Noise { main: noise, own, mono: other, amt, wm, wc } = *grain;
+    let Noise { field: noise, amt, wm, wc } = *grain;
     let w = frame.width;
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         let noise_rows = noise.data.get(y0 * w..).unwrap_or_default();
-        for (j, (o, n)) in band.iter_mut().zip(noise_rows).enumerate() {
-            let i = y0 * w + j;
-            let mut n = *n;
-            for c in 0..3 {
-                if let Some(img) = &own[c] {
-                    n[c] = img.data.get(i).map_or(n[c], |q| q[c]);
-                }
-            }
-            if let Some(img) = other {
-                n[3] = img.data.get(i).map_or(n[3], |q| q[3]);
-            }
+        for (o, n) in band.iter_mut().zip(noise_rows) {
             let a = o[3];
             if a <= 0.0 {
                 continue;

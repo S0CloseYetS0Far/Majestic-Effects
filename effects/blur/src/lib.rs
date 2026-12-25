@@ -14,6 +14,9 @@
 //!   Brightness*, lifted by *Offset Darks*, and mixed into the sharp picture by *Soft Amount*:
 //!   the dreamy halo of a soft-focus lens or a diffusion filter with the detail still there.
 //!
+//! In Channels each colour can also be moved on its own (*Shift Red X* …) and have its darks
+//! lifted or lowered (*Offset Red* …, *Offset Alpha*).
+//!
 //! *Width X* and *Width Y* scale the blur across and up and down (every mode). *Filter* picks
 //! the shape of the softening: Gaussian, Triangle or Box (same spread, harder-edged). In Chroma
 //! Only, *Luma Size* also softens the brightness, by its own amount.
@@ -35,6 +38,7 @@ use majestic_core::finish::FILTER;
 use majestic_core::blur::{PASSES, Past, boxes};
 use majestic_core::color::LUMA_709;
 use majestic_core::par;
+use majestic_core::sample::{Edge, Padded, Wrap};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, join, popup, slider};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS};
 
@@ -68,9 +72,22 @@ const OWN: &[ParamDef] = &[
     slider("scaleLuma", "Scale Brightness %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
     popup("output", "Output", &["Colour", "Black And White"], 0),
 ];
+const MORE: &[ParamDef] = &[
+    // Added in 1.24. Channels: each colour moved on its own (layer px) and its darks lifted.
+    slider("shiftRedX", "Shift Red X", 0.0, -4000.0, 4000.0, -100.0, 100.0, 1),
+    slider("shiftRedY", "Shift Red Y", 0.0, -4000.0, 4000.0, -100.0, 100.0, 1),
+    slider("shiftGreenX", "Shift Green X", 0.0, -4000.0, 4000.0, -100.0, 100.0, 1),
+    slider("shiftGreenY", "Shift Green Y", 0.0, -4000.0, 4000.0, -100.0, 100.0, 1),
+    slider("shiftBlueX", "Shift Blue X", 0.0, -4000.0, 4000.0, -100.0, 100.0, 1),
+    slider("shiftBlueY", "Shift Blue Y", 0.0, -4000.0, 4000.0, -100.0, 100.0, 1),
+    slider("offsetRed", "Offset Red %", 0.0, -800.0, 200.0, -50.0, 50.0, 1),
+    slider("offsetGreen", "Offset Green %", 0.0, -800.0, 200.0, -50.0, 50.0, 1),
+    slider("offsetBlue", "Offset Blue %", 0.0, -800.0, 200.0, -50.0, 50.0, 1),
+    slider("offsetAlpha", "Offset Alpha %", 0.0, -800.0, 200.0, -50.0, 50.0, 1),
+];
 /// The shared picture controls but *Offset Darks*, which the table above already has: it acts on
 /// the soft layer in Soft Focus and on the result in the other modes.
-pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + 3 }>(&[OWN, &[FILTER[0], FILTER[2], FILTER[3]]]);
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + 3 + MORE.len() }>(&[OWN, &[FILTER[0], FILTER[2], FILTER[3]], MORE]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.blur",
@@ -94,6 +111,24 @@ pub fn sigma(size: f64, scale: f64) -> f64 {
 fn soften(src: &Image, sx: f64, sy: f64, edge: usize, kind: usize) -> Image {
     let mut out = Image { width: src.width, height: src.height, data: par::to_vec(&src.data) };
     boxes(&mut out, sx, sy, [Past::Nothing, Past::Edge, Past::Mirror][edge.min(2)], [PASSES, 2, 1][kind.min(2)]);
+    out
+}
+
+/// `img` with red, green and blue each read from `by[c]` pixels back; alpha covers all four places.
+fn shifted(img: &Image, by: [[f32; 2]; 3], edge: usize) -> Image {
+    let (w, h) = (img.width, img.height);
+    let src = Padded::new(img, if edge == 0 { Edge::Transparent } else { Edge::Repeat });
+    let wrap = if edge == 2 { Wrap::Reflect } else { Wrap::No };
+    let mut out = Image { width: w, height: h, data: par::to_vec(&img.data) };
+    par::tiles(&mut out.data, w, |x, y, o| {
+        for (c, d) in by.iter().enumerate() {
+            if *d != [0.0; 2] {
+                let q = src.at(wrap.fold(x as f32 + 0.5 - d[0], w as f32), wrap.fold(y as f32 + 0.5 - d[1], h as f32));
+                o[c] = q[c];
+                o[3] = o[3].max(q[3]);
+            }
+        }
+    });
     out
 }
 
@@ -145,7 +180,17 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             let sz = [sigma(p.f("red"), s), sigma(p.f("green"), s), sigma(p.f("blue"), s)];
             let alpha = sigma(p.f("alphaSize"), s);
             let gain = ["scaleRed", "scaleGreen", "scaleBlue", "scaleAlpha"].map(|id| scale(p, id));
-            if gain == [1.0; 4] && alpha <= 0.0 && (sz.iter().all(|v| *v <= 0.0) || (wx <= 0.0 && wy <= 0.0)) {
+            let px = |id: &str| {
+                let v = (p.f(id) * s) as f32;
+                if v.is_finite() { v.clamp(-1e5, 1e5) } else { 0.0 }
+            };
+            let by = [["shiftRedX", "shiftRedY"], ["shiftGreenX", "shiftGreenY"], ["shiftBlueX", "shiftBlueY"]].map(|c| c.map(px));
+            let lift = ["offsetRed", "offsetGreen", "offsetBlue", "offsetAlpha"].map(|id| {
+                let v = p.f(id);
+                (if v.is_finite() { v.clamp(-800.0, 200.0) / 100.0 } else { 0.0 }) as f32
+            });
+            let moved = by != [[0.0; 2]; 3];
+            if !moved && lift == [0.0; 4] && gain == [1.0; 4] && alpha <= 0.0 && (sz.iter().all(|v| *v <= 0.0) || (wx <= 0.0 && wy <= 0.0)) {
                 return Ok(());
             }
             let mut out = Image { width: w, height: h, data: par::to_vec(&src.data) };
@@ -165,12 +210,25 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 let b = soft(&src, alpha, alpha);
                 par::each(&mut out.data, |i, o| o[3] = b.data[i][3]);
             }
+            if moved {
+                out = shifted(&out, by, edge);
+            }
             if gain != [1.0; 4] {
                 par::each(&mut out.data, |_, o| {
                     for c in 0..4 {
                         o[c] *= gain[c];
                     }
                     o[3] = o[3].min(1.0);
+                });
+            }
+            // Darks move, white stays.
+            if lift != [0.0; 4] {
+                par::each(&mut out.data, |_, o| {
+                    let a = (o[3] + lift[3] * (1.0 - o[3]).max(0.0)).clamp(0.0, 1.0);
+                    for c in 0..3 {
+                        o[c] = (o[c] + lift[c] * (a - o[c]).max(0.0)).max(0.0);
+                    }
+                    o[3] = a;
                 });
             }
             out

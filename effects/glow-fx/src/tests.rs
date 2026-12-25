@@ -31,7 +31,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_GlowFX");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!((PARAMS.len(), flat_len(PARAMS)), (70, 88));
+    assert_eq!((PARAMS.len(), flat_len(PARAMS)), (72, 90));
 }
 
 #[test]
@@ -179,4 +179,19 @@ fn tiny_and_hostile_inputs() {
     for mode in 0..MODES.len() {
         run(&light(0.4), &[("mode", &[mode as f64]), ("radius", &[f64::NAN]), ("noiseSize", &[1e300]), ("halEdge", &[1e300]), ("darkWidth", &[f64::INFINITY])], 1e9);
     }
+}
+
+#[test]
+fn edge_smooth_and_thin_change_the_edge_glow() {
+    let base = [("mode", &[7.0][..]), ("output", &[1.0]), ("edgeDetect", &[3.0]), ("radius", &[12.0])];
+    let go = |more: &[(&'static str, &'static [f64])]| {
+        let mut v: Vec<(&str, &[f64])> = base.to_vec();
+        v.extend_from_slice(more);
+        run(&light(0.0), &v, 0.0)
+    };
+    let sum = |i: &Image| i.data.iter().map(|p| p[0] + p[1] + p[2]).sum::<f32>();
+    let plain = go(&[]);
+    assert_eq!(go(&[("edgeSmooth", &[0.0]), ("edgeThin", &[0.0])]), plain);
+    assert!(sum(&go(&[("edgeThin", &[100.0])])) < 0.9 * sum(&plain));
+    assert_ne!(go(&[("edgeSmooth", &[4.0])]), plain);
 }

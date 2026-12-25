@@ -81,20 +81,33 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     // The pixel chosen so far and its distance.
     let src: &[Px] = frame.pixels;
     let mut best: Vec<(Px, f32)> = par::map(src.len(), |i| (src[i], distance(straight(&src[i]), target, k)));
+    // A few frames at a time: one pass over the choices for each few.
+    let choose = |best: &mut [(Px, f32)], batch: &mut Vec<Vec<Px>>| {
+        par::each(best, |i, (px, b)| {
+            for other in batch.iter() {
+                let q = other[i];
+                let d = distance(straight(&q), target, k);
+                if d < *b {
+                    (*px, *b) = (q, d);
+                }
+            }
+        });
+        batch.clear();
+    };
+    let mut batch: Vec<Vec<Px>> = Vec::with_capacity(4);
     for n in 1..frames {
         let t = time - dt * n as f64;
         if first.is_some_and(|f| t < f - 1e-9) {
             break;
         }
         let Some(other) = host.frame_at(t).filter(|o| o.len() == w * h) else { continue };
-        par::each(&mut best, |i, (px, b)| {
-            let q = other[i];
-            let d = distance(straight(&q), target, k);
-            if d < *b {
-                *px = q;
-            }
-            *b = b.min(d);
-        });
+        batch.push(other);
+        if batch.len() == 4 {
+            choose(&mut best, &mut batch);
+        }
+    }
+    if !batch.is_empty() {
+        choose(&mut best, &mut batch);
     }
     par::each(frame.pixels, |i, px| {
         let q = best[i].0;

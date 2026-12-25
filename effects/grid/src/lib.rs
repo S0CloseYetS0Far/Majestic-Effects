@@ -50,6 +50,8 @@ pub const PARAMS: &[ParamDef] = &[
     // 0: the spacing in pixels is used.
     slider("boxesX", "Boxes Across", 0.0, 0.0, 1000.0, 0.0, 64.0, 0),
     slider("boxesY", "Boxes Down", 0.0, 0.0, 1000.0, 0.0, 64.0, 0),
+    // Added in 1.24.
+    slider("bgBrightness", "Background Brightness %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -112,6 +114,15 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         if n >= 1.0 { side as f32 / n } else { px_(id, 80.0, 2.0) }.max(1.0)
     };
     let (sx, sy) = (spacing("boxesX", w, "spacingX"), spacing("boxesY", h, "spacingY"));
+    // The layer under the drawing, brightened or dimmed first.
+    let under = (fin(p.f("bgBrightness"), 100.0)).clamp(0.0, 1000.0) as f32 / 100.0;
+    if under != 1.0 {
+        majestic_core::par::each(frame.pixels, |_, px| {
+            for v in px.iter_mut().take(3) {
+                *v *= under;
+            }
+        });
+    }
     let (width, dot, soft) = (px_("width", 2.0, 0.1), px_("dot", 8.0, 0.5), px_("softness", 1.0, 0.0));
     let style = p.e("style").min(3);
     let turn = (fin(p.f("angle"), 0.0) / 360.0) as f32;

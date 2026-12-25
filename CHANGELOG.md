@@ -1,5 +1,57 @@
 # Changelog
 
+## 1.24.0 — 2026-12-26
+
+**Closer to the effects they stand in for.** About 155 new controls in 45 effects (the guide lists
+them under each effect as *Added in 1.24*). Among them: Floating Strips in M_MotionTransition,
+Grain Remove in M_Sharpen, flares on tracked spots in M_CameraFlare, floating lights and up to 16
+chromatic steps in M_PrismLens, near and far glow, cat's-eye and lens noise in M_DepthFX, boiling
+M_CloudsFX, film pulldown in M_FilmDamage, a fish-eye screen in M_VideoDamage, skin shine and
+shadows in M_Looks, a motion-vector view in M_FlowRetime, and Vertical Edges of their own in
+M_SpeedBlur, M_NoiseWarp, M_LensWarp and M_Shake.
+
+**Faster.** In Fast mode at 1080p, old and new:
+
+| Setting | 1.23 | 1.24 |
+|---|---|---|
+| M_DepthFX at its defaults | 72 ms | 36 ms |
+| M_DepthFX *Depth Defocus* | 74 ms | 40 ms |
+| M_Feedback at its defaults | 51 ms | 22 ms |
+| M_CleanPlate at its defaults | 50 ms | 31 ms |
+| M_EdgeBlur at its defaults | 43 ms | 18 ms |
+| M_Shake at its defaults | 10 ms | 6 ms |
+| M_NoiseWarp *Color Smear* | 90 ms | 49 ms |
+| M_Textures *Folded* with full complexity | 155 ms | 84 ms |
+| M_CloudsFX *Psyko* with full complexity | 122 ms | 66 ms |
+| M_ChromaSplit with 16 steps | 77 ms | 57 ms |
+
+No effect is slower at its defaults. With one slider at a time at its end, the slowest setting of
+all now takes about 110 ms (250 ms before), and 9 take more than 90 ms (37 before).
+
+**Checked for crashes and limits again.**
+
+* About 160,000 renders with random and extreme settings, in a build that checks every
+  calculation, found no crash and one kind of broken pixel: a very high Gamma could overflow in
+  M_CameraFlare. That's fixed, also in the four other effects with such a control (M_Dissolve,
+  M_EditTools, M_LightDissolve and M_Looks).
+* Standard mode was now also checked with 16,000 random *combinations* of settings against
+  EffectCraft's time and memory limits (past them, EffectCraft drops the effect and it does
+  nothing). Ten effects went past them at some extreme combinations. Those now render:
+  M_SpeedBlur with tiled or mirrored edges, also on 4K frames, M_Shake with motion blur and
+  colours shaken apart, M_BloomGlow with reflected edges on 4K frames, M_CloudsFX *Psyko*,
+  M_PrismLens, M_NightSky in small previews, M_SwishPan, M_Dissolve, M_CameraFlare and
+  M_Lightning.
+* M_Lightning took far too long with tinted Secondary Bolts at high Detail, and M_EmulsionGrain
+  needs a third less memory with grain of its own per colour.
+
+**Projects you already have** keep their look. Of 60 random old looks per effect, only two effects
+differ by more than one of 255 levels, and by at most 4: M_EdgeBlur (its wide averages are made at
+half size) and M_DepthFX (very wide blurs).
+
+New for developers: the helper's `--check <Effect> <folder>` saves the pictures it checks, and
+`tools/bench` has `--mix <count> <plugin.wasm>` for random combinations of settings and prints
+the memory a plug-in took.
+
 ## 1.23.0 — 2026-12-25
 
 **No more crashes and hangs.** Every effect was run with about 3,500 random and extreme settings,

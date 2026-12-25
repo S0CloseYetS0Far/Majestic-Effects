@@ -21,7 +21,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_Dust");
     assert_eq!(v["category"], "Majestic VFX");
     // The first 15 values, then 23 more and the noise colour.
-    assert_eq!(flat_len(PARAMS), 15 + 25 + 4);
+    assert_eq!(flat_len(PARAMS), 15 + 25 + 4 + 1);
 }
 
 #[test]
@@ -98,4 +98,13 @@ fn turbulence_and_flicker_vary() {
     assert_ne!(run(&[("varyTurb", &[100.0])]), run(&[]));
     let lit: [(&str, &[f64]); 1] = [("flicker", &[100.0])];
     assert_ne!(run(&[lit[0], ("flickerOctaves", &[4.0])]), run(&lit));
+}
+
+#[test]
+fn perspective_pushes_near_motes_outwards() {
+    let plain = run(&dark(), &[], 1.0);
+    assert_eq!(run(&dark(), &[("perspective", &[0.0])], 1.0), plain);
+    let deep = run(&dark(), &[("perspective", &[100.0])], 1.0);
+    assert_ne!(deep, plain);
+    assert!(deep.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
 }

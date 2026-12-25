@@ -84,6 +84,13 @@ pub const PARAMS: &[ParamDef] = &[
     slider("roundness", "Roundness %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
     color("glowColor", "Glow Color", [1.0, 1.0, 1.0, 1.0]),
     popup("depthFrom", "Depth From", &["Brightness", "Alpha"], 0),
+    // Added in 1.24.
+    slider("glowNearWidth", "Glow Width Near %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("glowFarWidth", "Glow Width Far %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    color("glowNearColor", "Glow Color Near", [1.0, 1.0, 1.0, 1.0]),
+    color("glowFarColor", "Glow Color Far", [1.0, 1.0, 1.0, 1.0]),
+    slider("catsEye", "Bokeh Cat's Eye %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("lensNoise", "Bokeh Lens Noise %", 0.0, 0.0, 200.0, 0.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -155,6 +162,23 @@ impl Kernel {
             };
             if r <= edge { 1.0 } else { 0.0 }
         })
+    }
+
+    /// The shape pinched to an almond (`eye` 0–1) and mottled by `noise` (0–2), as a lens
+    /// does towards its rim and with dirt in it.
+    pub fn textured(mut self, eye: f32, noise: f32) -> Kernel {
+        let grain = majestic_core::noise::Gradient::new(0x1e45);
+        for (i, v) in self.0.iter_mut().enumerate() {
+            let at = |k: usize| (k as f32 + 0.5) / KN as f32 * 2.0 - 1.0;
+            let (x, y) = (at(i % KN), at(i / KN));
+            if eye > 0.0 && (x.abs() + eye * 0.6).powi(2) + y * y > 1.0 {
+                *v = 0.0;
+            }
+            if noise > 0.0 {
+                *v *= (1.0 + noise * 2.0 * grain.fbm(x * 5.0, y * 5.0, 0.0, 2.0, 0.5)).max(0.0);
+            }
+        }
+        self
     }
 
     /// The visible part of `img` (`w` wide), fitted into the grid (aspect kept), by luminance.
@@ -284,73 +308,72 @@ pub fn depth_blur_shaped(
     sigma_max: f64,
     kernel: Option<&Kernel>,
 ) -> Vec<Px> {
-    let mut out = vec![[0.0f32; 4]; w * h];
-    let step = 1.0 / (LEVELS - 1) as f32;
-    // Level 0: the picture itself.
-    par::each(&mut out, |i, o| {
-        let wgt = (1.0 - amount[i] / step).max(0.0);
-        *o = src[i].map(|v| v * wgt);
-    });
-    let weight = |k: usize, a: f32| {
-        if k == LEVELS - 1 && a >= 1.0 { 1.0 } else { (1.0 - (a - k as f32 * step).abs() / step).max(0.0) }
+    let last = LEVELS - 1;
+    // A pixel lies between two sizes: the smaller one, and its share of the larger.
+    let place = |a: f32| {
+        let at = majestic_core::fast::clamp(a, 0.0, 1.0) * last as f32;
+        let k = (at as usize).min(last - 1);
+        (k, at - k as f32)
     };
     // Bit k: some pixel takes from blur size k. Sizes nobody uses aren't blurred.
     let part = amount.len().div_ceil(par::threads()).max(1);
     let used = par::jobs(amount.len().div_ceil(part), |j| {
-        amount[j * part..].iter().take(part).fold(0u32, |m, &a| (1..LEVELS).fold(m, |m, k| m | (u32::from(weight(k, a) > 0.0) << k)))
+        amount[j * part..].iter().take(part).fold(0u32, |m, &a| {
+            let (k, t) = place(a);
+            m | (u32::from(t < 1.0) << k) | (u32::from(t > 0.0) << (k + 1))
+        })
     })
     .into_iter()
     .fold(0, |a, b| a | b);
-    if used == 0 {
-        return out;
+    if used <= 1 {
+        return par::to_vec(src);
     }
     let base = Image::from_pixels(w, h, boosted.unwrap_or(src));
-    let mut img = Image::new(0, 0);
-    let mut sigma_prev = 0.0f64;
+    // The blur sizes and how many times smaller than the frame each is kept.
+    let mut stack: Vec<Option<(Padded, f32)>> = (0..LEVELS).map(|_| None).collect();
+    // The Gaussian so far, its pyramid level and its variance in that level's pixels.
+    let (mut img, mut level, mut have): (Option<Image>, u32, f64) = (None, 0, 0.0);
     // Gaussians build on each other, so every size up to the last used one is made.
-    // A lens shape's sizes stay small until they are mixed in (no full-size copy of each).
     for k in 1..=used.ilog2() as usize {
-        let sigma = sigma_max * k as f64 / (LEVELS - 1) as f64;
+        let sigma = sigma_max * k as f64 / last as f64;
         if let Some(kern) = kernel {
             // Each size from the picture itself (shapes don't compose like Gaussians).
-            if used & (1 << k) == 0 {
-                continue;
+            if used & (1 << k) != 0 {
+                let (conv, level) = shaped_small(&base, (sigma * 2.0) as f32, kern);
+                stack[k] = Some((Padded::new(&conv, Edge::Repeat), (1u32 << level) as f32));
             }
-            let (conv, level) = shaped_small(&base, (sigma * 2.0) as f32, kern);
-            let (conv, f) = (Padded::new(&conv, Edge::Repeat), (1u32 << level) as f32);
-            par::each(&mut out, |i, o| {
-                let wgt = weight(k, amount[i]);
-                if wgt > 0.0 {
-                    let q = conv.at(((i % w) as f32 + 0.5) / f, ((i / w) as f32 + 0.5) / f);
-                    for c in 0..4 {
-                        o[c] += q[c] * wgt;
-                    }
-                }
-            });
-            continue;
-        } else {
-            let add = (sigma * sigma - sigma_prev * sigma_prev).max(0.0).sqrt();
-            // Edges repeat: footage that fills the frame doesn't darken at its border.
-            if add > 0.05 {
-                img = blur::gaussian_edges(if img.data.is_empty() { &base } else { &img }, add, add, Edge::Repeat);
-            }
-        }
-        sigma_prev = sigma;
-        if used & (1 << k) == 0 {
             continue;
         }
-        let level = if img.data.is_empty() { &base } else { &img };
-        par::each(&mut out, |i, o| {
-            let wgt = weight(k, amount[i]);
-            if wgt > 0.0 {
-                let q = level.data[i];
-                for c in 0..4 {
-                    o[c] += q[c] * wgt;
-                }
-            }
-        });
+        // A blur this wide has nothing left that a smaller copy can't hold (while its border
+        // pixels, cut off by the frame, stay a small part of it).
+        while sigma / f64::from(2u32 << level) >= 2.5 && w.min(h) >> (level + 1) >= 32 {
+            level += 1;
+            img = Some(pyramid::down_to(img.as_ref().unwrap_or(&base), level));
+            have = (have + if level == 1 { 0.25 } else { 0.75 }) / 4.0;
+        }
+        // Reading a smaller copy between its pixels blurs by another 1/6.
+        let need = (sigma / f64::from(1u32 << level)).powi(2) - have - if level > 0 { 1.0 / 6.0 } else { 0.0 };
+        // Edges repeat: footage that fills the frame doesn't darken at its border.
+        if need > 0.0025 {
+            img = Some(blur::gaussian_edges(img.as_ref().unwrap_or(&base), need.sqrt(), need.sqrt(), Edge::Repeat));
+            have += need;
+        }
+        if used & (1 << k) != 0 {
+            stack[k] = Some((Padded::new(img.as_ref().unwrap_or(&base), Edge::Repeat), (1u32 << level) as f32));
+        }
     }
-    out
+    par::map(w * h, |i| {
+        let (k, t) = place(amount[i]);
+        let read = |k: usize| match stack.get(k) {
+            Some(Some((conv, f))) => conv.at(((i % w) as f32 + 0.5) / f, ((i / w) as f32 + 0.5) / f),
+            _ => src[i],
+        };
+        if t <= 0.0 {
+            return read(k);
+        }
+        let (a, b) = (if t < 1.0 { read(k) } else { [0.0; 4] }, read(k + 1));
+        [0, 1, 2, 3].map(|c| a[c] * (1.0 - t) + b[c] * t)
+    })
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost) -> Result<(), Error> {
@@ -433,6 +456,9 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
                 }
                 _ => None,
             };
+            let eye = pct("catsEye", 0.0);
+            let noise = (fin(p.f("lensNoise"), 0.0).clamp(0.0, 200.0) / 100.0) as f32;
+            let kernel = if eye > 0.0 || noise > 0.0 { kernel.map(|k| k.textured(eye, noise)) } else { kernel };
             let out = depth_blur_shaped(frame.pixels, boosted.as_deref(), w, h, &amount, sigma, kernel.as_ref());
             par::copy(frame.pixels, &out);
             // Haze over what is out of focus, by side.
@@ -471,22 +497,53 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             let k = (fin(p.f("glowStrength"), 100.0).clamp(0.0, 2000.0) / 100.0) as f32;
             let sigma = fin(p.f("glowRadius"), 40.0).clamp(0.0, 2000.0) * s / 2.0;
             let tint = p.color("glowColor").map(|v| v.clamp(0.0, 100.0));
-            let mut light = Image::new(w, h);
-            let src: &[Px] = frame.pixels;
-            par::each(&mut light.data, |i, o| {
-                let q = src[i];
-                let a = q[3];
-                if a <= 1e-6 {
-                    return;
+            let width = |id: &str| (fin(p.f(id), 100.0).clamp(0.0, 1000.0) / 100.0) as f32;
+            let (near_w, far_w) = (width("glowNearWidth"), width("glowFarWidth"));
+            let colour = |id: &str| p.color(id).map(|v| if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 });
+            let (near_c, far_c) = (colour("glowNearColor"), colour("glowFarColor"));
+            let src = par::to_vec(frame.pixels);
+            // The light of one side (`far`: 1 for the distant light, 0 for the near, `None` for all).
+            let layer = |far: Option<bool>, sigma: f64| {
+                let side = match far {
+                    None => [1.0; 4],
+                    Some(true) => far_c,
+                    Some(false) => near_c,
+                };
+                let mut light = Image::new(w, h);
+                par::each(&mut light.data, |i, o| {
+                    let q = src[i];
+                    let a = q[3];
+                    if a <= 1e-6 {
+                        return;
+                    }
+                    let inside = (1.0 - band(z[i]) * 10.0).clamp(0.0, 1.0);
+                    let b = Brightness::MaxChannel.of([q[0] / a, q[1] / a, q[2] / a]);
+                    let share = match far {
+                        None => 1.0,
+                        Some(true) => z[i],
+                        Some(false) => 1.0 - z[i],
+                    };
+                    let g = soft_threshold(b, thr, 0.05) * inside * k * share;
+                    *o = [q[0] * g * tint[0] * side[0], q[1] * g * tint[1] * side[1], q[2] * g * tint[2] * side[2], 0.0];
+                });
+                if sigma > 0.05 {
+                    blur::gaussian(&mut light, sigma, sigma);
                 }
-                let inside = (1.0 - band(z[i]) * 10.0).clamp(0.0, 1.0);
-                let b = Brightness::MaxChannel.of([q[0] / a, q[1] / a, q[2] / a]);
-                let g = soft_threshold(b, thr, 0.05) * inside * k;
-                *o = [q[0] * g * tint[0], q[1] * g * tint[1], q[2] * g * tint[2], 0.0];
-            });
-            if sigma > 0.05 {
-                blur::gaussian(&mut light, sigma, sigma);
-            }
+                light
+            };
+            // One layer unless near and far are told apart.
+            let light = if near_w == 1.0 && far_w == 1.0 && near_c == [1.0; 4] && far_c == [1.0; 4] {
+                layer(None, sigma)
+            } else {
+                let mut near = layer(Some(false), (sigma * f64::from(near_w)).min(1000.0));
+                let far = layer(Some(true), (sigma * f64::from(far_w)).min(1000.0));
+                par::each(&mut near.data, |i, o| {
+                    for ch in 0..3 {
+                        o[ch] += far.data[i][ch];
+                    }
+                });
+                near
+            };
             par::each(frame.pixels, |i, px| {
                 let g = light.data[i];
                 for ch in 0..3 {

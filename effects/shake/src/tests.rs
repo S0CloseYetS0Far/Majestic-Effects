@@ -24,7 +24,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Shake");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 11 + 16 + 18);
+    assert_eq!(flat_len(PARAMS), 11 + 16 + 18 + 5);
 }
 
 #[test]
@@ -137,4 +137,51 @@ fn per_axis_rates_drift_bias_distance_and_colors() {
     split("redAmp", 200.0);
     split("bluePhase", 0.2);
     split("rgbRandom", 100.0);
+}
+
+#[test]
+fn turn_and_zoom_waves_and_vertical_edges() {
+    let set: &[(&str, &[f64])] = &[("amplitude", &[0.0]), ("rotation", &[0.0]), ("waveTurn", &[5.0]), ("waveZoom", &[20.0])];
+    let at = |extra: &[(&str, &[f64])]| pose_at(&[set, extra].concat(), 0.1);
+    let plain = at(&[]);
+    for (id, v) in [("waveFreqTurn", 200.0), ("wavePhaseTurn", 90.0)] {
+        assert!(at(&[(id, &[v])]).turn != plain.turn && at(&[(id, &[v])]).zoom == plain.zoom, "{id}");
+    }
+    for (id, v) in [("waveFreqZoom", 200.0), ("wavePhaseZoom", 90.0)] {
+        assert!(at(&[(id, &[v])]).zoom != plain.zoom && at(&[(id, &[v])]).turn == plain.turn, "{id}");
+    }
+    let shaken = |e: f64, v: f64| run(&Image { width: 64, height: 48, data: vec![[0.5, 0.5, 0.5, 1.0]; 3072] }, &[("amplitude", &[30.0]), ("edges", &[e]), ("edgesY", &[v])], 0.37);
+    assert_eq!(shaken(2.0, 0.0), shaken(2.0, 3.0), "the same as Edges");
+    let empty = |o: &Image| o.data.iter().filter(|p| p[3] < 0.99).count();
+    let (both, one, none) = (empty(&shaken(2.0, 0.0)), empty(&shaken(2.0, 1.0)), empty(&shaken(0.0, 0.0)));
+    assert!(both == 0 && one > 0 && one < none, "{both} {one} {none}");
+}
+
+#[test]
+fn colours_shaken_alike_match_the_plain_average() {
+    // The same moves (red's a hair larger) read colour by colour and at once, with every edge.
+    let img = test_card(false);
+    for edges in 0..4 {
+        let e = [f64::from(edges)];
+        let set: &[(&str, &[f64])] = &[("amplitude", &[25.0]), ("rotation", &[8.0]), ("motionBlur", &[1.0]), ("blurLength", &[200.0]), ("edges", &e)];
+        let whole = run(&img, set, 0.37);
+        let apart = run(&img, &[set, &[("redAmp", &[100.0001])]].concat(), 0.37);
+        let most = whole.data.iter().zip(&apart.data).flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs())).fold(0.0, f32::max);
+        assert!(most < 0.01, "edges {edges}: {most}");
+    }
+}
+
+#[test]
+fn the_plain_part_of_a_row_is_inside() {
+    let size = [100.0, 50.0];
+    for (q, step) in [([-20.0, 10.0], [0.9, 0.1]), ([120.0, 30.0], [-1.1, 0.0]), ([5.0, 70.0], [1.0, -0.4]), ([5.0, 60.0], [1.0, 0.0])] {
+        let r = inside(q, step, size, 100);
+        for i in 0..100 {
+            let at = [q[0] + step[0] * i as f32, q[1] + step[1] * i as f32];
+            let within = (0..2).all(|k| at[k] >= 0.5 && at[k] <= size[k] - 0.5);
+            assert!(!r.contains(&i) || within, "{q:?} {i}");
+            let well = (0..2).all(|k| at[k] >= 1.1 && at[k] <= size[k] - 1.1);
+            assert!(r.contains(&i) || !well, "{q:?} {i}");
+        }
+    }
 }

@@ -148,7 +148,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_FlowRetime");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 15);
+    assert_eq!(flat_len(PARAMS), 17);
     assert_eq!(v["api"], 2, "a layer parameter needs plug-in API 2");
     assert_eq!(v["params"][10]["type"], "layer");
 }
@@ -456,4 +456,11 @@ fn emphasize_edges_still_builds_the_in_between() {
     let sharp = flow_between(&a, &b, 0.5, &s, 1.0).0;
     assert_ne!(plain, sharp);
     assert!(sharp.iter().flatten().all(|v| v.is_finite()));
+}
+
+#[test]
+fn motion_vector_view_draws_lines_along_the_motion() {
+    let out = run(half, 0.5, &[("view", &[1.0]), ("detail", &[0.0])]);
+    let green = |p: &Px| p[1] == 1.0 && p[0] == 0.2;
+    assert!(out.data.iter().filter(|p| green(p)).count() > 10);
 }

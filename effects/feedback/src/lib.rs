@@ -91,6 +91,9 @@ fn hue_matrix(theta: f32) -> [[f32; 3]; 3] {
 /// Echoes added in one pass over the sums.
 const BATCH: usize = 4;
 
+/// Tiles are this many pixels wide and high.
+const TILE: usize = 64;
+
 /// One earlier frame, ready to be added.
 struct Echo {
     img: Image,
@@ -140,64 +143,149 @@ fn sample(img: &Image, x: f32, y: f32, repeat: bool) -> Px {
     majestic_core::sample::bilinear(img, f64::from(u) + 0.5, f64::from(v) + 0.5)
 }
 
+/// One weighted echo pixel into the sums. `B` is the blend mode: Maximum and Minimum keep one
+/// echo's value, In Front stacks nearest first, the others add.
+#[inline(always)]
+fn mix<const B: usize>(o: &mut Px, v: Px) {
+    use majestic_core::fast;
+    match B {
+        4 => *o = [0, 1, 2, 3].map(|j| fast::max(o[j], v[j])),
+        6 => *o = [0, 1, 2, 3].map(|j| fast::min(o[j], v[j])),
+        5 => {
+            let under = fast::max(1.0 - o[3], 0.0);
+            *o = [0, 1, 2, 3].map(|j| o[j] + v[j] * under);
+        }
+        3 => *o = [0, 1, 2, 3].map(|j| o[j] + v[j]),
+        _ => *o = [o[0] + v[0], o[1] + v[1], o[2] + v[2], fast::max(o[3], v[3])],
+    }
+}
+
+/// The columns `x` of `0..w` where `at + x·step` lies in `lo..hi`, a little on the safe side.
+fn span(at: f64, step: f64, lo: f64, hi: f64, w: usize) -> (usize, usize) {
+    let (lo, hi) = (lo + 0.01, hi - 0.01);
+    if step.abs() < 1e-9 {
+        return if at >= lo && at < hi { (0, w) } else { (0, 0) };
+    }
+    let (a, b) = ((lo - at) / step, (hi - at) / step);
+    let (a, b) = (a.min(b).ceil().clamp(0.0, w as f64), a.max(b).floor().clamp(0.0, w as f64));
+    if a < b { (a as usize, b as usize) } else { (0, 0) }
+}
+
 impl Ctx<'_> {
-    /// Adds `echoes` to the sums, row by row and echo by echo so the reads run along each echo.
+    /// The echo's pixels for row `y` from column `x0`, scaled by a further `apart`, when it is
+    /// only moved, turned and scaled: the read runs along a straight line, so where it stays
+    /// inside the picture is known beforehand.
+    fn line(&self, e: &Echo, apart: f32, x0: usize, y: usize, out: &mut [Px]) {
+        let ((sn, cs), [cx, cy], k) = (e.rot, self.c, e.k);
+        let (iw, ih) = (e.img.width, e.img.height);
+        let small = f64::from(e.small);
+        let (dx0, dy) = (f64::from(x0 as f32 + 0.5 - cx - self.shift[0] * k), f64::from(y as f32 + 0.5 - cy - self.shift[1] * k));
+        let (sn, cs, inv) = (f64::from(sn), f64::from(cs), f64::from(e.inv * apart));
+        // Read position (pixel corners at whole numbers) at column x0, and its step.
+        let (qx, qy) = ((f64::from(cx) + (dx0 * cs + dy * sn) * inv) * small, (f64::from(cy) + (dy * cs - dx0 * sn) * inv) * small);
+        let (sx, sy) = (cs * inv * small, -sn * inv * small);
+        let (ax, bx) = span(qx - 0.5, sx, 0.0, iw as f64 - 1.0, out.len());
+        let (ay, by) = span(qy - 0.5, sy, 0.0, ih as f64 - 1.0, out.len());
+        let (from, to) = (ax.max(ay), bx.min(by));
+        let (from, to) = if from < to { (from, to) } else { (0, 0) };
+        let edge = |x: usize| self.sample(e, ((qx + x as f64 * sx) / small) as f32, ((qy + x as f64 * sy) / small) as f32);
+        // Inside: bilinear reads along the line, in 32.32 fixed point.
+        const ONE: f64 = 4_294_967_296.0;
+        let fix = |v: f64| (v * ONE) as i64;
+        let (mut u, mut v, su, sv) = (fix(qx - 0.5 + from as f64 * sx), fix(qy - 0.5 + from as f64 * sy), fix(sx), fix(sy));
+        for (x, o) in out.iter_mut().enumerate() {
+            if x < from || x >= to {
+                *o = edge(x);
+                continue;
+            }
+            let i = (v >> 32) as usize * iw + (u >> 32) as usize;
+            let (tx, ty) = ((u as u32 >> 8) as f32 * (1.0 / 16_777_216.0), (v as u32 >> 8) as f32 * (1.0 / 16_777_216.0));
+            if let (Some([a, b]), Some([c, d])) = (e.img.data.get(i..i + 2), e.img.data.get(i + iw..i + iw + 2)) {
+                *o = [0, 1, 2, 3].map(|j| {
+                    let top = a[j] + (b[j] - a[j]) * tx;
+                    top + (c[j] + (d[j] - c[j]) * tx - top) * ty
+                });
+            }
+            u += su;
+            v += sv;
+        }
+    }
+
+    /// The echo's pixels for row `y` from column `x0`, pushed about by the warp and the scatter.
+    fn warped(&self, e: &Echo, apart: f32, x0: usize, y: usize, out: &mut [Px]) {
+        use majestic_core::noise::{hash2, hash32, unit};
+        let ((sn, cs), [cx, cy], k) = (e.rot, self.c, e.k);
+        let dy = y as f32 + 0.5 - cy - self.shift[1] * k;
+        let scatter = [self.scatter[0] * k, self.scatter[1] * k];
+        let inv = e.inv * apart;
+        for (x, o) in (x0..).zip(out.iter_mut()) {
+            let dx = x as f32 + 0.5 - cx - self.shift[0] * k;
+            // Output point back to the echo: unturn, unscale.
+            let (rx, ry) = ((dx * cs + dy * sn) * inv, (-dx * sn + dy * cs) * inv);
+            let i = y * self.w + x;
+            let (mut wx, mut wy) = self.warp.and_then(|f| f.get(i)).map_or((0.0, 0.0), |d| (d[0] * k, d[1] * k));
+            if scatter != [0.0; 2] {
+                let hh = hash2(i as u32, k as u32, 0xd1f);
+                wx += (unit(hh) - 0.5) * 2.0 * scatter[0];
+                wy += (unit(hash32(hh)) - 0.5) * 2.0 * scatter[1];
+            }
+            *o = self.sample(e, cx + rx + wx, cy + ry + wy);
+        }
+    }
+
+    /// The echo at a point of the frame, wrapped if asked for.
+    #[inline(always)]
+    fn sample(&self, e: &Echo, x: f32, y: f32) -> Px {
+        let repeat = self.wrap != Wrap::No;
+        let (x, y) = if repeat { (self.wrap.fold(x, self.w as f32), self.wrap.fold(y, self.h as f32)) } else { (x, y) };
+        sample(&e.img, x * e.small, y * e.small, repeat)
+    }
+
+    /// Adds `echoes` to the sums.
     fn add(&self, acc: &mut [Px], echoes: &[Echo]) {
+        match self.blend {
+            3 => self.add_as::<3>(acc, echoes),
+            4 => self.add_as::<4>(acc, echoes),
+            5 => self.add_as::<5>(acc, echoes),
+            6 => self.add_as::<6>(acc, echoes),
+            _ => self.add_as::<0>(acc, echoes),
+        }
+    }
+
+    fn add_as<const B: usize>(&self, acc: &mut [Px], echoes: &[Echo]) {
         if echoes.is_empty() {
             return;
         }
-        let (w, [cx, cy], wrap) = (self.w, self.c, self.wrap);
-        let (wf, hf) = (w as f32, self.h as f32);
+        let w = self.w;
+        let straight = self.warp.is_none() && self.scatter == [0.0; 2];
+        // Tile by tile: a turned echo is read across many of its rows, and only a small piece of
+        // it stays in the processor's cache.
         par::rows(acc, w, |y0, band| {
-            for (row, out) in band.chunks_exact_mut(w).enumerate() {
-                let y = y0 + row;
-                for e in echoes {
-                    let k = e.k;
-                    let (sn, cs) = e.rot;
-                    let dy = y as f32 + 0.5 - cy - self.shift[1] * k;
-                    let scatter = [self.scatter[0] * k, self.scatter[1] * k];
-                    let diffused = scatter != [0.0, 0.0];
-                    for (x, o) in out.iter_mut().enumerate() {
-                        let dx = x as f32 + 0.5 - cx - self.shift[0] * k;
-                        // Output point back to the echo: unturn, unscale.
-                        let (rx, ry) = ((dx * cs + dy * sn) * e.inv, (-dx * sn + dy * cs) * e.inv);
-                        let (mut wx, mut wy) = self.warp.and_then(|f| f.get(y * w + x)).map_or((0.0, 0.0), |d| (d[0] * k, d[1] * k));
-                        if diffused {
-                            let hh = majestic_core::noise::hash2((y * w + x) as u32, k as u32, 0xd1f);
-                            wx += (majestic_core::noise::unit(hh) - 0.5) * 2.0 * scatter[0];
-                            wy += (majestic_core::noise::unit(majestic_core::noise::hash32(hh)) - 0.5) * 2.0 * scatter[1];
-                        }
-                        let read = |a: f32| {
-                            let (mut qx, mut qy) = (cx + rx * a + wx, cy + ry * a + wy);
-                            if wrap != Wrap::No {
-                                (qx, qy) = (wrap.fold(qx, wf), wrap.fold(qy, hf));
-                            }
-                            sample(&e.img, qx * e.small, qy * e.small, wrap != Wrap::No)
-                        };
-                        let mut q = read(1.0);
+            let (mut echo, mut red, mut blue) = ([[0.0f32; 4]; TILE], [[0.0f32; 4]; TILE], [[0.0f32; 4]; TILE]);
+            for (block, rows) in band.chunks_mut(w * TILE).enumerate() {
+                for (x0, e) in (0..w).step_by(TILE).flat_map(|x0| echoes.iter().map(move |e| (x0, e))) {
+                    for (row, line) in rows.chunks_exact_mut(w).enumerate() {
+                        let y = y0 + block * TILE + row;
+                        let out = &mut line[x0..(x0 + TILE).min(w)];
+                        let n = out.len();
+                        let read = |apart: f32, buf: &mut [Px]| if straight { self.line(e, apart, x0, y, buf) } else { self.warped(e, apart, x0, y, buf) };
+                        read(1.0, &mut echo[..n]);
                         if let Some(apart) = e.apart {
-                            let (r, b) = (read(apart[0]), read(apart[1]));
-                            q = [r[0], q[1], b[2], (r[3] + q[3] + b[3]) / 3.0];
+                            read(apart[0], &mut red[..n]);
+                            read(apart[1], &mut blue[..n]);
+                            for ((q, r), b) in echo.iter_mut().zip(&red).zip(&blue) {
+                                *q = [r[0], q[1], b[2], (r[3] + q[3] + b[3]) / 3.0];
+                            }
                         }
                         if let Some(m) = &e.hue {
-                            let c = [0, 1, 2].map(|j| m[j][0] * q[0] + m[j][1] * q[1] + m[j][2] * q[2]);
-                            q = [c[0], c[1], c[2], q[3]];
+                            for q in &mut echo {
+                                let c = [0, 1, 2].map(|j| m[j][0] * q[0] + m[j][1] * q[1] + m[j][2] * q[2]);
+                                *q = [c[0], c[1], c[2], q[3]];
+                            }
                         }
-                        let v = [q[0].max(0.0) * e.gain[0], q[1].max(0.0) * e.gain[1], q[2].max(0.0) * e.gain[2], q[3] * e.gain[3]];
-                        match self.blend {
-                            // Maximum and Minimum keep one echo's value; In Front stacks nearest first.
-                            4 => *o = [0, 1, 2, 3].map(|j| o[j].max(v[j])),
-                            6 => *o = [0, 1, 2, 3].map(|j| o[j].min(v[j])),
-                            5 => {
-                                let under = (1.0 - o[3]).max(0.0);
-                                *o = [0, 1, 2, 3].map(|j| o[j] + v[j] * under);
-                            }
-                            blend => {
-                                for j in 0..3 {
-                                    o[j] += v[j];
-                                }
-                                o[3] = if blend == 3 { o[3] + v[3] } else { o[3].max(v[3]) };
-                            }
+                        for (o, q) in out.iter_mut().zip(&echo) {
+                            let light = |j: usize| majestic_core::fast::max(q[j], 0.0) * e.gain[j];
+                            mix::<B>(o, [light(0), light(1), light(2), q[3] * e.gain[3]]);
                         }
                     }
                 }

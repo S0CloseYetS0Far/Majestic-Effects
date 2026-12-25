@@ -22,7 +22,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_WarpTools");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 26 + 21 + 2 + 3 + 5);
+    assert_eq!(flat_len(PARAMS), 26 + 21 + 2 + 3 + 5 + 6);
 }
 
 #[test]
@@ -128,4 +128,32 @@ fn tilt_spiral_zoom_and_smooth_change_their_modes() {
     // Zooming by one whole level is the same picture.
     let off = go(5.0, &[]).data.iter().zip(&go(5.0, &[("infZoom", &[200.0])]).data).map(|(a, b)| (a[0] - b[0]).abs()).fold(0.0f32, f32::max);
     assert!(off < 0.01, "{off}");
+}
+
+
+#[test]
+fn strip_count_size_and_fade_stretch_border_shift_and_vertical_wrap() {
+    let card = test_card(false);
+    let go = |mode: f64, set: &[(&str, &[f64])]| run(&card, &[&[("mode", &[mode][..]), ("stripSize", &[5.0])], set].concat(), 0.3);
+    for (id, v) in [("stripCount", 3.0), ("stripSizeVary", 100.0), ("stripFade", 100.0)] {
+        assert_ne!(go(6.0, &[]), go(6.0, &[(id, &[v])]), "{id}");
+        assert_ne!(go(6.0, &[("stripAngle", &[20.0])]), go(6.0, &[("stripAngle", &[20.0]), (id, &[v])]), "{id} slanted");
+    }
+    assert!(go(6.0, &[("stripFade", &[100.0])]).data.iter().zip(&go(6.0, &[]).data).all(|(a, b)| a[3] <= b[3] + 1e-5));
+    for (id, v) in [("stretchBorder", 30.0), ("stretchShift", 30.0)] {
+        assert_ne!(go(4.0, &[]), go(4.0, &[(id, &[v])]), "{id}");
+    }
+    // A shifted picture: each axis wraps on its own.
+    let (w, h) = (card.width, card.height);
+    let shifted: &[(&str, &[f64])] = &[("scale", &[100.0]), ("picShiftX", &[10.0]), ("picShiftY", &[10.0])];
+    let off = |wx: f64, wy: f64| go(2.0, &[shifted, &[("wrapMode", &[wx]), ("wrapY", &[wy])]].concat());
+    assert_eq!(off(2.0, 0.0), off(2.0, 2.0), "same as Wrap");
+    let o = off(2.0, 1.0);
+    assert!(o.data[2 * w + w / 2][3] == 0.0 && o.data[(h / 2) * w + 2][3] > 0.0);
+    let o = off(1.0, 2.0);
+    assert!(o.data[2 * w + w / 2][3] > 0.0 && o.data[(h / 2) * w + 2][3] == 0.0);
+    for mode in 0..8 {
+        run(&card, &[("mode", &[f64::from(mode)]), ("wrapY", &[3.0]), ("stripCount", &[1e300]), ("stretchShift", &[f64::NAN])], 1.0);
+        run(&Image::new(1, 1), &[("mode", &[f64::from(mode)]), ("wrapY", &[2.0]), ("stripSizeVary", &[100.0])], 1.0);
+    }
 }

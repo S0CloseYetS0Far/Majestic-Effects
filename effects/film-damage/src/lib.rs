@@ -131,6 +131,9 @@ const OWN: &[ParamDef] = &[
     slider("glowWidth", "Glow Width %", 5.0, 0.0, 100.0, 0.0, 30.0, 1),
     slider("glowThreshold", "Glow Threshold %", 70.0, 0.0, 100.0, 0.0, 100.0, 0),
     color("glowColor", "Glow Color", [1.0, 0.85, 0.7, 1.0]),
+    // Added in 1.24.
+    popup("damageStep", "Damage Steps", &["Every Frame", "3:2 Pulldown", "18 per Second", "12 per Second"], 0),
+    slider("pulldownPhase", "Pulldown Phase", 0.0, 0.0, 4.0, 0.0, 4.0, 0),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
 
@@ -145,6 +148,18 @@ pub const DEF: EffectDef = EffectDef {
 };
 
 majestic_core::export_effect!(crate::DEF, crate::render);
+
+/// The time the damage is drawn for: held on a slower film rate. 3:2 pulldown is 24 film frames
+/// spread over 30 video frames.
+fn stepped(t: f64, mode: usize, phase: f64) -> f64 {
+    let held = |rate: f64| (t * rate + 1e-6).floor() / rate;
+    match mode {
+        1 => (((t * 30.0 + 1e-6).floor() + phase) * 0.8 + 1e-6).floor() / 24.0,
+        2 => held(18.0),
+        3 => held(12.0),
+        _ => t,
+    }
+}
 
 /// A random number in [0, 1) for (`a`, `b`) under `seed`.
 fn rnd(a: u32, b: u32, seed: u32) -> f32 {
@@ -198,7 +213,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     }
     let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale as f32 } else { 1.0 };
     let seed = fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32;
-    let t = fin(time, 0.0);
+    let t = stepped(fin(time, 0.0), p.e("damageStep"), fin(p.f("pulldownPhase"), 0.0).clamp(0.0, 4.0).round());
     // One random draw per frame time (milliseconds).
     let fr = (t * 1000.0).round() as i64 as u32;
     let tone = p.e("tone");

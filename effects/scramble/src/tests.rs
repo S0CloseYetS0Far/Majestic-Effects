@@ -27,7 +27,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Scramble");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 8 + 11 + 5);
+    assert_eq!(flat_len(PARAMS), 8 + 11 + 5 + 1);
 }
 
 #[test]
@@ -117,4 +117,13 @@ fn swap_distance_z_distance_strip_shift_and_slow_start() {
     assert_ne!(go(1.0, &[("tileDistance", &[2.0])]), go(1.0, &[]));
     assert_ne!(go(2.0, &[("stripShift", &[5.0])]), go(2.0, &[]));
     assert_ne!(go(2.0, &[("progress", &[25.0]), ("slowStart", &[0.0])]), go(2.0, &[("progress", &[25.0])]));
+}
+
+#[test]
+fn tile_swap_direction_turns() {
+    let go = |turn: f64, shuffle: f64| run(&ramp(), &[("mode", &[1.0]), ("size", &[10.0]), ("shuffle", &[shuffle]), ("tileTurn", &[turn])], 0.0);
+    assert_eq!(go(0.0, 50.0), run(&ramp(), &[("mode", &[1.0]), ("size", &[10.0])], 0.0));
+    assert_ne!(go(90.0, 100.0), go(0.0, 100.0));
+    assert_eq!(go(90.0, 0.0), ramp(), "no tiles swapped, nothing to turn");
+    assert!(go(f64::NAN, 100.0).data.iter().all(|p| p.iter().all(|v| v.is_finite())));
 }

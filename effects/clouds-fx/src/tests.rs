@@ -30,7 +30,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_CloudsFX");
     assert_eq!(v["category"], "Majestic VFX");
     // The original 28 values, then 19 newer controls, then a switch, a colour and two sliders.
-    assert_eq!(flat_len(PARAMS), 28 + 19 + 7);
+    assert_eq!(flat_len(PARAMS), 28 + 19 + 7 + 2);
 }
 
 #[test]
@@ -150,5 +150,23 @@ fn detailed_clouds_agree_and_take_any_size() {
                 run(&img, &[("style", &[st]), ("complexity", &[10.0]), ("rotate", &[roll])], 1.0);
             }
         }
+    }
+}
+
+#[test]
+fn boiling_has_its_own_clock() {
+    for style in [0.0, 1.0, 2.0, 3.0] {
+        let go = |set: &[(&str, &[f64])], t: f64| {
+            let st = [style];
+            let mut all: Vec<(&str, &[f64])> = vec![("style", &st), ("size", &[40.0]), ("speed", &[0.0])];
+            all.extend_from_slice(set);
+            run(&blank(), &all, t)
+        };
+        assert_eq!(go(&[("boilSpeed", &[3.0])], 1.0), go(&[], 1.0), "no amount, no change");
+        let boil: &[(&str, &[f64])] = &[("boilAmount", &[100.0])];
+        assert_ne!(go(boil, 0.0), go(&[], 0.0), "{style}");
+        assert_ne!(go(boil, 0.0), go(boil, 1.0), "{style}");
+        let still: &[(&str, &[f64])] = &[("boilAmount", &[100.0]), ("boilSpeed", &[0.0])];
+        assert_eq!(go(still, 0.0), go(still, 1.0), "{style}");
     }
 }

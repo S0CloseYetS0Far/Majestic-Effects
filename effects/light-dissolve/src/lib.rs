@@ -117,6 +117,12 @@ pub const PARAMS: &[ParamDef] = &[
     slider("flareRays", "Flare Rays %", 0.0, 0.0, 1000.0, 0.0, 300.0, 0),
     slider("rings", "Flare Rings %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
     slider("ringSize", "Flare Ring Size %", 100.0, 5.0, 1000.0, 20.0, 300.0, 0),
+    // Added in 1.24 (Glow): a second, wider glow under the first.
+    slider("afterGlow", "After Glow %", 0.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("afterGlowWidth", "After Glow Width %", 180.0, 0.0, 1000.0, 0.0, 400.0, 0),
+    color("afterGlowColor", "After Glow Color", [1.0, 1.0, 1.0, 1.0]),
+    slider("afterGlowX", "After Glow Stretch X %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("afterGlowY", "After Glow Stretch Y %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -372,6 +378,13 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let sig = layer_sigmas(f64::from(size), 4);
             let wide = ["widthRed", "widthGreen", "widthBlue", "widthX", "widthY"].map(|id| p.f(id) / 100.0);
             let fall = 0.9 * (p.f("glowFalloff") / 100.0).exp2();
+            let amount = (p.f("afterGlow") / 100.0) as f32;
+            let broad = p.f("afterGlowWidth") / 100.0;
+            let second = (amount > 0.0 && broad > 0.0).then(|| {
+                let sig = layer_sigmas(f64::from(size) * broad, 4);
+                let stretch = [p.f("afterGlowX") / 100.0, p.f("afterGlowY") / 100.0];
+                Plan::new(&sig, &layer_weights(4, 0.9), [1.0; 3], stretch, w, h).glow(base.clone(), 0)
+            });
             let mut g = if wide == [1.0; 5] {
                 let lv = levels(&sig, w, h);
                 glow(base, 0, &sig, &layer_weights(4, fall), &lv)
@@ -384,6 +397,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     q[j] *= tint[j] * 1.5;
                 }
             });
+            if let Some(second) = second {
+                let col = p.color("afterGlowColor").map(|v| v * amount * 1.5);
+                par::each(&mut g.data, |i, q| {
+                    for j in 0..3 {
+                        q[j] += second.data.get(i).map_or(0.0, |a| a[j]) * col[j];
+                    }
+                });
+            }
             g
         }
         1..=3 => {
@@ -684,7 +705,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 g = m.map(|r| (r[0] * g[0] + r[1] * g[1] + r[2] * g[2]).max(0.0));
             }
             if inv_gamma != 1.0 {
-                g = g.map(|v| v.max(0.0).powf(inv_gamma));
+                g = g.map(|v| majestic_core::fast::min(v.max(0.0).powf(inv_gamma), 65_504.0));
             }
             *q = [g[0], g[1], g[2], q[3]];
         });

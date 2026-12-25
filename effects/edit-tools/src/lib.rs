@@ -276,8 +276,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
                 let ease = fin(p.f("ease"), 2.0).clamp(0.1, 10.0) as f32;
                 let gamma = fin(p.f("gamma"), 1.0).clamp(0.1, 10.0) as f32;
                 let a = if a <= 0.0 || a >= 1.0 || ease == 1.0 { a } else { a.powf(ease) / (a.powf(ease) + (1.0 - a).powf(ease)) };
-                let g = |v: f32| if gamma == 1.0 { v } else { v.max(0.0).powf(gamma) };
-                let back = |v: f32| if gamma == 1.0 { v } else { v.max(0.0).powf(1.0 / gamma) };
+                let g = |v: f32| if gamma == 1.0 { v } else { majestic_core::fast::min(v.max(0.0).powf(gamma), 65_504.0) };
+                let back = |v: f32| if gamma == 1.0 { v } else { majestic_core::fast::min(v.max(0.0).powf(1.0 / gamma), 65_504.0) };
                 // The side the current frame is on stays live; the other is held at the cut.
                 let (pre, post): (&[Px], &[Px]) = if time < cut_t { (frame.pixels, &after) } else { (&before, frame.pixels) };
                 par::map(n, |i| {

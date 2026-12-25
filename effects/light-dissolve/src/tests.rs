@@ -16,7 +16,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_LightDissolve");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), (5 + 52) + 3 * 2 + 5 * 4);
+    assert_eq!(flat_len(PARAMS), (5 + 52 + 4) + 3 * 2 + 6 * 4);
 }
 
 #[test]
@@ -168,4 +168,16 @@ fn slow_in_and_out_keep_the_ends_and_the_order() {
         assert!((0..100).all(|i| ease(i as f32 / 100.0, a, b) <= ease((i + 1) as f32 / 100.0, a, b) + 1e-6));
     }
     assert!(ease(0.1, 1.0, 0.0) < 0.1 && ease(0.9, 0.0, 1.0) > 0.9);
+}
+
+#[test]
+fn after_glow_adds_a_wider_coloured_glow() {
+    let plain = lit(0, &[]);
+    assert_eq!(lit(0, &[("afterGlow", &[0.0]), ("afterGlowWidth", &[300.0])]), plain);
+    let on = [("afterGlow", &[100.0][..])];
+    let after = lit(0, &on);
+    assert_ne!(after, plain);
+    for (id, v) in [("afterGlowWidth", &[400.0][..]), ("afterGlowColor", &[0.0, 0.0, 1.0, 1.0]), ("afterGlowX", &[0.0]), ("afterGlowY", &[300.0])] {
+        assert_ne!(lit(0, &[on[0], (id, v)]), after, "{id}");
+    }
 }

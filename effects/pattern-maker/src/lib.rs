@@ -148,6 +148,8 @@ pub const PARAMS: &[ParamDef] = &[
     color("middleColor2", "Middle Color 2", [0.5, 0.5, 0.5, 1.0]),
     checkbox("useMiddle3", "Use Middle Color 3", false),
     color("middleColor3", "Middle Color 3", [0.8, 0.8, 0.8, 1.0]),
+    // Added in 1.24.
+    slider("cellSize", "Random Cell Size %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -401,6 +403,59 @@ pub fn worley_row_vary(
     }
 }
 
+/// [`worley_row_vary`] with cells of different sizes: each point's distances are stretched by
+/// its own factor, up to 2^±`size`. A plain 5 × 5 search, as big cells reach past their
+/// neighbours.
+#[allow(clippy::too_many_arguments)]
+fn sized_row(x0: f64, step: f64, y: f64, seed: u32, phase: f32, vary: f32, size: f32, cache: &mut Vec<[f32; 3]>, out: &mut [[f32; 2]]) {
+    if !(x0.is_finite() && step.is_finite() && y.is_finite()) || out.is_empty() {
+        out.fill([1.0, 1.0]);
+        return;
+    }
+    let wrap = |v: f64| v - (v / 4096.0).floor() * 4096.0;
+    let (x0, y) = (wrap(x0), wrap(y));
+    let j0 = y.floor() as i64;
+    let ty = (y - y.floor()) as f32;
+    let i_first = x0.floor() as i64 - 2;
+    let i_last = (x0 + step * (out.len() - 1) as f64).floor() as i64 + 2;
+    let n = (i_last - i_first + 1).max(0) as usize;
+    cache.clear();
+    cache.reserve(5 * n);
+    for k in 0..n {
+        for dj in -2i64..=2 {
+            let (i, j) = (((i_first + k as i64) & 4095) as u32, ((j0 + dj) & 4095) as u32);
+            let h = hash2(i, j, seed);
+            let (mut px, mut py) = (unit(h), unit(hash2(h, 0x632b_e5ab, seed)));
+            px = 0.5 + (px - 0.5) * vary;
+            py = 0.5 + (py - 0.5) * vary;
+            let a = phase + unit(hash2(h, 0x4f1b_bcdc, seed));
+            px += ORBIT * fast::sin_turns(a + 0.25);
+            py += ORBIT * fast::sin_turns(a);
+            let dy = dj as f32 + py - ty;
+            let m = (size * (2.0 * unit(hash2(h, 0x1d87_2b41, seed)) - 1.0)).exp2();
+            cache.push([k as f32 + px, dy * dy, m * m]);
+        }
+    }
+    let start = (x0 - i_first as f64) as f32;
+    for (i, o) in out.iter_mut().enumerate() {
+        let px = start + step as f32 * i as f32;
+        let k = (px as usize).saturating_sub(2);
+        let near = cache.get(5 * k..(5 * (k + 5)).min(cache.len())).unwrap_or(&[]);
+        let (mut f1, mut f2) = (f32::MAX, f32::MAX);
+        for c in near {
+            let dx = c[0] - px;
+            let d = (dx * dx + c[1]) * c[2];
+            if d < f1 {
+                f2 = f1;
+                f1 = d;
+            } else if d < f2 {
+                f2 = d;
+            }
+        }
+        *o = [f1.sqrt(), f2.sqrt()];
+    }
+}
+
 /// Mapping of each pattern's raw value to about 0–1 (measured: see the tests).
 const TURB_SCALE: f32 = 0.67;
 const RIDGE_LO: f32 = 0.22;
@@ -429,6 +484,8 @@ pub struct Texture {
     shift: [f64; 2],
     vary: f32,
     profile: usize,
+    /// Random Cell Size, as a power of two.
+    size: f32,
 }
 
 /// Scratch buffers for one row.
@@ -437,6 +494,7 @@ pub struct Scratch {
     noise: Vec<f32>,
     cells: Vec<[f32; 2]>,
     cache: Vec<[f32; 2]>,
+    sized: Vec<[f32; 3]>,
     a: Vec<f32>,
 }
 
@@ -482,6 +540,7 @@ impl Texture {
             shift,
             vary: (fin(p.f("pointScatter"), 100.0).clamp(0.0, 100.0) / 100.0) as f32,
             profile: p.e("profile"),
+            size: (fin(p.f("cellSize"), 0.0).clamp(0.0, 100.0) / 125.0) as f32,
             pattern,
             noise: Gradient::new(seed),
             seed,
@@ -517,17 +576,13 @@ impl Texture {
             let phase = (self.z - self.z.floor()) as f32;
             for (o, oct) in self.octaves.iter().enumerate() {
                 let seed = self.seed.wrapping_add((o as u32).wrapping_mul(0x9e37_79b9));
-                worley_row_vary(
-                    x_first * oct.freq + oct.shift,
-                    oct.freq,
-                    dy * oct.freq - oct.shift,
-                    seed,
-                    phase,
-                    self.vary,
-                    self.pattern == Pattern::Cracks,
-                    &mut s.cache,
-                    &mut s.cells,
-                );
+                let (x, y) = (x_first * oct.freq + oct.shift, dy * oct.freq - oct.shift);
+                if self.size > 0.0 {
+                    sized_row(x, oct.freq, y, seed, phase, self.vary, self.size, &mut s.sized, &mut s.cells);
+                } else {
+                    let need_f2 = self.pattern == Pattern::Cracks;
+                    worley_row_vary(x, oct.freq, y, seed, phase, self.vary, need_f2, &mut s.cache, &mut s.cells);
+                }
                 if self.pattern == Pattern::Bubbles {
                     // A round dome around every point.
                     for (a, f) in s.a.iter_mut().zip(&s.cells) {

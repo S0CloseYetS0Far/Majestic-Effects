@@ -77,6 +77,13 @@ const OWN: &[ParamDef] = &[
     slider("bright3", "Color 3 Blob Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
     slider("speed3", "Color 3 Blob Speed %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
     slider("noiseHeight", "Noise Height %", 100.0, 1.0, 1000.0, 10.0, 400.0, 0),
+    // Added in 1.24: each colour group turned and moved on its own.
+    angle("angle1", "Color 1 Blob Angle", 0.0),
+    point("shift1", "Color 1 Blob Shift", [0.5, 0.5]),
+    angle("angle2", "Color 2 Blob Angle", 0.0),
+    point("shift2", "Color 2 Blob Shift", [0.5, 0.5]),
+    angle("angle3", "Color 3 Blob Angle", 0.0),
+    point("shift3", "Color 3 Blob Shift", [0.5, 0.5]),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + LIGHT.len() }>(&[OWN, LIGHT]);
 
@@ -140,11 +147,13 @@ pub fn blobs(p: &Params, w: f32, h: f32, t: f32) -> Vec<Blob> {
                 }
             }
             let r = size * (0.6 + 0.6 * unit(hh ^ 0x33)) * 0.5 * own(["size1", "size2", "size3"]);
-            let a = unit(hh ^ 0x44) * std::f32::consts::PI + turn;
+            let a = unit(hh ^ 0x44) * std::f32::consts::PI + turn + p.f(["angle1", "angle2", "angle3"][element]).to_radians() as f32;
+            let moved = p.point(["shift1", "shift2", "shift3"][element], [f64::from(w), f64::from(h)]);
+            let moved = [fin(moved[0] - f64::from(w) * 0.5, 0.0) as f32, fin(moved[1] - f64::from(h) * 0.5, 0.0) as f32];
             let breathe = (1.0 - flicker * (0.5 + 0.5 * g.fbm(t * rate + z, 4.4, z, 2.0, 0.5) * 1.6).clamp(0.0, 1.0)) * own(["bright1", "bright2", "bright3"]);
             let shake = if jitter > 0.0 { [g.fbm(jt + z, 17.3, z, 1.0, 0.5), g.fbm(jt + z, 23.9, z, 1.0, 0.5)] } else { [0.0; 2] };
             let c = cols[element];
-            let at = [u * w + shift[0] + shake[0] * jitter, v * h + shift[1] + shake[1] * jitter];
+            let at = [u * w + shift[0] + moved[0] + shake[0] * jitter, v * h + shift[1] + moved[1] + shake[1] * jitter];
             Blob { c: at, r: [fast::max(r * 1.4, 1e-3), fast::max(r * 0.8 * height, 1e-3)], cos: a.cos(), sin: a.sin(), light: [c[0] * breathe, c[1] * breathe, c[2] * breathe] }
         })
         .collect()

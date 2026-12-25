@@ -66,6 +66,8 @@ pub const PARAMS: &[ParamDef] = &[
     color("staticTint", "Noise Color (Static)", [1.0, 1.0, 1.0, 1.0]),
     slider("varyTurb", "Vary Turbulence %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("flickerOctaves", "Flicker Octaves", 1.0, 1.0, 6.0, 1.0, 4.0, 0),
+    // Added in 1.24.
+    slider("perspective", "Perspective %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -144,6 +146,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let vary_turb = pct("varyTurb");
     let flicks = p.f("flickerOctaves").round().clamp(1.0, 6.0) as u32;
     let (blur, focus, dof) = (pct("depthBlur"), pct("focus"), pct("dof"));
+    let perspective = pct("perspective");
     let mut motes = Vec::with_capacity(n as usize);
     for i in 0..n {
         let hh = hash2(i, 0xd057, seed);
@@ -176,6 +179,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let (pw, ph) = (wf + 2.0 * pad, hf + 2.0 * pad);
         let cx = (unit(hh) * pw + wx * speed * t + jx).rem_euclid(pw) - pad;
         let cy = (unit(hash32(hh ^ 2)) * ph + wy * speed * t + jy).rem_euclid(ph) - pad;
+        // Seen through a lens: near motes sit farther from the middle, so with Depth Drift
+        // they stream past the camera.
+        let (cx, cy) = if perspective > 0.0 {
+            let zoom = 1.0 + 3.0 * perspective * depth * depth;
+            (wf * 0.5 + (cx - wf * 0.5) * zoom, hf * 0.5 + (cy - hf * 0.5) * zoom)
+        } else {
+            (cx, cy)
+        };
         let glint = 1.0 + 2.0 * glint_amount * sin_turns(t * (0.3 + unit(hash32(hh ^ 3))) + unit(hash32(hh ^ 4))).max(0.0).powi(8);
         let mut k = bright * (0.35 + 0.65 * (1.0 - depth * 0.5)) * glint * ends / (wider * wider);
         k *= (1.0 - vary_bright * unit(hash32(hh ^ 7))) * (1.0 - near_fade * depth * depth);

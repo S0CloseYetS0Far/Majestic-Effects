@@ -26,7 +26,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Defocus");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 19 + 11 + 4 + 1);
+    assert_eq!(flat_len(PARAMS), 19 + 11 + 4 + 1 + 4);
 }
 
 #[test]
@@ -160,4 +160,21 @@ fn black_and_white_output_has_no_colour() {
     let (width, height) = (img.width, img.height);
     render(&mut Frame { width, height, pixels: &mut img.data, scale: 1.0 }, &Params::new(PARAMS, &flat), 0.0).unwrap();
     assert!(img.data.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
+}
+
+#[test]
+fn defocus_tint_colours_the_defocused_picture() {
+    let flat_img = Image { width: 32, height: 32, data: vec![[0.5, 0.5, 0.5, 1.0]; 1024] };
+    let go = |r: f64, tint: [f64; 4]| {
+        let flat = with(PARAMS, [32.0, 32.0], &[("radius", &[r]), ("scaleColor", &tint)]);
+        let mut o = flat_img.clone();
+        let mut frame = Frame { width: 32, height: 32, pixels: &mut o.data, scale: 1.0 };
+        render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
+        o.data[16 * 32 + 16]
+    };
+    for r in [0.0, 12.0] {
+        let p = go(r, [1.0, 0.5, 0.0, 1.0]);
+        assert!((p[0] - 0.5).abs() < 1e-4 && (p[1] - 0.25).abs() < 1e-4 && p[2] == 0.0 && p[3] == 1.0, "{r}: {p:?}");
+    }
+    assert_eq!(go(0.0, [1.0; 4]), [0.5, 0.5, 0.5, 1.0]);
 }

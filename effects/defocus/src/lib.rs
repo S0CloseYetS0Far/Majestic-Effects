@@ -30,6 +30,7 @@
 //! * **Colour**: *Fringe Colors* picks which colours *Prism* spreads; *Chroma Distort* pulls red
 //!   and blue apart towards the frame edges. *Light Gamma* above 1 averages in linear light, so
 //!   bright things spread more strongly.
+//!   *Defocus Tint* colours the defocused picture.
 //! * **Soften** adds a Gaussian over the discs; *Edges* picks what lies past the frame.
 //!
 //! Defocus wider than 6 px is worked out on a half, quarter or eighth size copy (where the
@@ -86,7 +87,9 @@ const OWN: &[ParamDef] = &[
     popup("edges", "Edges", &["Repeat", "Transparent", "Reflect"], 0),
     popup("output", "Output", &["Colour", "Black And White"], 0),
 ];
-pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
+/// Added in 1.24.
+const MORE: &[ParamDef] = &[color("scaleColor", "Defocus Tint", [1.0, 1.0, 1.0, 1.0])];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() + MORE.len() }>(&[OWN, FILTER, MORE]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.defocus",
@@ -145,7 +148,10 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let mix = (fin(p.f("mix"), 100.0).clamp(0.0, 100.0) / 100.0) as f32;
     let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale as f32 } else { 1.0 };
     let radius = fin(p.f("radius"), 40.0).max(0.0) as f32 * s;
-    if w == 0 || h == 0 || mix <= 0.0 || radius < 0.5 {
+    // The defocused picture times this.
+    let t = p.color("scaleColor");
+    let tint = [t[0], t[1], t[2], 1.0].map(|v| v.max(0.0));
+    if w == 0 || h == 0 || mix <= 0.0 || (radius < 0.5 && tint == [1.0; 4]) {
         return Ok(());
     }
     let boost = (fin(p.f("boost"), 150.0).clamp(0.0, 2000.0) / 100.0) as f32;
@@ -338,7 +344,7 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             1.0
         } * mix;
         for c in 0..4 {
-            let v = px[c] + (q[c] - px[c]) * k;
+            let v = px[c] + (q[c] * tint[c] - px[c]) * k;
             px[c] = if v.is_finite() { v.max(0.0) } else { 0.0 };
         }
         if leak > 0.0 {

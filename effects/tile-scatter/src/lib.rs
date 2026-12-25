@@ -93,6 +93,10 @@ pub const PARAMS: &[ParamDef] = &[
     // Layer pixels.
     slider("borderWidth", "Shape Border Width", 0.0, 0.0, 1000.0, 0.0, 50.0, 1),
     color("borderColor", "Shape Border Color", [0.75, 0.0, 0.0, 1.0]),
+    // Added in 1.24.
+    slider("shapeGlow", "Shape Glow %", 0.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("shapeGlowWidth", "Shape Glow Width", 20.0, 1.0, 2000.0, 1.0, 100.0, 1),
+    color("shapeGlowColor", "Shape Glow Color", [1.0, 1.0, 1.0, 1.0]),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -231,6 +235,10 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         let soft = (fin(p.f("shapeSoftness"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
         let border = px(p.f("borderWidth"), 4000.0) / lattice.size;
         let paint = p.color("borderColor").map(|v| if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 });
+        let glow = (fin(p.f("shapeGlow"), 0.0).clamp(0.0, 1000.0) / 100.0) as f32;
+        // The halo's half width, as a part of a tile.
+        let halo = if glow > 0.0 { fast::min(px(p.f("shapeGlowWidth"), 2000.0) / lattice.size, 1.0) } else { 0.0 };
+        let shine = p.color("shapeGlowColor").map(|v| if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 });
         // One pixel, as a part of a tile: the softest a hard edge gets.
         let aa = 2.0 / lattice.size;
         majestic_core::par::rows(frame.pixels, w, |y0, band| {
@@ -246,7 +254,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                     continue;
                 }
                 let edge = fast::max(soft, aa);
-                let th = threshold(t, 0.5 * edge + border);
+                let th = threshold(t, 0.5 * edge + fast::max(border, halo));
                 let d = r - th;
                 let kept = if t >= 1.0 { 0.0 } else { keep(d, edge) };
                 let a0 = o[3];
@@ -257,6 +265,16 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                         o[c] += (paint[c] * a0 - o[c]) * line;
                     }
                     o[3] += (a0 - o[3]) * line;
+                }
+                if halo > 0.0 && t < 1.0 {
+                    let k = fast::max(1.0 - (d - 0.5 * border).abs() / halo, 0.0);
+                    let g = glow * k * k * a0;
+                    if g > 0.0 {
+                        for c in 0..3 {
+                            o[c] += shine[c] * g;
+                        }
+                        o[3] = fast::max(o[3], fast::min(g, 1.0));
+                    }
                 }
             }
         });

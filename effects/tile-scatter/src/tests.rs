@@ -51,7 +51,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_TileScatter");
     assert_eq!(v["category"], "Majestic VFX");
     // 9 one-value parameters and a point, then the later ones and a colour.
-    assert_eq!(flat_len(PARAMS), 9 + 2 + 3 + 4 + 4);
+    assert_eq!(flat_len(PARAMS), 9 + 2 + 3 + 4 + 4 + 6);
 }
 
 #[test]
@@ -452,4 +452,19 @@ fn shaped_tiles_open_in_order_and_end_exact() {
         assert!(!seen.contains(&half.data), "{shape}");
         seen.push(half.data);
     }
+}
+
+#[test]
+fn shape_glow_lights_the_hole_edges() {
+    let img = Image { width: 96, height: 64, data: vec![[0.2, 0.2, 0.2, 1.0]; 96 * 64] };
+    let go = |glow: f64| {
+        let flat = majestic_core::params::with(PARAMS, [96.0, 64.0], &[("tileShape", &[1.0]), ("columns", &[6.0]), ("progress", &[50.0]), ("shapeGlow", &[glow])]);
+        let mut o = img.clone();
+        let mut f = Frame { width: 96, height: 64, pixels: &mut o.data, scale: 1.0 };
+        render(&mut f, &Params::new(PARAMS, &flat), 0.0).unwrap();
+        o
+    };
+    let (a, b) = (go(0.0), go(100.0));
+    let top = |i: &Image| i.data.iter().fold(0.0f32, |m, p| m.max(p[0]));
+    assert!(top(&a) <= 0.2001 && top(&b) > 0.5);
 }

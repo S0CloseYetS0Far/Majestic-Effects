@@ -132,6 +132,27 @@ pub fn each<T: Send>(data: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
     });
 }
 
+/// `f(x, y, value)` for every value of `data` (rows of `width` values), on every core, in small
+/// square tiles: for pixels read from another picture along slanted or curved paths. Row by row
+/// such reads cross so many of its rows that the next row finds none of them in the processor's
+/// cache any more. The plug-ins go row by row (their cost is the instructions).
+#[inline]
+pub fn tiles<T: Send>(data: &mut [T], width: usize, f: impl Fn(usize, usize, &mut T) + Sync) {
+    let tile = if cfg!(target_arch = "wasm32") { width.max(1) } else { 64 };
+    rows(data, width, |y0, band| {
+        for (b, block) in band.chunks_mut(width * tile).enumerate() {
+            for x0 in (0..width).step_by(tile) {
+                for (r, line) in block.chunks_mut(width).enumerate() {
+                    let y = y0 + b * tile + r;
+                    for (x, v) in line.iter_mut().enumerate().skip(x0).take(tile) {
+                        f(x, y, v);
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// `(0..n).map(f).collect()`, on every core.
 #[inline]
 pub fn map<T: Send + Copy + Default>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
@@ -195,6 +216,9 @@ mod tests {
         each(&mut v, |i, x| *x -= i * 3);
         assert!(v.iter().all(|x| *x == 1));
         assert_eq!(to_vec(&want), want);
+        let mut v = vec![0; 501 * 399];
+        tiles(&mut v, 501, |x, y, o| *o += y * 501 + x);
+        assert!(v.iter().enumerate().all(|(i, x)| *x == i));
         assert_eq!(jobs(5, |i| i * i), [0, 1, 4, 9, 16]);
     }
 

@@ -64,7 +64,7 @@ fn manifest_is_what_effectcraft_accepts() {
     validate(&DEF).unwrap();
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_DepthFX");
-    assert_eq!(flat_len(PARAMS), 26 + 11);
+    assert_eq!(flat_len(PARAMS), 26 + 11 + 12);
 }
 
 #[test]
@@ -169,4 +169,26 @@ fn near_far_size_fog_shape_glow_color_and_alpha_depth() {
     assert!(glow[10 * W + 5][0] > glow[10 * W + 5][1] + 0.1);
     // Depth from alpha: an opaque map is all near.
     assert_eq!(go(&[("depthFrom", &[1.0])])[right], src[right]);
+}
+
+#[test]
+fn near_far_glow_and_textured_bokeh() {
+    let src: Vec<Px> = (0..W * H).map(|i| if (i % W) % 10 == 5 && i / W == 10 { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] }).collect();
+    let glow: &[(&str, &[f64])] = &[("mode", &[4.0]), ("glowRadius", &[10.0]), ("range", &[100.0]), ("hiThreshold", &[50.0])];
+    let go = |extra: &[(&str, &[f64])], host: &mut Host| {
+        let mut set = glow.to_vec();
+        set.extend_from_slice(extra);
+        run(&src, &set, host).unwrap()
+    };
+    let plain = go(&[], &mut host());
+    let red = go(&[("glowNearColor", &[1.0, 0.0, 0.0, 1.0])], &mut host());
+    let (near, far) = (10 * W + 7, 10 * W + 27);
+    assert!(red[near][1] < plain[near][1] * 0.5 && (red[far][1] - plain[far][1]).abs() < 0.02);
+    let wide = go(&[("glowFarWidth", &[300.0])], &mut host());
+    assert!(wide[far][0] < plain[far][0]);
+    let disc = Kernel::shape(None, 0.0);
+    let eye = Kernel::shape(None, 0.0).textured(1.0, 0.0);
+    assert!(disc.at(0.8, 0.0) > 0.9 && eye.at(0.8, 0.0) == 0.0);
+    let dirty = Kernel::shape(None, 0.0).textured(0.0, 1.0);
+    assert!((0..20).any(|i| (dirty.at(i as f32 / 40.0, 0.1) - 1.0).abs() > 0.05));
 }

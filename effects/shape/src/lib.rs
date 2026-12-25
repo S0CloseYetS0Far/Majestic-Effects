@@ -46,6 +46,8 @@ pub const PARAMS: &[ParamDef] = &[
     color("background", "Background Color", [0.0, 0.0, 0.0, 1.0]),
     slider("backgroundOpacity", "Background Opacity %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
     angle("innerRotation", "Rotate Before Stretch", 0.0),
+    // Added in 1.24.
+    slider("bgBrightness", "Background Brightness %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -120,6 +122,15 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
     let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale as f32 } else { 1.0 };
     let px_ = |id: &str, fb: f64| fin(p.f(id), fb).max(0.0) as f32 * s;
+    // The layer under the drawing, brightened or dimmed first.
+    let under = (fin(p.f("bgBrightness"), 100.0)).clamp(0.0, 1000.0) as f32 / 100.0;
+    if under != 1.0 {
+        majestic_core::par::each(frame.pixels, |_, px| {
+            for v in px.iter_mut().take(3) {
+                *v *= under;
+            }
+        });
+    }
     let (hw, hh) = (px_("width", 400.0) / 2.0, px_("height", 300.0) / 2.0);
     let c = p.point("center", [w as f64, h as f64]);
     let (cx, cy) = (c[0] as f32, c[1] as f32);

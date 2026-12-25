@@ -20,6 +20,9 @@
 //! checks channel and brightness limits, painting what is too low *Low Color*. Clamp Chroma has
 //! *Scale Chroma*, *Scale Luma* and *Max Luma*. *Mix With Source* blends with the original.
 //!
+//! *Output* = Matte shows only where the check flags or the pattern is lit; *Stripe Saturation*
+//! colours the contour stripes more or less.
+//!
 //! *Stripe Width* and *Angle* shape the zebra stripes; they move with time at *Speed* so they
 //! read as a warning rather than as part of the picture.
 
@@ -71,6 +74,9 @@ pub const PARAMS: &[ParamDef] = &[
     slider("phaseRed", "Red Phase", 0.0, -1000.0, 1000.0, 0.0, 1.0, 2),
     slider("phaseGreen", "Green Phase", 0.0, -1000.0, 1000.0, 0.0, 1.0, 2),
     slider("phaseBlue", "Blue Phase", 0.0, -1000.0, 1000.0, 0.0, 1.0, 2),
+    // Added in 1.24.
+    popup("output", "Output", &["Picture", "Matte"], 0),
+    slider("saturation", "Stripe Saturation %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -122,14 +128,17 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let mode = p.e("mode").min(MODES.len() - 1);
     let pct = |id: &str, d: f64| (fin(p.f(id), d) / 100.0) as f32;
     let level = pct("level", 95.0);
+    // Matte: white where the check flags (or the pattern is lit), black elsewhere.
+    let matte = p.e("output") == 1;
+    let col = if matte { [1.0; 4] } else { p.color("color") };
+    let low = if matte { [1.0; 4] } else { p.color("lowColor") };
+    let sat = pct("saturation", 100.0).clamp(0.0, 10.0);
     let max_c = pct("maxChroma", 80.0).clamp(0.0, 1.0);
-    let col = p.color("color");
-    let low = p.color("lowColor");
     let stripe = (fin(p.f("stripe"), 6.0).max(1.0) as f32 * s).max(1.0);
     let turn = (fin(p.f("angle"), 45.0) / 360.0) as f32;
     let (sn, cs) = (sin_turns(turn), sin_turns(turn + 0.25));
     let phase = (fin(time, 0.0) * fin(p.f("speed"), 1.0)) as f32;
-    let mix = pct("mixSource", 0.0).clamp(0.0, 1.0);
+    let mix = if matte { 0.0 } else { pct("mixSource", 0.0).clamp(0.0, 1.0) };
     let (min_v, max_v) = (pct("minLevel", 0.0), pct("maxLevel", 100.0));
     let (min_l, max_l) = (pct("minLuma", 0.0), pct("maxLuma", 100.0));
     let (chroma_k, luma_k) = (pct("scaleChroma", 100.0), pct("scaleLuma", 100.0));
@@ -139,7 +148,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let phases = ["phaseRed", "phaseGreen", "phaseBlue"].map(|id| fin(p.f(id), 0.0).rem_euclid(1.0) as f32);
     let (bright, offset, by_source) = (pct("brightness", 100.0), pct("offset", 0.0), pct("scaleSource", 0.0).clamp(0.0, 1.0));
     // The plain zebra and hotspots.
-    if mode <= 2 && fin(p.f("sourceBlur"), 0.0) <= 0.0 && mix == 0.0 {
+    if mode <= 2 && fin(p.f("sourceBlur"), 0.0) <= 0.0 && mix == 0.0 && !matte {
         majestic_core::par::rows(frame.pixels, w, |y0, band| {
             for (i, px) in band.iter_mut().enumerate() {
                 let a = px[3];
@@ -183,10 +192,12 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 Some(q) if q[3] > 1e-6 => [q[0] / q[3], q[1] / q[3], q[2] / q[3]],
                 _ => c,
             };
-            let out = match mode {
+            // Nothing: the pixel is not flagged.
+            let out: Option<[f32; 3]> = 'check: {
+            Some(match mode {
                 0 | 1 => {
                     if luma(seen) <= level {
-                        continue;
+                        break 'check None;
                     }
                     let (x, y) = ((i % w) as f32, (y0 + i / w) as f32);
                     let u = (x * cs + y * sn) / (stripe * 2.0) + phase;
@@ -195,12 +206,12 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         (0, true) => [1.0; 3],
                         (0, false) => [0.0; 3],
                         (_, true) => [col[0], col[1], col[2]],
-                        _ => continue,
+                        _ => break 'check None,
                     }
                 }
                 2 => {
                     if luma(seen) <= level {
-                        continue;
+                        break 'check None;
                     }
                     [col[0], col[1], col[2]]
                 }
@@ -212,7 +223,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     } else if lo < min_v - 1e-4 || l < min_l - 1e-4 {
                         [low[0], low[1], low[2]]
                     } else {
-                        continue;
+                        break 'check None;
                     }
                 }
                 4 => {
@@ -234,6 +245,18 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     });
                     [0, 1, 2].map(|k| (v[k] * col[k] * bright + offset * (1.0 - v[k])).max(0.0))
                 }
+            })
+            };
+            let out = match out {
+                Some(v) if matte && mode == 4 => [if (0..3).any(|j| (v[j] - c[j]).abs() > 1e-4) { 1.0 } else { 0.0 }; 3],
+                Some(v) if mode >= 5 && sat != 1.0 && !matte => {
+                    let l = luma(v);
+                    v.map(|x| (l + (x - l) * sat).max(0.0))
+                }
+                Some(v) if matte => [luma(v); 3],
+                Some(v) => v,
+                None if matte => [0.0; 3],
+                None => continue,
             };
             for j in 0..3 {
                 px[j] = (out[j] + (c[j] - out[j]) * mix) * a;

@@ -28,7 +28,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Zebra");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 6 + 4 + 17 + 4 + 3);
+    assert_eq!(flat_len(PARAMS), 6 + 4 + 17 + 4 + 3 + 2);
 }
 
 #[test]
@@ -90,4 +90,29 @@ fn per_colour_phase_shifts_one_colour_only() {
     let b = run(&card, &[("mode", &[6.0]), ("phaseRed", &[0.5])]);
     assert!(a.data.iter().zip(&b.data).any(|(a, b)| (a[0] - b[0]).abs() > 0.1));
     assert!(a.data.iter().zip(&b.data).all(|(a, b)| a[1] == b[1] && a[2] == b[2]));
+}
+
+#[test]
+fn matte_output_and_saturation() {
+    let mut img = Image::new(8, 4);
+    for (i, p) in img.data.iter_mut().enumerate() {
+        *p = if i % 8 < 4 { [0.1, 0.1, 0.1, 1.0] } else { [1.0, 0.99, 0.98, 1.0] };
+    }
+    let go = |set: &[(&str, &[f64])]| {
+        let flat = with(PARAMS, [8.0, 4.0], set);
+        let mut o = img.clone();
+        let mut frame = Frame { width: 8, height: 4, pixels: &mut o.data, scale: 1.0 };
+        render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
+        o
+    };
+    let m = go(&[("mode", &[2.0]), ("output", &[1.0])]);
+    assert_eq!((m.data[0], m.data[6]), ([0.0, 0.0, 0.0, 1.0], [1.0; 4]));
+    for mode in 0..7 {
+        let m = go(&[("mode", &[mode as f64]), ("output", &[1.0]), ("maxChroma", &[1.0])]);
+        assert!(m.data.iter().all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 1.0), "{mode}");
+    }
+    let tinted: &[(&str, &[f64])] = &[("mode", &[5.0]), ("color", &[1.0, 0.2, 0.2, 1.0])];
+    let grey = go(&[tinted, &[("saturation", &[0.0])]].concat());
+    assert!(grey.data.iter().all(|p| (p[0] - p[1]).abs() < 1e-6));
+    assert_ne!(grey, go(tinted));
 }

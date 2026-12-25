@@ -101,6 +101,59 @@ impl Gradient {
     /// Noise at (`x`, `y`, `z`), about −1…1 (typically within ±0.6), 0 at every lattice
     /// point.
     pub fn at(&self, x: f32, y: f32, z: f32) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if x.abs() < 1e9 && y.abs() < 1e9 && z.abs() < 1e9 {
+            return self.at_sse(x, y, z);
+        }
+        self.at_plain(x, y, z)
+    }
+
+    /// [`Gradient::at`] for moderate coordinates, all eight corners at once: the same numbers
+    /// from the same arithmetic, without a branch per corner.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn at_sse(&self, x: f32, y: f32, z: f32) -> f32 {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is part of every x86-64 processor; the loads and stores each cover one
+        // 16-byte array.
+        unsafe {
+            let floor = |v: __m128| {
+                let t = _mm_cvtepi32_ps(_mm_cvttps_epi32(v));
+                _mm_sub_ps(t, _mm_and_ps(_mm_cmpgt_ps(t, v), _mm_set1_ps(1.0)))
+            };
+            // Wrapped into 0..256, where the table repeats, then split into cell and position.
+            let p = _mm_setr_ps(x, y, z, 0.0);
+            let p = _mm_sub_ps(p, _mm_mul_ps(floor(_mm_mul_ps(p, _mm_set1_ps(1.0 / 256.0))), _mm_set1_ps(256.0)));
+            let cell = floor(p);
+            let (mut c, mut t, mut f) = ([0i32; 4], [0.0f32; 4], [0.0f32; 4]);
+            _mm_storeu_si128(c.as_mut_ptr().cast(), _mm_cvttps_epi32(cell));
+            let p = _mm_sub_ps(p, cell);
+            _mm_storeu_ps(t.as_mut_ptr(), p);
+            let ease = _mm_add_ps(_mm_mul_ps(p, _mm_sub_ps(_mm_mul_ps(p, _mm_set1_ps(6.0)), _mm_set1_ps(15.0))), _mm_set1_ps(10.0));
+            _mm_storeu_ps(f.as_mut_ptr(), _mm_mul_ps(_mm_mul_ps(_mm_mul_ps(p, p), p), ease));
+            let [xi, yi, zi, _] = c.map(|v| v as usize & 255);
+            let a = self.p(xi) + yi;
+            let (aa, ab) = (self.p(a) + zi, self.p(a + 1) + zi);
+            let b = self.p(xi + 1) + yi;
+            let (ba, bb) = (self.p(b) + zi, self.p(b + 1) + zi);
+            let (px, py) = (_mm_setr_ps(t[0], t[0] - 1.0, t[0], t[0] - 1.0), _mm_setr_ps(t[1], t[1], t[1] - 1.0, t[1] - 1.0));
+            // The ramps of the four corners of one z face.
+            let face = |up: usize, z: f32| {
+                let g = |i: usize| _mm_loadu_ps(GRAD4[self.p(i + up) & 15].as_ptr());
+                let (mut gx, mut gy, mut gz, mut g3) = (g(aa), g(ba), g(ab), g(bb));
+                _MM_TRANSPOSE4_PS(&mut gx, &mut gy, &mut gz, &mut g3);
+                _mm_add_ps(_mm_add_ps(_mm_mul_ps(gx, px), _mm_mul_ps(gy, py)), _mm_mul_ps(gz, _mm_set1_ps(z)))
+            };
+            let (near, far) = (face(0, t[2]), face(1, t[2] - 1.0));
+            let (left, right) = (_mm_shuffle_ps::<0b10_00_10_00>(near, far), _mm_shuffle_ps::<0b11_01_11_01>(near, far));
+            let mut e = [0.0f32; 4];
+            _mm_storeu_ps(e.as_mut_ptr(), _mm_add_ps(left, _mm_mul_ps(_mm_set1_ps(f[0]), _mm_sub_ps(right, left))));
+            let (y1, y2) = (e[0] + f[1] * (e[1] - e[0]), e[2] + f[1] * (e[3] - e[2]));
+            y1 + f[2] * (y2 - y1)
+        }
+    }
+
+    fn at_plain(&self, x: f32, y: f32, z: f32) -> f32 {
         if !(x.is_finite() && y.is_finite() && z.is_finite()) {
             return 0.0;
         }
@@ -169,15 +222,15 @@ impl Gradient {
         // Weight of each (dy, dz) corner pair, and the y/z part of its ramp: g_y·(ty − dy) +
         // g_z·(tz − dz).
         let wyz = [(1.0 - v) * (1.0 - w), v * (1.0 - w), (1.0 - v) * w, v * w];
-        let mut cell = usize::MAX;
+        let mut cell = i64::MAX;
         let (mut a0, mut b0, mut a1, mut b1) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
         for (i, o) in out.iter_mut().enumerate() {
             let x = x0 + i as f64 * step;
             let fx = x.floor();
-            let xi = fx as usize;
+            let xi = fx as i64;
             if xi != cell {
                 cell = xi;
-                let xi = xi & 255;
+                let xi = (xi & 255) as usize;
                 let a = self.p(xi) + yi;
                 let b = self.p(xi + 1) + yi;
                 // Corner hashes in (dy, dz) order 00, 10, 01, 11 for the left (x) and right
@@ -324,6 +377,18 @@ const GRAD: [[f32; 3]; 16] = [
     [0.0, -1.0, -1.0],
 ];
 
+/// [`GRAD`] with a fourth number, to load each in one go.
+#[cfg(target_arch = "x86_64")]
+const GRAD4: [[f32; 4]; 16] = {
+    let mut out = [[0.0; 4]; 16];
+    let mut i = 0;
+    while i < 16 {
+        out[i] = [GRAD[i][0], GRAD[i][1], GRAD[i][2], 0.0];
+        i += 1;
+    }
+    out
+};
+
 /// Perlin's quintic fade `6t⁵ − 15t⁴ + 10t³`: 0 at 0, 1 at 1, with zero first and second
 /// derivatives at both ends, so the cells join without visible creases.
 #[inline(always)]
@@ -357,6 +422,32 @@ mod tests {
         let m = v.iter().map(|x| *x as f64).sum::<f64>() / n;
         let var = v.iter().map(|x| (*x as f64 - m).powi(2)).sum::<f64>() / n;
         (m, var.sqrt())
+    }
+
+    #[test]
+    fn a_row_may_run_backwards_past_zero() {
+        let g = Gradient::new(5);
+        let mut row = [0.0; 40];
+        g.row(3.3, -0.4, 0.6, 0.2, &mut row);
+        for (i, v) in row.iter().enumerate() {
+            let want = g.at(3.3 - 0.4 * i as f32, 0.6, 0.2);
+            assert!((v - want).abs() < 1e-4, "{i}: {v} {want}");
+        }
+    }
+
+    #[test]
+    fn the_fast_noise_is_the_plain_one() {
+        let g = Gradient::new(5);
+        for i in 0..200_000u32 {
+            let size = [2.0, 300.0, 1e5, 9e8][i as usize % 4];
+            let v = |k: u32| (unit(hash2(i, k, 1)) - 0.5) * size;
+            let (x, y, z) = (v(0), v(1), if i % 3 == 0 { 0.0 } else { v(2) });
+            let (a, b) = (g.at(x, y, z), g.at_plain(x, y, z));
+            assert!(a == b, "{x} {y} {z}: {a} {b}");
+        }
+        for odd in [f32::NAN, f32::INFINITY, -1e30, 1e30, -0.0, -1e-30, 256.0, -256.0] {
+            assert_eq!(g.at(odd, 0.3, 0.7), g.at_plain(odd, 0.3, 0.7), "{odd}");
+        }
     }
 
     #[test]

@@ -705,15 +705,11 @@ fn blurred(img: &[Px], w: usize, h: usize, sx: f32, sy: f32, edge: Edge, glow: O
 /// `[x + ½ − hi, x + ½ − lo]`. Each pixel is taken as constant over its width, so the average
 /// is a difference of the row's running sums; a span of exactly 1 px is then linear
 /// interpolation, and shorter spans (no motion blur) are widened to that. Alpha is the largest
-/// of the three channels' alphas (as in [`scale_slide`]). Up and down is done as left and right
-/// on the transposed picture.
-fn streak(src: &[Px], w: usize, h: usize, vertical: bool, spans: [(f32, f32); 3], edge: Edge) -> Vec<Px> {
+/// of the three channels' alphas (as in [`scale_slide`]). The picture is
+/// changed in place; up and down is the same on its columns.
+fn streak(img: &mut [Px], w: usize, h: usize, vertical: bool, spans: [(f32, f32); 3], edge: Edge) {
     if w == 0 || h == 0 {
-        return vec![[0.0f32; 4]; w * h];
-    }
-    if vertical {
-        let t = transpose(src, w, h);
-        return transpose(&streak(&t, h, w, false, spans, edge), h, w);
+        return;
     }
     let spans = spans.map(|(a, b)| {
         let (lo, hi) = (f64::from(a.min(b)), f64::from(a.max(b)));
@@ -721,17 +717,22 @@ fn streak(src: &[Px], w: usize, h: usize, vertical: bool, spans: [(f32, f32); 3]
         if hi - lo < 1.0 { (m - 0.5, m + 0.5) } else { (lo, hi) }
     });
     let repeat = edge == Edge::Repeat;
-    let mut out = vec![[0.0f32; 4]; w * h];
-    par::rows(&mut out, w, |y0, band| {
-        let mut sum = vec![[0.0f64; 4]; w + 1];
-        for (i, orow) in band.chunks_exact_mut(w).enumerate() {
-            let y = y0 + i;
-            if let Some(row) = src.get(y * w..y * w + w) {
-                streak_line(row, orow, &mut sum, &spans, repeat);
+    let lines = |n: usize, band: &mut [Px]| {
+        let (mut sum, mut line) = (vec![[0.0f64; 4]; n + 1], vec![[0.0f32; 4]; n]);
+        for out in band.chunks_exact_mut(n) {
+            line.copy_from_slice(out);
+            streak_line(&line, out, &mut sum, &spans, repeat);
+            // One value that is no number spoils the sums of its whole row: transparent.
+            if !sum[n].iter().all(|v| v.is_finite()) {
+                out.iter_mut().filter(|o| !o.iter().all(|c| c.is_finite())).for_each(|o| *o = [0.0; 4]);
             }
         }
-    });
-    out
+    };
+    if vertical {
+        par::columns(img, w, |strip| lines(h, strip));
+    } else {
+        par::rows(img, w, |_, band| lines(w, band));
+    }
 }
 
 /// One row of [`streak`]: `out[x]` from `line` and its running sums (`sum`, `line.len() + 1`
@@ -786,7 +787,32 @@ fn streak_line(line: &[Px], out: &mut [Px], sum: &mut [[f64; 4]], spans: &[(f64,
         }
     };
     let same = spans[0] == spans[1] && spans[1] == spans[2];
+    // Pixels whose ends all lie inside the row: the same sums without a test for each.
+    let low = ends.iter().map(|e| e.0.0.min(e.1.0)).min().unwrap_or(0);
+    let high = ends.iter().map(|e| e.0.0.max(e.1.0)).max().unwrap_or(0);
+    let start = low.saturating_neg().clamp(0, n as i64) as usize;
+    let stop = (n as i64).saturating_sub(high.max(0)).clamp(start as i64, n as i64) as usize;
+    let done = if same { start } else { stop };
+    for (c, &((ja, ta), (jb, tb), k)) in ends.iter().enumerate() {
+        if same || start == stop {
+            break;
+        }
+        let run = |j: i64| {
+            let i = (start as i64 + j) as usize;
+            (&sum[i..i + stop - start], &line[i..i + stop - start])
+        };
+        let ((sa, la), (sb, lb)) = (run(ja), run(jb));
+        for ((((o, a), pa), b), pb) in out[start..stop].iter_mut().zip(sa).zip(la).zip(sb).zip(lb) {
+            let one = |c: usize| (((b[c] + tb * f64::from(pb[c])) - (a[c] + ta * f64::from(pa[c]))) * k) as f32;
+            let alpha = one(3);
+            o[3] = if c == 0 { alpha.max(0.0) } else { majestic_core::fast::max(o[3], alpha) };
+            o[c] = one(c);
+        }
+    }
     for (x, o) in out.iter_mut().enumerate() {
+        if x >= start && x < done {
+            continue;
+        }
         if same {
             let (ea, eb, k) = ends[0];
             let (a, b) = (at(x, ea), at(x, eb));
@@ -801,34 +827,6 @@ fn streak_line(line: &[Px], out: &mut [Px], sum: &mut [[f64; 4]], spans: &[(f64,
         }
         o[3] = alpha;
     }
-}
-
-/// `src` (`w × h`) turned so its columns are rows (`h × w`). In tiles: each thread takes a
-/// band of output rows (source columns) and walks down the source 16 columns at a time, so
-/// every source read is a short contiguous run.
-fn transpose(src: &[Px], w: usize, h: usize) -> Vec<Px> {
-    const TILE: usize = 16;
-    let mut out = vec![[0.0f32; 4]; w * h];
-    if w == 0 || h == 0 {
-        return out;
-    }
-    par::rows(&mut out, h, |x0, band| {
-        for (t, tile) in band.chunks_mut(TILE * h).enumerate() {
-            let xs = x0 + t * TILE;
-            let cols = tile.len() / h;
-            for y in 0..h {
-                let Some(run) = src.get(y * w + xs..y * w + xs + cols) else {
-                    continue;
-                };
-                for (k, p) in run.iter().enumerate() {
-                    if let Some(o) = tile.get_mut(k * h + y) {
-                        *o = *p;
-                    }
-                }
-            }
-        }
-    });
-    out
 }
 
 /// The most motion-blur samples per pixel when Scale moves or Slide goes at an angle (a slide
@@ -953,8 +951,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             if lo != 0.0 || hi != 0.0 {
                 let split = probes.iter().map(|x| x.3).fold(0.0f32, f32::max);
                 let k = [1.0 + split, 1.0, 1.0 - split];
-                let next = streak(cur.as_deref().unwrap_or(frame.pixels), w, h, axis == 1, k.map(|k| (lo * k, hi * k)), edge);
-                cur = Some(next);
+                let img = cur.as_deref_mut().unwrap_or(frame.pixels);
+                streak(img, w, h, axis == 1, k.map(|k| (lo * k, hi * k)), edge);
             }
         }
         // Scale (and a slide at an angle): the resampled pictures at a few moments, averaged.

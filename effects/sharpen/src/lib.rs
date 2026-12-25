@@ -18,6 +18,10 @@
 //! *Radius* size (*Height* stretches it) and can work on each channel by itself. Band Pass can
 //! keep the colour and sit on any grey (*Band Level*).
 //!
+//! * **Grain Remove**: brightness and colour grain smoothed by their own amounts over *Grain
+//!   Smooth*, except where the picture changes across *Grain Edge Width* by more than the
+//!   threshold; *Grain Show* = Edges displays what is left alone.
+//!
 //! Edges repeat past the frame; alpha is kept (except where Median moves pixels). *Mix* blends.
 
 #![deny(
@@ -38,7 +42,7 @@ use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSI
 use majestic_core::sample::Edge;
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px};
 
-pub const MODES: &[&str] = &["Unsharp Mask", "Median", "Band Pass"];
+pub const MODES: &[&str] = &["Unsharp Mask", "Median", "Band Pass", "Grain Remove"];
 
 const OWN: &[ParamDef] = &[
     popup("mode", "Filter", MODES, 0),
@@ -65,7 +69,23 @@ const OWN: &[ParamDef] = &[
     popup("bandColor", "Band Color", &["Grey", "Color"], 0),
     slider("bandLevel", "Band Level %", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
-pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
+/// Added in 1.24.
+const MORE: &[ParamDef] = &[
+    // Median by Each Channel: each channel's window relative to the median size.
+    slider("medianRed", "Median Red %", 100.0, 0.0, 200.0, 0.0, 200.0, 0),
+    slider("medianGreen", "Median Green %", 100.0, 0.0, 200.0, 0.0, 200.0, 0),
+    slider("medianBlue", "Median Blue %", 100.0, 0.0, 200.0, 0.0, 200.0, 0),
+    slider("medianAlpha", "Median Alpha %", 100.0, 0.0, 200.0, 0.0, 200.0, 0),
+    // Grain Remove.
+    slider("grainSmooth", "Grain Smooth", 4.0, 0.0, 200.0, 0.0, 20.0, 1),
+    slider("grainLuma", "Grain Smooth Brightness %", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("grainChroma", "Grain Smooth Color %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("grainWidth", "Grain Edge Width", 3.0, 0.0, 100.0, 0.0, 20.0, 1),
+    slider("grainScale", "Grain Edge Scale %", 100.0, 0.0, 1000.0, 0.0, 400.0, 0),
+    slider("grainThreshold", "Grain Edge Threshold %", 10.0, 0.0, 100.0, 0.0, 100.0, 1),
+    popup("grainShow", "Grain Show", &["Result", "Edges"], 0),
+];
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() + MORE.len() }>(&[OWN, FILTER, MORE]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.sharpen",
@@ -141,29 +161,68 @@ pub fn separable_median(img: &Image, lum: &[f32], along_rows: bool) -> Image {
 }
 
 /// Each pixel (or each of its channels) replaced by the median of the `2r + 1` around it along
-/// the row or the column (edges repeated).
-fn long_median(img: &Image, r: usize, along_rows: bool, each: bool) -> Image {
+/// the row or the column (edges repeated). `radii` are per channel; brightness uses the first.
+fn long_median(img: &Image, radii: [usize; 4], along_rows: bool, each: bool) -> Image {
     let (w, h) = (img.width, img.height);
-    if r == 0 || w == 0 || h == 0 {
+    let most = if each { radii.iter().copied().max().unwrap_or(0) } else { radii[0] };
+    if most == 0 || w == 0 || h == 0 {
         return img.clone();
     }
     let mut out = Image::new(w, h);
     par::rows(&mut out.data, w, |y0, band| {
-        let mut win: Vec<(f32, usize)> = Vec::with_capacity(2 * r + 1);
+        let mut win: Vec<(f32, usize)> = Vec::with_capacity(2 * most + 1);
         for (i, o) in band.iter_mut().enumerate() {
             let (x, y) = (i % w, y0 + i / w);
-            let at = |k: usize| if along_rows { y * w + (x + k).saturating_sub(r).min(w - 1) } else { (y + k).saturating_sub(r).min(h - 1) * w + x };
-            let mut middle = |value: &dyn Fn(&Px) -> f32| -> Px {
+            let mut middle = |r: usize, value: &dyn Fn(&Px) -> f32| -> Px {
+                let at = |k: usize| if along_rows { y * w + (x + k).saturating_sub(r).min(w - 1) } else { (y + k).saturating_sub(r).min(h - 1) * w + x };
                 win.clear();
                 win.extend((0..=2 * r).filter_map(|k| img.data.get(at(k)).map(|q| (value(q), at(k)))));
                 let n = win.len() / 2;
                 let (_, mid, _) = win.select_nth_unstable_by(n, |a, b| a.0.total_cmp(&b.0));
                 img.data.get(mid.1).copied().unwrap_or([0.0; 4])
             };
-            *o = if each { [0, 1, 2, 3].map(|c| middle(&|q: &Px| q[c])[c]) } else { middle(&|q: &Px| luma(q)) };
+            *o = if each { [0, 1, 2, 3].map(|c| middle(radii[c], &|q: &Px| q[c])[c]) } else { middle(radii[0], &|q: &Px| luma(q)) };
         }
     });
     out
+}
+
+/// Smooths brightness and colour grain apart, leaving alone what stands out across *Edge Width*.
+fn grain_remove(frame: &mut Frame, src: &Image, p: &Params, s: f64, mix: f32) {
+    let (w, h) = (src.width, src.height);
+    let fin = |id: &str, d: f64| {
+        let v = p.f(id);
+        if v.is_finite() { v } else { d }
+    };
+    let pct = |id: &str, d: f64| (fin(id, d).clamp(0.0, 1000.0) / 100.0) as f32;
+    let smooth = fin("grainSmooth", 4.0).clamp(0.0, 200.0) * s / 2.0;
+    let width = fin("grainWidth", 3.0).clamp(0.0, 100.0) * s;
+    let (sl, sc) = (pct("grainLuma", 50.0).min(1.0), pct("grainChroma", 100.0).min(1.0));
+    let (gain, thr) = (pct("grainScale", 100.0), pct("grainThreshold", 10.0).min(1.0));
+    let soft = gaussian_edges(src, smooth, smooth, Edge::Repeat);
+    // Edges are read from a copy with the grain already blurred away.
+    let pre = gaussian_edges(src, width / 2.0, width / 2.0, Edge::Repeat);
+    let step = (width.round() as usize).max(1);
+    let lum: Vec<f32> = par::map(w * h, |i| luma(&pre.data[i]));
+    let edges = p.e("grainShow") == 1;
+    par::each(frame.pixels, |i, px| {
+        let (x, y) = (i % w, i / w);
+        let gx = lum[y * w + (x + step).min(w - 1)] - lum[y * w + x.saturating_sub(step)];
+        let gy = lum[(y + step).min(h - 1) * w + x] - lum[y.saturating_sub(step) * w + x];
+        let before = *px;
+        let q = soft.data[i];
+        // Where smoothing would move even the grain-free picture there is something to keep: no
+        // halo beside an edge and no thin lines lost, however wide the smoothing.
+        let moved = (luma(&q) - lum[i]).abs() * 2.0;
+        let k = ((gx.hypot(gy).max(moved) * gain - thr) / (thr * 0.5 + 0.02)).clamp(0.0, 1.0);
+        let d = [0, 1, 2].map(|c| q[c] - before[c]);
+        let dl = LUMA_709[0] * d[0] + LUMA_709[1] * d[1] + LUMA_709[2] * d[2];
+        for c in 0..3 {
+            let v = if edges { k * before[3] } else { (before[c] + (dl * sl + (d[c] - dl) * sc) * (1.0 - k)).max(0.0) };
+            let v = before[c] + (v - before[c]) * mix;
+            px[c] = if v.is_finite() { v } else { 0.0 };
+        }
+    });
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
@@ -193,8 +252,10 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             let tall = base * fin(p.f("medianHeight"), 100.0).clamp(0.0, 500.0) / 100.0;
             let tall = if p.e("window") == 2 { tall } else { base };
             let each = p.e("medianBy") == 1;
-            let rows = long_median(&src, base.round() as usize, true, each);
-            let both = long_median(&rows, tall.min(100.0).round() as usize, false, each);
+            let size = ["medianRed", "medianGreen", "medianBlue", "medianAlpha"].map(|id| fin(p.f(id), 100.0).clamp(0.0, 200.0) / 100.0);
+            let radii = |r: f64| if each { size.map(|k| (r * k).min(100.0).round() as usize) } else { [r.round() as usize; 4] };
+            let rows = long_median(&src, radii(base), true, each);
+            let both = long_median(&rows, radii(tall.min(100.0)), false, each);
             par::each(frame.pixels, |i, px| {
                 for c in 0..4 {
                     px[c] += (both.data[i][c] - px[c]) * mix;
@@ -243,6 +304,7 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 }
             });
         }
+        3 => grain_remove(frame, &src, p, s, mix),
         _ => {
             let amount = (fin(p.f("amount"), 100.0).max(0.0) / 100.0) as f32;
             let sigma = fin(p.f("radius"), 2.0).max(0.1) * s / 2.0;

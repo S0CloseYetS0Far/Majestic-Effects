@@ -65,7 +65,7 @@ use majestic_core::params::{
     self, AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, point,
     popup, slider,
 };
-use majestic_core::sample::Padded;
+use majestic_core::sample::{Edge, Padded, Wrap};
 use majestic_core::{Error, Frame, MAX_PIXELS, Px};
 
 use majestic_core::adjust::{self, Adjust};
@@ -113,6 +113,8 @@ const MORE: &[ParamDef] = &[
     checkbox("whiteBalance", "Smear White Balance", true),
     slider("complexityB", "Second Complexity (0 = same)", 0.0, 0.0, 8.0, 0.0, 8.0, 1),
     slider("seedB", "Second Seed (0 = automatic)", 0.0, 0.0, 100_000.0, 0.0, 1000.0, 0),
+    // Added in 1.24.
+    popup("edgesY", "Vertical Edges", &["Same as Edges", "Transparent", "Repeat Edge Pixels", "Tile", "Reflect"], 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -379,7 +381,9 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         return Ok(());
     }
     let edges = p.e("edges");
-    let adj = Adjust::new(p, w, h, frame.scale, edges);
+    let split = split_edges(p);
+    // With edges of their own the wrap happens here, not in `Adjust`.
+    let adj = Adjust::new(p, w, h, frame.scale, if split.is_some() { 0 } else { edges });
     let mut amount = p.f("amount") * frame.scale;
     if !(amount.is_finite() && amount > 0.0) {
         if !adj.moves_picture() {
@@ -424,11 +428,25 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     }
     let chroma = (p.f("chroma") / 100.0).clamp(0.0, 1.0) as f32;
     let chroma = if chroma.is_finite() { chroma } else { 0.0 };
-    let src = Padded::of(w, h, frame.pixels, Adjust::edge(edges));
+    let src = Padded::of(w, h, frame.pixels, edge_of(edges, split));
     let a = amount as f32;
     let plain = adj.plain() && chroma == 0.0;
     let wraps = edges >= 2;
     let spread = [1.0 + chroma, 1.0, 1.0 - chroma];
+    // Vertical Edges of its own: a loop apart, so the usual one stays as it was.
+    if let Some(m) = split {
+        let size = [w as f32, h as f32];
+        majestic_core::par::each(frame.pixels, |i, o| {
+            let at = [(i % w) as f32 + 0.5, (i / w) as f32 + 0.5];
+            let dd = d.get(i).copied().unwrap_or([0.0; 2]);
+            let [r, g, b] = [0, 1, 2].map(|c| {
+                let q = per_axis(adj.point(at, [dd[0] * a, dd[1] * a], adj.rgb[c] * spread[c]), size, m);
+                src.at(q[0], q[1])
+            });
+            *o = [r[0], g[1], b[2], (r[3] + g[3] + b[3]) / 3.0];
+        });
+        return Ok(());
+    }
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (y, row) in band
             .chunks_exact_mut(w)
@@ -455,6 +473,32 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         }
     });
     Ok(())
+}
+
+/// The two edge popups when *Vertical Edges* differs from *Edges* (which goes for both then).
+fn split_edges(p: &Params) -> Option<[usize; 2]> {
+    let (edges, vertical) = (p.e("edges"), p.e("edgesY").min(4));
+    (vertical > 0 && vertical - 1 != edges).then(|| [edges, vertical - 1])
+}
+
+/// What lies outside: transparent when either axis is.
+fn edge_of(edges: usize, split: Option<[usize; 2]>) -> Edge {
+    match split {
+        Some(m) if m.contains(&0) => Edge::Transparent,
+        Some(_) => Edge::Repeat,
+        None => Adjust::edge(edges),
+    }
+}
+
+/// A read point folded and held axis by axis (`modes`: the two edge popups).
+fn per_axis(q: [f32; 2], size: [f32; 2], modes: [usize; 2]) -> [f32; 2] {
+    [0, 1].map(|i| match modes[i] {
+        0 => q[i],
+        m => {
+            let wrap = [Wrap::No, Wrap::Tile, Wrap::Reflect][(m - 1).min(2)];
+            wrap.fold(q[i], size[i]).clamp(0.5, (size[i] - 0.5).max(0.5))
+        }
+    })
 }
 
 /// [`displacement`] with the noise cells `stretch` times as wide as they are high.
@@ -486,8 +530,8 @@ const FULL_STEPS: usize = 20;
 /// Copies drawn at most: more lie under a pixel apart and can't be told apart.
 const MOST_COPIES: usize = 56;
 
-/// One copy of the picture: zoom, sine, cosine, shift and colour.
-type Pose = (f32, f32, f32, [f32; 2], [f32; 3]);
+/// One copy of the picture: sine and cosine over the zoom, shift and colour.
+type Pose = (f32, f32, [f32; 2], [f32; 3]);
 
 /// Color Smear: *Smear Steps* copies of the picture between the *From* transform and the picture
 /// transform, tinted from *Color 1* through *Color 2* to *Color 3* along the way.
@@ -500,7 +544,9 @@ fn smear(frame: &mut Frame, p: &Params) {
     let steps = finite("smearSteps", 15.0).clamp(3.0, 100.0).round() as usize;
     let amount = (finite("smearAmount", 50.0).clamp(0.0, 400.0) / 100.0) as f32;
     let edges = p.e("edges");
-    let adj = Adjust::new(p, w, h, frame.scale, edges);
+    let split = split_edges(p);
+    let adj = Adjust::new(p, w, h, frame.scale, if split.is_some() { 0 } else { edges });
+    let size = [w as f32, h as f32];
     let sc = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale } else { 1.0 };
     let zoom = (finite("fromZoom", 118.0).clamp(1.0, 10_000.0) / 100.0) as f32;
     let turn = finite("fromRotate", 0.0).clamp(-1e7, 1e7).to_radians() as f32;
@@ -524,7 +570,8 @@ fn smear(frame: &mut Frame, p: &Params) {
                     total[c] += col[c];
                 }
                 let (s, co) = (turn * part).sin_cos();
-                (zoom.powf(part), s, co, [shift[0] * part, shift[1] * part], col)
+                let near = 1.0 / zoom.powf(part);
+                (s * near, co * near, [shift[0] * part, shift[1] * part], col)
             })
             .collect();
         // Without White Balance the three colours keep their own strength.
@@ -535,15 +582,20 @@ fn smear(frame: &mut Frame, p: &Params) {
         });
         (poses, [inv[0], inv[1], inv[2], 1.0 / n as f32])
     };
-    let src = Padded::of(w, h, frame.pixels, Adjust::edge(edges));
-    let read = |z: f32, s: f32, c: f32, d: [f32; 2], x: f32, y: f32| {
+    let src = Padded::of(w, h, frame.pixels, edge_of(edges, split));
+    let read = |s: f32, c: f32, d: [f32; 2], x: f32, y: f32| {
         let (dx, dy) = (x - cx - d[0], y - cy - d[1]);
-        [cx + (dx * c + dy * s) / z, cy + (-dx * s + dy * c) / z]
+        [cx + (dx * c + dy * s), cy + (-dx * s + dy * c)]
     };
+    let moved = adj.moves_picture();
     let mix = |(poses, inv): &(Vec<Pose>, [f32; 4]), x: f32, y: f32| -> Px {
         let mut acc: Px = [0.0; 4];
-        for &(z, s, c, d, col) in poses {
-            let q = adj.picture(read(z, s, c, d, x, y));
+        for &(s, c, d, col) in poses {
+            let q = read(s, c, d, x, y);
+            let mut q = if moved { adj.picture(q) } else { adj.fold(q) };
+            if let Some(m) = split {
+                q = per_axis(q, size, m);
+            }
             let v = src.at(q[0], q[1]);
             for ch in 0..3 {
                 acc[ch] += v[ch] * col[ch];
@@ -554,11 +606,7 @@ fn smear(frame: &mut Frame, p: &Params) {
     };
     let full = build(steps.min(MOST_COPIES));
     if steps <= FULL_STEPS {
-        majestic_core::par::rows(frame.pixels, w, |y0, band| {
-            for (i, o) in band.iter_mut().enumerate() {
-                *o = mix(&full, (i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
-            }
-        });
+        majestic_core::par::tiles(frame.pixels, w, |x, y, o| *o = mix(&full, x as f32 + 0.5, y as f32 + 0.5));
         return;
     }
     // Where the smear is only a few pixels long (around the centre of a zoom) the picture stays
@@ -569,18 +617,17 @@ fn smear(frame: &mut Frame, p: &Params) {
     let can_be_short = turn.abs() * amount < 1.5;
     let span = |x: f32, y: f32| match ends {
         (Some(a), Some(b)) if can_be_short => {
-            let (p, q) = (read(a.0, a.1, a.2, a.3, x, y), read(b.0, b.1, b.2, b.3, x, y));
+            let (p, q) = (read(a.0, a.1, a.2, x, y), read(b.0, b.1, b.2, x, y));
             (p[0] - q[0]).abs() + (p[1] - q[1]).abs()
         }
         _ => f32::MAX,
     };
     // Grid points well inside the sharp area are never read.
     let half = majestic_core::fill::coarse_field(w, h, 2, |x, y| if span(x, y) < 4.0 { [0.0; 4] } else { mix(&full, x, y) });
-    majestic_core::par::rows(frame.pixels, w, |y0, band| {
-        for (i, o) in band.iter_mut().enumerate() {
-            let (x, y) = ((i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
-            *o = if span(x, y) < 8.0 { mix(&short, x, y) } else { half.get(y0 * w + i).copied().unwrap_or([0.0; 4]) };
-        }
+    majestic_core::par::tiles(frame.pixels, w, |x, y, o| {
+        let i = y * w + x;
+        let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+        *o = if span(x, y) < 8.0 { mix(&short, x, y) } else { half.get(i).copied().unwrap_or([0.0; 4]) };
     });
 }
 
