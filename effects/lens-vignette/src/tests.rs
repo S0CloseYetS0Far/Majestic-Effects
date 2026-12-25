@@ -31,7 +31,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_LensVignette");
     assert_eq!(v["category"], "Majestic VFX");
     // 5 one-value parameters, a point and a colour, then 7 more values.
-    assert_eq!(flat_len(PARAMS), 11 + 7);
+    assert_eq!(flat_len(PARAMS), 13 + 7);
 }
 
 #[test]
@@ -294,4 +294,20 @@ fn edge_blur_keeps_alpha_at_the_border() {
         render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
         assert!(out.data.iter().all(|p| (p[3] - 1.0).abs() < 0.01 && (p[0] - 0.5).abs() < 0.01), "{sigma}");
     }
+}
+
+#[test]
+fn blur_inside_curve_and_subtract_act() {
+    let card = test_card(false);
+    let run = |set: &[(&str, &[f64])]| {
+        let flat = with(PARAMS, [card.width as f64, card.height as f64], set);
+        let mut out = card.clone();
+        let mut frame = Frame { width: out.width, height: out.height, pixels: &mut out.data, scale: 1.0 };
+        render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
+        out
+    };
+    let blur: [(&str, &[f64]); 1] = [("edgeBlur", &[5.0])];
+    assert_ne!(run(&[blur[0], ("blurInside", &[1.0])]), run(&blur));
+    assert_ne!(run(&[("smoothCurve", &[0.0])]), run(&[]));
+    assert_ne!(run(&[("combine", &[6.0])]), run(&[]));
 }

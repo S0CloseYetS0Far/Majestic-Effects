@@ -43,7 +43,7 @@ use majestic_core::matte::{Refine, refine};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, layer, popup, slider};
 use majestic_core::sample::{Edge, Padded, bilinear_edge};
 use majestic_core::time::TimeHost;
-use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px, blur, par, pyramid};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px, blur, bokeh, par, pyramid};
 
 pub const MODES: &[&str] = &["Blend", "Math", "Light Wrap", "Lens Blur", "Matte", "Rack Focus", "Convolve"];
 pub const BLENDS: &[&str] = &[
@@ -101,6 +101,7 @@ pub const PARAMS: &[ParamDef] = &[
     slider("resDarks", "Result Darks %", 0.0, -800.0, 200.0, -50.0, 50.0, 1),
     slider("resSat", "Result Saturation %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
     angle("resHue", "Result Hue Shift", 0.0),
+    popup("rackShape", "Rack Blur Shape", &["Soft", "Circle", "3 Sides", "4 Sides", "5 Sides", "6 Sides", "7 Sides"], 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -435,8 +436,19 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         5 => {
             let r = pct("rack", 0.0).clamp(0.0, 1.0) as f64;
             let sigma = px_of("rackBlur", 20.0).max(0.0) / 2.0;
-            let fa = blurred(a, w, h, sigma * r);
-            let fb = blurred(b, w, h, sigma * (1.0 - r));
+            let shape = p.e("rackShape").min(6);
+            let lens = |px: &[Px], k: f64| {
+                if shape == 0 {
+                    return blurred(px, w, h, sigma * k);
+                }
+                // A real aperture: a disc (or polygon) of radius Rack Blur.
+                let radius = (sigma * 2.0 * k).min(1000.0) as f32;
+                let blades = if shape < 2 { 0 } else { shape as u32 + 1 };
+                let img = Image::from_pixels(w, h, px);
+                if radius < 0.5 { img } else { bokeh::iris(&img, radius, blades, 0.0, 0.0, 1.0) }
+            };
+            let fa = lens(a, r);
+            let fb = lens(b, 1.0 - r);
             par::map(a.len(), |i| over(fa.data[i], fb.data[i], 0))
         }
         _ => convolve(a, b, w, h, p, s)?,

@@ -4,7 +4,10 @@ use majestic_core::params::{flat_len, manifest_json, validate, with};
 use majestic_core::testing::{check_golden, summary, test_card};
 
 fn run_at(img: &Image, scale: f64, time: f64, set: &[(&str, &[f64])]) -> Image {
-    let flat = with(PARAMS, [img.width as f64, img.height as f64], set);
+    // The tests describe a glowing, sweeping reveal; the plain defaults are tested apart.
+    let mut all: Vec<(&str, &[f64])> = vec![("edgeStyle", &[1.0]), ("biasAmount", &[50.0]), ("stretch", &[100.0])];
+    all.extend_from_slice(set);
+    let flat = with(PARAMS, [img.width as f64, img.height as f64], &all);
     let mut out = img.clone();
     let mut frame = Frame {
         width: out.width,
@@ -42,8 +45,8 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_NoiseReveal");
     assert_eq!(v["category"], "Majestic VFX");
-    // 19 one-value parameters, a point and a colour.
-    assert_eq!(flat_len(PARAMS), 19 + 2 + 4);
+    // 21 one-value parameters, a point and a colour.
+    assert_eq!(flat_len(PARAMS), 21 + 2 + 4);
 }
 
 #[test]
@@ -343,7 +346,7 @@ const GOLDEN: &[(&str, &str)] = &[
 fn every_extra_setting_changes_the_reveal() {
     let card = test_card(false);
     let base: &[(&str, &[f64])] = &[("progress", &[50.0]), ("size", &[14.0])];
-    for (id, v) in [("edgeStyle", 3.0), ("stretch", 300.0), ("driftX", 2.0), ("driftY", 2.0), ("edgeShift", 8.0)] {
+    for (id, v) in [("edgeStyle", 3.0), ("stretch", 300.0), ("driftX", 2.0), ("driftY", 2.0), ("edgeShift", 8.0), ("shiftX", 1.5), ("shiftY", 1.5)] {
         let set = [base, &[(id, leak(v))]].concat();
         assert!(run(&card, &set) != run(&card, base), "{id}");
         assert_eq!(run(&card, &[&set[..], &[("progress", leak(0.0))]].concat()), card, "{id}");

@@ -60,7 +60,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_EmulsionGrain");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 13 + 7 + 4);
+    assert_eq!(flat_len(PARAMS), 13 + 7 + 4 + 2);
 }
 
 #[test]
@@ -288,4 +288,22 @@ fn midtones_octaves_tint_and_hold() {
     let at = |t: f64| run_at(&img, 1.0, t, &[("hold", &[3.0])]);
     assert_eq!(at(0.0), at(2.0 / 24.0));
     assert_ne!(at(0.0), at(3.0 / 24.0));
+}
+
+#[test]
+fn large_grain_keeps_its_strength_and_mono_grain_has_its_own_size() {
+    let img = grey(640, 640, 0.5);
+    for size in [6.0, 9.0, 24.0] {
+        let out = run(&img, &[("amount", &[100.0]), ("size", &[size]), ("color", &[0.0])]);
+        let sd = std(&delta(&out, &img, 0));
+        assert!((sd - 0.1).abs() < 0.015, "{size}: {sd}");
+    }
+    let small = grey(64, 48, 0.5);
+    let set: [(&str, &[f64]); 2] = [("color", &[0.0]), ("size", &[1.5])];
+    let base = run(&small, &set);
+    assert_ne!(run(&small, &[set[0], set[1], ("monoSize", &[400.0])]), base);
+    assert_ne!(run(&small, &[set[0], set[1], ("monoOctaves", &[3.0])]), base);
+    for (w, h) in [(0, 0), (1, 1), (1, 9)] {
+        run(&grey(w, h, 0.5), &[("size", &[50.0]), ("redSize", &[400.0]), ("octaves", &[6.0])]);
+    }
 }

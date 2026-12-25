@@ -47,6 +47,9 @@ pub const PARAMS: &[ParamDef] = &[
     angle("tilt", "Tilt", 0.0),
     angle("swing", "Swing", 0.0),
     slider("distance", "Perspective Distance %", 100.0, 10.0, 1000.0, 25.0, 400.0, 0),
+    // 0: the spacing in pixels is used.
+    slider("boxesX", "Boxes Across", 0.0, 0.0, 1000.0, 0.0, 64.0, 0),
+    slider("boxesY", "Boxes Down", 0.0, 0.0, 1000.0, 0.0, 64.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -104,7 +107,11 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
     let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale as f32 } else { 1.0 };
     let px_ = |id: &str, fb: f64, lo: f64| (fin(p.f(id), fb).max(lo) as f32) * s;
-    let (sx, sy) = (px_("spacingX", 80.0, 2.0).max(1.0), px_("spacingY", 80.0, 2.0).max(1.0));
+    let spacing = |boxes: &str, side: usize, id: &str| {
+        let n = fin(p.f(boxes), 0.0).clamp(0.0, 1000.0).round() as f32;
+        if n >= 1.0 { side as f32 / n } else { px_(id, 80.0, 2.0) }.max(1.0)
+    };
+    let (sx, sy) = (spacing("boxesX", w, "spacingX"), spacing("boxesY", h, "spacingY"));
     let (width, dot, soft) = (px_("width", 2.0, 0.1), px_("dot", 8.0, 0.5), px_("softness", 1.0, 0.0));
     let style = p.e("style").min(3);
     let turn = (fin(p.f("angle"), 0.0) / 360.0) as f32;

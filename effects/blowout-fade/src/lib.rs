@@ -119,6 +119,9 @@ pub const PARAMS: &[ParamDef] = &[
     slider("blurHeight", "Blur Height %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
     slider("irisThreshold", "Highlight Threshold %", 75.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("defocusBright", "Defocus Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    // Uneven lens dirt on the out-of-focus picture.
+    slider("lensNoise", "Lens Noise %", 0.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("noiseFreq", "Noise Frequency", 40.0, 0.1, 500.0, 1.0, 100.0, 1),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -230,6 +233,17 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             }
         } else if sigma > MIN_SIGMA {
             blur_frame(frame, sigma, p.f("blurHeight") / 100.0);
+        }
+        let grain = (p.f("lensNoise") / 100.0) as f32 * f;
+        if grain > 0.0 {
+            let freq = p.f("noiseFreq") as f32 / w as f32;
+            let noise = majestic_core::noise::Gradient::new(0xb10);
+            let step = majestic_core::fill::grid_step(1.0 / freq.max(1e-9));
+            let dirt = majestic_core::fill::coarse_field(w, h, step, |x, y| [fast::max(1.0 + grain * noise.at(x * freq, y * freq, 0.5), 0.0); 4]);
+            majestic_core::par::each(frame.pixels, |i, o| {
+                let k = dirt[i][0];
+                *o = [o[0] * k, o[1] * k, o[2] * k, o[3]];
+            });
         }
         let lift = 1.0 + ((p.f("defocusBright") / 100.0) as f32 - 1.0) * f;
         if lift != 1.0 {

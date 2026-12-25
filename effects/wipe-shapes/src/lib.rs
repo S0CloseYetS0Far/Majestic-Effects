@@ -51,9 +51,9 @@ pub const PARAMS: &[ParamDef] = &[
     point("center", "Center", [0.5, 0.5]),
     angle("angle", "Angle", 0.0),
     slider("size", "Size", 120.0, 2.0, 10_000.0, 10.0, 800.0, 1),
-    slider("softness", "Softness %", 5.0, 0.0, 100.0, 0.0, 50.0, 1),
+    slider("softness", "Softness %", 0.0, 0.0, 100.0, 0.0, 50.0, 1),
     slider("edgeWidth", "Edge Width %", 0.0, 0.0, 50.0, 0.0, 20.0, 1),
-    color("edgeColor", "Edge Color", [1.0, 0.75, 0.3, 1.0]),
+    color("edgeColor", "Edge Color", [0.75, 0.0, 0.0, 1.0]),
     slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
     popup("transition", "Transition", &["Wipe Off", "Wipe On"], 0),
     popup("order", "Order", &["Normal", "Reversed"], 0),
@@ -68,6 +68,19 @@ pub const PARAMS: &[ParamDef] = &[
     slider("glow", "Edge Glow %", 0.0, 0.0, 1000.0, 0.0, 300.0, 0),
     slider("glowWidth", "Glow Width %", 10.0, 0.5, 100.0, 1.0, 50.0, 1),
     color("glowColor", "Glow Color", [1.0, 1.0, 1.0, 1.0]),
+    // 1.23.0
+    slider("edgeHardness", "Edge Hardness %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("glowRed", "Glow Width Red %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("glowGreen", "Glow Width Green %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("glowBlue", "Glow Width Blue %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("glowNoise", "Glow Noise %", 0.0, 0.0, 400.0, 0.0, 100.0, 0),
+    slider("glowNoiseSpeed", "Glow Noise Speed", 2.0, 0.0, 100.0, 0.0, 10.0, 2),
+    slider("shiftX", "Pattern Shift X %", 0.0, -1000.0, 1000.0, -100.0, 100.0, 1),
+    slider("shiftY", "Pattern Shift Y %", 0.0, -1000.0, 1000.0, -100.0, 100.0, 1),
+    slider("octaves", "Noise Detail", 3.0, 1.0, 8.0, 1.0, 8.0, 0),
+    slider("ringBulge", "Ring Bulge %", 0.0, -100.0, 100.0, -100.0, 100.0, 0),
+    slider("radialGradient", "Radial Gradient %", 0.0, -1000.0, 1000.0, -200.0, 200.0, 0),
+    slider("moireSpread", "Moire Spread %", 100.0, 0.0, 1000.0, 0.0, 400.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -90,6 +103,13 @@ pub struct Pattern {
     pub size: f32,
     pub seed: u32,
     pub noise: Gradient,
+    /// Octaves of the noise patterns.
+    pub octaves: f32,
+    /// How much the rings crowd towards the outside, and the distance that is measured over.
+    pub bulge: f32,
+    pub reach: f32,
+    /// Distance between the two Moire centres (1 = as made).
+    pub spread: f32,
     /// How wide the pattern is stretched.
     pub aspect: f32,
     /// How far the pattern has moved (cells).
@@ -133,7 +153,13 @@ impl Pattern {
                 let a = (ang() * 4.0).fract();
                 a.min(1.0 - a) * 2.0
             }
-            3 => ((dx * dx + dy * dy).sqrt() / s - self.phase).rem_euclid(1.0),
+            3 => {
+                let mut r = (dx * dx + dy * dy).sqrt();
+                if self.bulge != 0.0 {
+                    r *= (1.0 + self.bulge * (r / self.reach - 0.5)).max(0.0);
+                }
+                (r / s - self.phase).rem_euclid(1.0)
+            }
             4 => {
                 let (fx, fy) = ((dx / s).rem_euclid(1.0) - 0.5, (dy / s).rem_euclid(1.0) - 0.5);
                 (fx * fx + fy * fy).sqrt() / std::f32::consts::FRAC_1_SQRT_2
@@ -156,14 +182,14 @@ impl Pattern {
                 }
                 0.75 * unit(best.1 ^ 0x51) + 0.25 * (best.0.sqrt() / s).min(1.0)
             }
-            6 => 0.5 + self.noise.fbm(dx / s, dy / s, 0.0, 3.0, 0.5) * 0.9,
+            6 => 0.5 + self.noise.fbm(dx / s, dy / s, 0.0, self.octaves, 0.5) * 0.9,
             7 => {
                 let (u, w) = (dx / s, dy / s);
                 let sum = sin_turns(u * 0.5) + sin_turns(w * 0.37 + 0.2) + sin_turns((u + w) * 0.29 + 0.5) + sin_turns((u * u + w * w).sqrt() * 0.4);
                 0.5 + sum / 8.0
             }
             8 => {
-                let off = s * 0.37;
+                let off = s * 0.37 * self.spread;
                 let r1 = (dx * dx + dy * dy).sqrt();
                 let r2 = ((dx - off).powi(2) + (dy - off * 0.6).powi(2)).sqrt();
                 (0.5 + 0.25 * (sin_turns(r1 / s * 3.0) + sin_turns(r2 / s * 3.0))).clamp(0.0, 1.0)
@@ -202,7 +228,7 @@ impl Pattern {
             _ => {
                 // Flux: noise flowing sideways, folded by more noise.
                 let a = self.noise.fbm(dx / s * 0.5, dy / s * 0.5, 2.0, 2.0, 0.5);
-                0.5 + self.noise.fbm(dx / s + a * 1.5, dy / s * 0.4, 0.0, 3.0, 0.5) * 0.9
+                0.5 + self.noise.fbm(dx / s + a * 1.5, dy / s * 0.4, 0.0, self.octaves, 0.5) * 0.9
             }
         };
         v.clamp(0.0, 1.0)
@@ -232,7 +258,11 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let seed = fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32;
     let mut pat = Pattern {
         kind: p.e("pattern").min(PATTERNS.len() - 1),
-        c: [c[0] as f32, c[1] as f32],
+        c: [c[0] as f32 + num("shiftX", 0.0, -1000.0, 1000.0) / 100.0 * w as f32, c[1] as f32 + num("shiftY", 0.0, -1000.0, 1000.0) / 100.0 * h as f32],
+        octaves: num("octaves", 3.0, 1.0, 8.0).round(),
+        bulge: num("ringBulge", 0.0, -100.0, 100.0) / 100.0,
+        reach: ((w * w + h * h) as f32).sqrt() / 2.0,
+        spread: num("moireSpread", 100.0, 0.0, 1000.0) / 100.0,
         turn: (fin(p.f("angle"), 0.0) / 360.0) as f32,
         size: (fin(p.f("size"), 120.0).max(2.0) as f32 * sc).max(1.0),
         seed,
@@ -242,7 +272,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         warped: false,
     };
     pat.warped = pat.aspect != 1.0 || pat.phase != 0.0 || (pat.turn != 0.0 && !matches!(pat.kind, 0..=2 | 10));
-    let soft = (fin(p.f("softness"), 5.0).clamp(0.0, 100.0) / 100.0) as f32;
+    let soft = (fin(p.f("softness"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
     let edge = (fin(p.f("edgeWidth"), 0.0).clamp(0.0, 50.0) / 100.0) as f32;
     let ec = p.color("edgeColor");
     let reversed = p.e("order") == 1;
@@ -264,10 +294,26 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             [(noise.fbm(x / size, y / size, 0.0, 3.0, 0.6) * 2.0).clamp(-1.0, 1.0), 0.0, 0.0, 0.0]
         })
     });
+    let hardness = num("edgeHardness", 0.0, 0.0, 100.0) / 100.0;
+    let widths = ["glowRed", "glowGreen", "glowBlue"].map(|id| num(id, 100.0, 0.0, 1000.0) / 100.0);
+    let widest = widths.into_iter().fold(0.0, f32::max);
+    let halo_reach = halo * widest;
+    let glow_noise = num("glowNoise", 0.0, 0.0, 400.0) / 100.0;
+    let sparkle = (glow > 0.0 && glow_noise > 0.0).then(|| {
+        let size = (halo_reach * 200.0 * sc).max(8.0);
+        let z = ((fin(time, 0.0) * f64::from(num("glowNoiseSpeed", 2.0, 0.0, 100.0))) % 4096.0) as f32;
+        let noise = Gradient::new(seed ^ 0x910f);
+        majestic_core::fill::coarse_field(w, h, majestic_core::fill::grid_step(size / 4.0), |x, y| {
+            [(noise.fbm(x / size, y / size, z, 2.0, 0.5) * 2.0).clamp(-1.0, 1.0), 0.0, 0.0, 0.0]
+        })
+    });
+    // A ramp out from Center, 0 to 1 at half the frame's diagonal.
+    let radial = num("radialGradient", 0.0, -1000.0, 1000.0) / 100.0;
+    let (mid_x, mid_y, reach) = (c[0] as f32, c[1] as f32, pat.reach);
     // The threshold reaches past everything drawn, so both ends stay exact.
     let decor = if edge > 0.0 { edge + shift.abs() } else { 0.0 };
-    let decor = if halo > 0.0 { decor.max(halo + shift.abs()) } else { decor };
-    let extras = reversed || gradient > 0.0 || rag > 0.0 || opacity != 1.0 || shift != 0.0 || glow > 0.0;
+    let decor = if halo_reach > 0.0 { decor.max(halo_reach + shift.abs()) } else { decor };
+    let extras = reversed || gradient > 0.0 || radial != 0.0 || rag > 0.0 || opacity != 1.0 || shift != 0.0 || glow > 0.0 || hardness > 0.0;
     let th = threshold(pr, soft / 2.0 + decor + rag);
     // Blobs, Plasma and Flux are smooth: their reveal values come from a coarse grid.
     let smooth = matches!(pat.kind, 6 | 7 | 12);
@@ -289,6 +335,12 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         let along = ((pt[0] - cx0) * ramp[0] + (pt[1] - cy0) * ramp[1]) / span + 0.5;
                         sv = (sv + gradient * along) / (1.0 + gradient);
                     }
+                    if $extra && radial != 0.0 {
+                        let r = ((pt[0] - mid_x).powi(2) + (pt[1] - mid_y).powi(2)).sqrt() / reach;
+                        // Negative: the ramp runs inwards.
+                        let ramp = if radial > 0.0 { r.min(1.0) } else { 1.0 - r.min(1.0) };
+                        sv = (sv + radial.abs() * ramp) / (1.0 + radial.abs());
+                    }
                     if let (true, Some(f)) = ($extra, &rough) {
                         sv += rag * f.get(y0 * w + i).map_or(0.0, |v| v[0]);
                     }
@@ -297,7 +349,12 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     let mut o = px.map(|v| v * k);
                     if edge > 0.0 {
                         // A line of Edge Color just inside the edge (or Edge Shift away from it).
-                        let g = bump((d - shift - edge * 0.5) / (edge * 0.5).max(1e-4)) * if $extra { opacity * 1.0 } else { k };
+                        let across = (d - shift - edge * 0.5) / (edge * 0.5).max(1e-4);
+                        let mut line = bump(across);
+                        if $extra && hardness > 0.0 {
+                            line += (f32::from(u8::from(across.abs() < 1.0)) - line) * hardness;
+                        }
+                        let g = line * if $extra { opacity * 1.0 } else { k };
                         if !$extra {
                             for c in 0..3 {
                                 o[c] += (ec[c] * o[3] - o[c]) * g;
@@ -311,9 +368,13 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         }
                     }
                     if $extra && halo > 0.0 {
-                        let g = bump((d - shift) / halo) * glow * px[3];
-                        if g > 0.0 {
-                            let l = [gc[0] * g, gc[1] * g, gc[2] * g];
+                        let mut g = glow * px[3];
+                        if let Some(f) = &sparkle {
+                            g *= (1.0 + glow_noise * f.get(y0 * w + i).map_or(0.0, |v| v[0])).max(0.0);
+                        }
+                        // Each colour has its own width.
+                        let l = [0, 1, 2].map(|c| if widths[c] > 0.0 { gc[c] * g * bump((d - shift) / (halo * widths[c])) } else { 0.0 });
+                        if l[0] + l[1] + l[2] > 0.0 {
                             o = blend(o, [l[0], l[1], l[2], light_alpha(l)], Blend::Add);
                         }
                     }

@@ -31,8 +31,8 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_ChromaSplit");
     assert_eq!(v["category"], "Majestic VFX");
-    // 16 one-value parameters and one point (2 values).
-    assert_eq!(flat_len(PARAMS), 18);
+    // 16 one-value parameters, one point (2 values) and three colours.
+    assert_eq!(flat_len(PARAMS), 18 + 12);
 }
 
 #[test]
@@ -353,8 +353,47 @@ fn every_new_control_survives_hostile_values() {
     for d in PARAMS {
         for v in [f64::NAN, 1e300, -1e300] {
             let n = majestic_core::params::flat_len(std::slice::from_ref(d));
-            run(&card, 1.0, &[(d.id, &[v, v][..n])]);
+            run(&card, 1.0, &[(d.id, &[v, v, v, v][..n])]);
         }
     }
     run(&Image { width: 1, height: 1, data: vec![[0.0; 4]] }, 1.0, &[("lumaWarp", &[5.0]), ("edges", &[3.0])]);
+}
+
+/// Past 16 spectrum steps the nearest pixel is read: much the same picture, on any size.
+#[test]
+fn many_spectrum_steps_look_like_fewer() {
+    for edges in 0..4 {
+        for (w, h) in [(1, 1), (3, 2), (64, 40)] {
+            let pixels: Vec<[f32; 4]> = (0..w * h).map(|i| [(i % w) as f32 / w as f32, 0.5, (i / w) as f32 / h as f32, 1.0]).collect();
+            let go = |steps: f64| {
+                let flat = majestic_core::params::with(PARAMS, [w as f64, h as f64], &[("fringe", &[6.0]), ("edges", &[edges as f64]), ("steps", &[steps])]);
+                let mut out = pixels.clone();
+                render(&mut Frame { width: w, height: h, pixels: &mut out, scale: 1.0 }, &Params::new(PARAMS, &flat), 0.0).unwrap();
+                out
+            };
+            let (a, b) = (go(16.0), go(32.0));
+            if w > 3 {
+                let mean: f32 = a.iter().zip(&b).map(|(a, b)| (a[0] - b[0]).abs()).sum::<f32>() / a.len() as f32;
+                assert!(mean < 0.02, "edges {edges}: {mean}");
+            }
+        }
+    }
+}
+
+#[test]
+fn spectrum_colors_recolor_the_smear() {
+    let (w, h) = (64, 8);
+    let pixels: Vec<[f32; 4]> = (0..w * h).map(|i| if (30..34).contains(&(i % w)) { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] }).collect();
+    let go = |b: [f64; 4]| {
+        let set: &[(&str, &[f64])] = &[("offsetDistance", &[12.0]), ("fringe", &[0.0]), ("steps", &[9.0]), ("spectrumB", &b)];
+        let flat = majestic_core::params::with(PARAMS, [w as f64, h as f64], set);
+        let mut out = pixels.clone();
+        render(&mut Frame { width: w, height: h, pixels: &mut out, scale: 1.0 }, &Params::new(PARAMS, &flat), 0.0).unwrap();
+        out
+    };
+    let (green, yellow) = (go([0.0, 1.0, 0.0, 1.0]), go([1.0, 1.0, 0.0, 1.0]));
+    assert_ne!(green, yellow);
+    // White stays white in total: each channel's shares still add to one.
+    let sum = |o: &[[f32; 4]], c: usize| o[..w].iter().map(|p| p[c]).sum::<f32>();
+    assert!((sum(&yellow, 0) - 4.0).abs() < 0.2, "{}", sum(&yellow, 0));
 }

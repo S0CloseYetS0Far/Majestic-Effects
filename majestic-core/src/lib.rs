@@ -57,6 +57,7 @@ pub mod flow;
 /// Pyramids and flows kept between renders (native helper).
 pub mod flowcache;
 pub mod glow;
+pub mod layers;
 pub mod matte;
 pub mod noise;
 /// Row-parallel loops (native helper only; serial in the plug-ins).
@@ -139,6 +140,13 @@ pub enum Error {
     /// The effect can't work here, and the message says why and what to do (EffectCraft shows
     /// a helper's message on the effect in Effect Controls).
     Message(&'static str),
+}
+
+/// The buffer scale and time as the effects can work with them, whatever the host passed: a scale
+/// of 1/10 000 to 100 (1 when it isn't a positive number) and a time within ±10⁷ seconds.
+pub fn sane(scale: f64, time: f64) -> (f64, f64) {
+    let scale = if scale.is_finite() && scale > 0.0 { scale.clamp(1e-4, 100.0) } else { 1.0 };
+    (scale, if time.is_finite() { time.clamp(-1e7, 1e7) } else { 0.0 })
 }
 
 /// The most pixels an effect makes working copies of (a 8192 × 8192 frame). Each working copy

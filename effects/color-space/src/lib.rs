@@ -198,6 +198,49 @@ impl Curve {
     }
 }
 
+/// A curve sampled once per render (the curves are `powf` / `log10`: slow per pixel). Values
+/// past 0–1 are computed exactly.
+struct Table {
+    curve: Curve,
+    encode: bool,
+    t: Vec<f32>,
+}
+
+impl Table {
+    const N: usize = 4096;
+
+    /// The table of `curve` one way or the other; empty (always exact) when `size` pixels are
+    /// too few to pay for it.
+    fn new(curve: Curve, encode: bool, size: usize) -> Table {
+        let n = if size > Self::N && curve != Curve::Linear { Self::N + 1 } else { 0 };
+        // Encoding is steep near black, so its table is spaced by the square root.
+        let t = (0..n)
+            .map(|i| {
+                let x = i as f64 / Self::N as f64;
+                (if encode { curve.encode(x * x) } else { curve.decode(x) }) as f32
+            })
+            .collect();
+        Table { curve, encode, t }
+    }
+
+    #[inline]
+    fn at(&self, v: f32) -> f32 {
+        if (0.0..=1.0).contains(&v) && !self.t.is_empty() {
+            let x = if self.encode { v.sqrt() } else { v } * Self::N as f32;
+            let i = (x as usize).min(Self::N - 1);
+            let (a, b) = (self.t[i], self.t[i + 1]);
+            return a + (b - a) * (x - i as f32);
+        }
+        if self.curve == Curve::Linear {
+            v
+        } else if self.encode {
+            self.curve.encode(f64::from(v)) as f32
+        } else {
+            self.curve.decode(f64::from(v)) as f32
+        }
+    }
+}
+
 type M3 = [[f64; 3]; 3];
 
 fn mul(a: &M3, b: &M3) -> M3 {
@@ -271,22 +314,24 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     if mix <= 0.0 || (from == to && gain == 1.0 && !clamp) {
         return Ok(());
     }
-    let m = conversion(from, to);
-    let (ca, cb) = (space(from).2, space(to).2);
+    let m = conversion(from, to).map(|r| r.map(|v| v as f32));
+    let size = frame.pixels.len();
+    let (ca, cb) = (Table::new(space(from).2, false, size), Table::new(space(to).2, true, size));
+    let gain = gain as f32;
     majestic_core::par::rows(frame.pixels, frame.width, |_, band| {
         for px in band.iter_mut() {
             let a = px[3];
             if a <= 1e-6 {
                 continue;
             }
-            let c = [f64::from(px[0] / a), f64::from(px[1] / a), f64::from(px[2] / a)];
-            let lin = apply(&m, c.map(|v| ca.decode(v) * gain));
+            let c = [px[0] / a, px[1] / a, px[2] / a];
+            let d = c.map(|v| ca.at(v) * gain);
             for k in 0..3 {
-                let mut v = cb.encode(lin[k]) as f32;
+                let mut v = cb.at(m[k][0] * d[0] + m[k][1] * d[1] + m[k][2] * d[2]);
                 if clamp {
                     v = v.clamp(0.0, 1.0);
                 }
-                let o = c[k] as f32 + (v - c[k] as f32) * mix;
+                let o = c[k] + (v - c[k]) * mix;
                 px[k] = if o.is_finite() { o * a } else { 0.0 };
             }
         }
@@ -345,6 +390,20 @@ mod tests {
             v[0]
         };
         assert_eq!(run(&[("from", &[0.0]), ("to", &[9.0]), ("swap", &[1.0])]), run(&[("from", &[9.0]), ("to", &[0.0])]));
+    }
+
+    #[test]
+    fn the_tables_match_the_exact_curves() {
+        for c in [Curve::Srgb, Curve::Gamma24, Curve::LogC3, Curve::SLog3, Curve::VLog, Curve::Log3G10, Curve::Cineon] {
+            let (dec, enc) = (Table::new(c, false, 1 << 20), Table::new(c, true, 1 << 20));
+            for i in 0..=997 {
+                let v = i as f32 / 997.0;
+                let exact = c.decode(f64::from(v)) as f32;
+                assert!((dec.at(v) - exact).abs() < 2e-5 * (1.0 + exact.abs()), "{c:?} decode {v}");
+                let l = v * v * 0.999;
+                assert!((enc.at(l) - c.encode(f64::from(l)) as f32).abs() < 2e-4, "{c:?} encode {l}");
+            }
+        }
     }
 
     #[test]

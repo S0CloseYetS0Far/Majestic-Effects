@@ -62,8 +62,8 @@
 
 use majestic_core::noise::Gradient;
 use majestic_core::params::{
-    self, AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, point, popup,
-    slider,
+    self, AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, point,
+    popup, slider,
 };
 use majestic_core::sample::Padded;
 use majestic_core::{Error, Frame, MAX_PIXELS, Px};
@@ -78,7 +78,7 @@ const OWN: &[ParamDef] = &[
     slider("amount", "Amount", 25.0, 0.0, 2000.0, 0.0, 200.0, 1),
     // Layer pixels: the largest octave's cell size.
     slider("size", "Size", 120.0, 2.0, 4000.0, 10.0, 600.0, 1),
-    slider("complexity", "Complexity", 4.0, 1.0, 8.0, 1.0, 8.0, 1),
+    slider("complexity", "Complexity", 1.0, 1.0, 8.0, 1.0, 8.0, 1),
     slider("roughness", "Roughness", 50.0, 0.0, 100.0, 0.0, 100.0, 1),
     angle("evolution", "Evolution", 0.0),
     // Turns of Evolution per second of layer time.
@@ -87,7 +87,7 @@ const OWN: &[ParamDef] = &[
     slider("seed", "Random Seed", 0.0, 0.0, 100_000.0, 0.0, 1000.0, 0),
     popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels", "Tile", "Reflect"], 3),
     // 1.20.0
-    slider("drift", "Drift (Double Bubble)", 40.0, -5000.0, 5000.0, -300.0, 300.0, 1),
+    slider("drift", "Drift (Double Bubble)", 190.0, -5000.0, 5000.0, -300.0, 300.0, 1),
     slider("balance", "Balance % (Double Bubble)", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("chroma", "Chroma Spread %", 0.0, 0.0, 100.0, 0.0, 50.0, 1),
 ];
@@ -108,6 +108,11 @@ const MORE: &[ParamDef] = &[
     color("color1", "Smear Color 1", [1.0, 0.0, 0.0, 1.0]),
     color("color2", "Smear Color 2", [0.0, 1.0, 0.0, 1.0]),
     color("color3", "Smear Color 3", [0.0, 0.0, 1.0, 1.0]),
+    point("smearCenter", "Smear Center", [0.5, 0.5]),
+    slider("smearBrightness", "Smear Brightness %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    checkbox("whiteBalance", "Smear White Balance", true),
+    slider("complexityB", "Second Complexity (0 = same)", 0.0, 0.0, 8.0, 0.0, 8.0, 1),
+    slider("seedB", "Second Seed (0 = automatic)", 0.0, 0.0, 100_000.0, 0.0, 1000.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -396,17 +401,21 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     }
     let seed = p.f("seed").round() as u32;
     let stretch = finite("sizeX", 100.0).clamp(1.0, 10_000.0) / 100.0;
-    let mut d = stretched(&f, w, h, seed, stretch);
-    if p.e("style") == 2 {
+    let double = p.e("style") == 2;
+    // Double Bubble builds its own two fields below.
+    let mut d = if double { vec![[0.0; 2]; w * h] } else { stretched(&f, w, h, seed, stretch) };
+    if double {
         // Two fields drifting past each other.
         let drift = p.f("drift") * frame.scale * time;
         let bal = (p.f("balance") / 100.0).clamp(0.0, 1.0) as f32;
         let bal = if bal.is_finite() { bal } else { 0.5 };
         let size_b = finite("sizeB", 100.0).clamp(5.0, 2000.0) / 100.0;
         let fa = Field { offset: [f.offset[0] + drift, f.offset[1]], ..f };
-        let fb = Field { offset: [f.offset[0] - drift, f.offset[1] + f.size * 0.37], size: f.size * size_b, ..f };
+        let own = finite("complexityB", 0.0).clamp(0.0, 8.0);
+        let fb = Field { offset: [f.offset[0] - drift, f.offset[1] + f.size * 0.37], size: f.size * size_b, octaves: if own >= 1.0 { own } else { f.octaves }, ..f };
         let da = stretched(&fa, w, h, seed, stretch);
-        let db = stretched(&fb, w, h, seed.wrapping_add(0x9e37), stretch);
+        let own = finite("seedB", 0.0).clamp(0.0, 100_000.0).round() as u32;
+        let db = stretched(&fb, w, h, if own > 0 { own } else { seed.wrapping_add(0x9e37) }, stretch);
         majestic_core::par::each(&mut d, |i, o| {
             let (x, y) = (da[i], db[i]);
             let (ka, kb) = (bal * 2.0_f32.sqrt(), (1.0 - bal) * 2.0_f32.sqrt());
@@ -471,6 +480,15 @@ fn stretched(f: &Field, w: usize, h: usize, seed: u32, stretch: f64) -> Vec<[f32
     })
 }
 
+/// Color Smear beyond this many steps is drawn at every other pixel: the host stops a plug-in
+/// that works too long on one frame.
+const FULL_STEPS: usize = 20;
+/// Copies drawn at most: more lie under a pixel apart and can't be told apart.
+const MOST_COPIES: usize = 56;
+
+/// One copy of the picture: zoom, sine, cosine, shift and colour.
+type Pose = (f32, f32, f32, [f32; 2], [f32; 3]);
+
 /// Color Smear: *Smear Steps* copies of the picture between the *From* transform and the picture
 /// transform, tinted from *Color 1* through *Color 2* to *Color 3* along the way.
 fn smear(frame: &mut Frame, p: &Params) {
@@ -487,41 +505,81 @@ fn smear(frame: &mut Frame, p: &Params) {
     let zoom = (finite("fromZoom", 118.0).clamp(1.0, 10_000.0) / 100.0) as f32;
     let turn = finite("fromRotate", 0.0).clamp(-1e7, 1e7).to_radians() as f32;
     let shift = [finite("fromShiftX", 0.0), finite("fromShiftY", 0.0)].map(|v| (v.clamp(-1e5, 1e5) * sc) as f32);
-    let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+    let c = p.point("smearCenter", [w as f64, h as f64]);
+    let (cx, cy) = (c[0] as f32, c[1] as f32);
     let colors = ["color1", "color2", "color3"].map(|id| p.color(id));
-    let mut total = [0.0f32; 3];
-    // Each step: zoom, sine, cosine, shift and colour.
-    let poses: Vec<(f32, f32, f32, [f32; 2], [f32; 3])> = (0..steps)
-        .map(|i| {
-            let t = i as f32 / (steps - 1) as f32;
-            let part = (1.0 - t) * amount;
-            let u = t * 2.0;
-            let (a, b, u) = if u <= 1.0 { (colors[0], colors[1], u) } else { (colors[1], colors[2], u - 1.0) };
-            let col = [0, 1, 2].map(|c| (a[c] + (b[c] - a[c]) * u).max(0.0));
-            for c in 0..3 {
-                total[c] += col[c];
-            }
-            let (s, co) = (turn * part).sin_cos();
-            (zoom.powf(part), s, co, [shift[0] * part, shift[1] * part], col)
-        })
-        .collect();
-    let inv = total.map(|v| if v > 1e-6 { 1.0 / v } else { 0.0 });
+    let gain = (finite("smearBrightness", 100.0).clamp(0.0, 1000.0) / 100.0) as f32;
+    let balanced = p.b("whiteBalance");
+    // `n` copies and what their colour sums are divided by.
+    let build = |n: usize| -> (Vec<Pose>, [f32; 4]) {
+        let mut total = [0.0f32; 3];
+        let poses = (0..n)
+            .map(|i| {
+                let t = i as f32 / (n - 1) as f32;
+                let part = (1.0 - t) * amount;
+                let u = t * 2.0;
+                let (a, b, u) = if u <= 1.0 { (colors[0], colors[1], u) } else { (colors[1], colors[2], u - 1.0) };
+                let col = [0, 1, 2].map(|c| (a[c] + (b[c] - a[c]) * u).max(0.0));
+                for c in 0..3 {
+                    total[c] += col[c];
+                }
+                let (s, co) = (turn * part).sin_cos();
+                (zoom.powf(part), s, co, [shift[0] * part, shift[1] * part], col)
+            })
+            .collect();
+        // Without White Balance the three colours keep their own strength.
+        let most = total[0].max(total[1]).max(total[2]);
+        let inv = total.map(|v| {
+            let v = if balanced { v } else { most };
+            if v > 1e-6 { gain / v } else { 0.0 }
+        });
+        (poses, [inv[0], inv[1], inv[2], 1.0 / n as f32])
+    };
     let src = Padded::of(w, h, frame.pixels, Adjust::edge(edges));
-    let k = 1.0 / steps as f32;
+    let read = |z: f32, s: f32, c: f32, d: [f32; 2], x: f32, y: f32| {
+        let (dx, dy) = (x - cx - d[0], y - cy - d[1]);
+        [cx + (dx * c + dy * s) / z, cy + (-dx * s + dy * c) / z]
+    };
+    let mix = |(poses, inv): &(Vec<Pose>, [f32; 4]), x: f32, y: f32| -> Px {
+        let mut acc: Px = [0.0; 4];
+        for &(z, s, c, d, col) in poses {
+            let q = adj.picture(read(z, s, c, d, x, y));
+            let v = src.at(q[0], q[1]);
+            for ch in 0..3 {
+                acc[ch] += v[ch] * col[ch];
+            }
+            acc[3] += v[3];
+        }
+        [0, 1, 2, 3].map(|ch| acc[ch] * inv[ch])
+    };
+    let full = build(steps.min(MOST_COPIES));
+    if steps <= FULL_STEPS {
+        majestic_core::par::rows(frame.pixels, w, |y0, band| {
+            for (i, o) in band.iter_mut().enumerate() {
+                *o = mix(&full, (i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
+            }
+        });
+        return;
+    }
+    // Where the smear is only a few pixels long (around the centre of a zoom) the picture stays
+    // sharp: a few copies are enough there, at full resolution.
+    let short = build(9);
+    let ends = (full.0.first().copied(), full.0.last().copied());
+    // A large turn can bring the first and last copy together with a long way between them.
+    let can_be_short = turn.abs() * amount < 1.5;
+    let span = |x: f32, y: f32| match ends {
+        (Some(a), Some(b)) if can_be_short => {
+            let (p, q) = (read(a.0, a.1, a.2, a.3, x, y), read(b.0, b.1, b.2, b.3, x, y));
+            (p[0] - q[0]).abs() + (p[1] - q[1]).abs()
+        }
+        _ => f32::MAX,
+    };
+    // Grid points well inside the sharp area are never read.
+    let half = majestic_core::fill::coarse_field(w, h, 2, |x, y| if span(x, y) < 4.0 { [0.0; 4] } else { mix(&full, x, y) });
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (i, o) in band.iter_mut().enumerate() {
-            let (x, y) = ((i % w) as f32 + 0.5 - cx, (y0 + i / w) as f32 + 0.5 - cy);
-            let mut acc: Px = [0.0; 4];
-            for &(z, s, c, d, col) in &poses {
-                let (dx, dy) = (x - d[0], y - d[1]);
-                let q = adj.picture([cx + (dx * c + dy * s) / z, cy + (-dx * s + dy * c) / z]);
-                let v = src.at(q[0], q[1]);
-                for ch in 0..3 {
-                    acc[ch] += v[ch] * col[ch];
-                }
-                acc[3] += v[3];
-            }
-            *o = [acc[0] * inv[0], acc[1] * inv[1], acc[2] * inv[2], acc[3] * k];
+            let (x, y) = ((i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
+            *o = if span(x, y) < 8.0 { mix(&short, x, y) } else { half.get(y0 * w + i).copied().unwrap_or([0.0; 4]) };
         }
     });
 }

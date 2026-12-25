@@ -50,7 +50,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_EditTools");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 22);
+    assert_eq!(flat_len(PARAMS), 24);
 }
 
 #[test]
@@ -124,4 +124,13 @@ fn both_fields_only_rebuild_combed_lines() {
     let mut frame = Frame { width: W, height: H, pixels: &mut px, scale: 1.0 };
     render(&mut frame, &Params::new(PARAMS, &flat), 0.0, &mut Clip).unwrap();
     assert!((px[2 * W][0] - 0.75).abs() < 1e-5 && px[0][0] == 0.5 && px[4 * W][0] == 0.5);
+}
+
+#[test]
+fn half_speed_shows_one_field_per_frame() {
+    // Output frames 30 and 31 both come from source frame 15.
+    for t in [3.0, 3.1] {
+        let o = run(t, &[("mode", &[5.0]), ("fieldSpeed", &[1.0])]);
+        assert!((o[0][0] - value(1.5)).abs() < 1e-5, "{}", o[0][0]);
+    }
 }

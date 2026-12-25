@@ -20,8 +20,8 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Grid");
     assert_eq!(v["category"], "Majestic VFX");
-    // The original 15 values, then 7 newer controls.
-    assert_eq!(flat_len(PARAMS), 15 + 7);
+    // The original 15 values, then 7 newer controls and the two box counts.
+    assert_eq!(flat_len(PARAMS), 15 + 7 + 2);
 }
 
 #[test]

@@ -142,6 +142,12 @@ pub const PARAMS: &[ParamDef] = &[
     slider("saturation", "Saturation %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
     angle("hue", "Hue Shift", 0.0),
     slider("bgBrightness", "Background Brightness %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    popup("profile", "Bubble Profile", &["Round", "Puffy", "Bumpy"], 0),
+    slider("octaveScale", "Octave Scale", 2.0, 1.1, 8.0, 1.2, 4.0, 2),
+    checkbox("useMiddle2", "Use Middle Color 2", false),
+    color("middleColor2", "Middle Color 2", [0.5, 0.5, 0.5, 1.0]),
+    checkbox("useMiddle3", "Use Middle Color 3", false),
+    color("middleColor3", "Middle Color 3", [0.8, 0.8, 0.8, 1.0]),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -422,6 +428,7 @@ pub struct Texture {
     /// How far the pattern has shifted (buffer pixels).
     shift: [f64; 2],
     vary: f32,
+    profile: usize,
 }
 
 /// Scratch buffers for one row.
@@ -448,7 +455,20 @@ impl Texture {
         // Cellular octaves under 1–2 % of the total are faded out: they cost a full Worley
         // search each but are invisible.
         let min_share = if pattern.cellular() { 0.01 } else { 0.0 };
-        let (octaves, norm_sq, norm_sum) = octaves_min(p.f("detail"), rough, cell, min_share);
+        let lacunarity = p.f("octaveScale");
+        let lacunarity = if lacunarity.is_finite() { lacunarity.clamp(1.1, 8.0) } else { 2.0 };
+        let (mut octaves, norm_sq, norm_sum) = octaves_min(p.f("detail"), rough, cell, min_share);
+        if lacunarity != 2.0 {
+            // Octave `o` at `scale^o` times the frequency; the ones too fine to show fade out.
+            for o in &mut octaves {
+                let k = ((o.shift - 3.7) / 17.31).round();
+                let c = cell / lacunarity.powf(k);
+                o.freq = 1.0 / c;
+                o.weight *= ((c - MIN_CELL / 2.0) / (MIN_CELL / 2.0)).clamp(0.0, 1.0) as f32;
+            }
+            // Faded-out octaves would still be worked out, at any cost.
+            octaves.retain(|o| o.weight > 0.0);
+        }
         let z = p.f("evolution") / 360.0 + p.f("speed") * time;
         let c = p.point("center", [w as f64, h as f64]);
         let seed = p.f("seed") as u32;
@@ -461,6 +481,7 @@ impl Texture {
             freq_y: fin(p.f("freqY"), 1.0).clamp(0.01, 100.0),
             shift,
             vary: (fin(p.f("pointScatter"), 100.0).clamp(0.0, 100.0) / 100.0) as f32,
+            profile: p.e("profile"),
             pattern,
             noise: Gradient::new(seed),
             seed,
@@ -480,9 +501,14 @@ impl Texture {
 
     /// The raw pattern value (about 0–1) of row `y` (buffer pixels), into `out`.
     pub fn row(&self, y: usize, out: &mut [f32], s: &mut Scratch) {
+        self.span(0, y, out, s);
+    }
+
+    /// [`Texture::row`] starting at buffer column `from`.
+    fn span(&self, from: usize, y: usize, out: &mut [f32], s: &mut Scratch) {
         let w = out.len();
         let dy = (y as f64 + 0.5 - self.center[1] - self.shift[1]) * self.freq_y;
-        let x_first = 0.5 - self.center[0] - self.shift[0];
+        let x_first = from as f64 + 0.5 - self.center[0] - self.shift[0];
         s.a.clear();
         s.a.resize(w, 0.0);
         if self.pattern.cellular() {
@@ -505,7 +531,14 @@ impl Texture {
                 if self.pattern == Pattern::Bubbles {
                     // A round dome around every point.
                     for (a, f) in s.a.iter_mut().zip(&s.cells) {
-                        *a += oct.weight * fast::max(1.0 - f[0] * f[0] * 1.8, 0.0).sqrt();
+                        // 1 at the point, 0 at the bubble's rim.
+                        let dome = fast::max(1.0 - f[0] * f[0] * 1.8, 0.0);
+                        *a += oct.weight
+                            * match self.profile {
+                                1 => dome.sqrt().sqrt(),
+                                2 => dome * dome,
+                                _ => dome.sqrt(),
+                            };
                     }
                     continue;
                 }
@@ -599,6 +632,35 @@ impl Texture {
     }
 }
 
+/// The columns of the turned box's row at pattern height `y` that lie within 2 pixels of the
+/// turned frame (`corners`: top left, top right, bottom left, bottom right; `min`: the box's
+/// top left).
+fn covered(corners: &[[f64; 2]; 4], min: [f64; 2], y: f64) -> Option<(usize, usize)> {
+    let [a, b, c, d] = *corners;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (p, q) in [(a, b), (b, d), (d, c), (c, a)] {
+        // The part of this edge between y − 2 and y + 2.
+        let dy = q[1] - p[1];
+        let (t0, t1) = if dy.abs() < 1e-9 {
+            if (p[1] - y).abs() > 2.0 {
+                continue;
+            }
+            (0.0, 1.0)
+        } else {
+            let (s, t) = ((y - 2.0 - p[1]) / dy, (y + 2.0 - p[1]) / dy);
+            (s.min(t).max(0.0), s.max(t).min(1.0))
+        };
+        if t0 > t1 {
+            continue;
+        }
+        for t in [t0, t1] {
+            let x = p[0] + (q[0] - p[0]) * t;
+            (lo, hi) = (lo.min(x), hi.max(x));
+        }
+    }
+    (lo <= hi).then(|| ((lo - min[0] - 2.0).max(0.0) as usize, (hi - min[0] + 3.0).max(0.0) as usize))
+}
+
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
@@ -631,6 +693,18 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     };
     let (lo, hi) = (graded(p.color("lowColor")), graded(p.color("highColor")));
     let mid = p.b("useMiddle").then(|| graded(p.color("middleColor")));
+    // More than one middle colour: all the stops, evenly spaced.
+    let mut stops = Vec::new();
+    if p.b("useMiddle2") || p.b("useMiddle3") {
+        stops.push(lo);
+        stops.extend(mid);
+        for (on, id) in [("useMiddle2", "middleColor2"), ("useMiddle3", "middleColor3")] {
+            if p.b(on) {
+                stops.push(graded(p.color(id)));
+            }
+        }
+        stops.push(hi);
+    }
     let fold = (fin(p.f("fold"), 100.0).clamp(0.0, 100.0) / 100.0) as f32;
     let mode = p.e("composite").min(MODES.len() - 1);
     let under = (fin(p.f("bgBrightness"), 100.0).clamp(0.0, 1000.0) / 100.0) as f32;
@@ -657,12 +731,18 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         majestic_core::par::rows(&mut field, bw, |y0, band| {
             let mut scratch = Scratch::default();
             for (i, row) in band.chunks_exact_mut(bw).enumerate() {
-                tex.row(y0 + i, row, &mut scratch);
+                // Only the part the turned frame reads: the box's corners stay empty.
+                let y = y0 + i;
+                if let Some((a, b)) = covered(&corners, min, y as f64 + 0.5 + min[1])
+                    && let Some(part) = row.get_mut(a..b.min(bw))
+                {
+                    tex.span(a, y, part, &mut scratch);
+                }
             }
         });
         Some((field, bw, bh, back, min))
     };
-    let plain = (mid.is_none() && fold >= 1.0 && mode < 5 && under == 1.0).then(|| Composite::from_index(mode));
+    let plain = (mid.is_none() && stops.is_empty() && fold >= 1.0 && mode < 5 && under == 1.0).then(|| Composite::from_index(mode));
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         let mut values = vec![0.0f32; w];
         let mut scratch = Scratch::default();
@@ -716,6 +796,13 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     Some(m) if t < 0.5 => (lo, m, t * 2.0),
                     Some(m) => (m, hi, t * 2.0 - 1.0),
                     None => (lo, hi, t),
+                };
+                let (a, b, f) = if stops.len() > 2 {
+                    let x = t * (stops.len() - 1) as f32;
+                    let i = (x as usize).min(stops.len() - 2);
+                    (stops.get(i).copied().unwrap_or(lo), stops.get(i + 1).copied().unwrap_or(hi), x - i as f32)
+                } else {
+                    (a, b, f)
                 };
                 let c = [
                     a[0] + (b[0] - a[0]) * f,

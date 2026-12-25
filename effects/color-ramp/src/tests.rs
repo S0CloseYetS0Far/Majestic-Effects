@@ -35,7 +35,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["category"], "Majestic VFX");
     // 9 one-value parameters, 2 points and 3 colours.
     // The original 25 values, then 9 newer controls.
-    assert_eq!(flat_len(PARAMS), 25 + 9);
+    assert_eq!(flat_len(PARAMS), 25 + 9 + 2 * 6);
 }
 
 #[test]
@@ -245,24 +245,15 @@ fn golden_images() {
 }
 
 const GOLDEN: &[(&str, &str)] = &[
-    (
-        "defaults",
-        "1e214bff1f214bff1e214bff1e204bff1e214bff1e214bff1e214bff1e214bff1e214bff1e214bff1e214bff1e214bff3c2f48ff3c2f48ff3c2f48ff3c2f48ff3c2f48ff3c2f48ff3c2f48ff3c2f48ff3c2f48ff3c2f48ff3c2f48ff3c2f48ff5a3d45ff5a3d45ff5a3d45ff5a3e45ff5a3d44ff5a3d45ff5a3d45ff5a3d44ff5a3d44ff5a3d45ff5a3d44ff5a3d45ff784c41ff784c41ff784c41ff784c41ff784c41ff784c41ff784c41ff784c42ff784c41ff784c41ff784c42ff784c41ff965a3eff965a3eff965a3eff965a3eff965a3eff965a3eff965a3eff965a3eff965a3eff965a3eff965a3eff965a3effb4683bffb4693bffb4683bffb4693bffb4683bffb4683bffb4683bffb4693bffb4693bffb4683bffb4693bffb4683bffd27738ffd27738ffd27738ffd27738ffd27738ffd27738ffd27738ffd27738ffd27738ffd27738ffd27738ffd27738fff08535fff08535fff08535fff08535fff08535fff08535fff08535fff08534fff08534fff08535fff08535fff08535ff",
-    ),
-    (
-        "radial_three_mirror_fill",
-        "cb4863ff732862ff301e54ff702761ffae366affc64465ffc64465ffae366aff702761ff2f1e53ff2c122e80000000009f3169ff341f55ff702761ffc64465ffe96d49fff27b40fff27b40ffe96d4affc64365ff702862ff120e298000000000732862ff3a2056ffae366affe96d4affec7146ffd04d60ffd04d60ffec7146ffe86d49ffae366aff2a122e80000000005a245dff51235bffc64465fff27a40ffd04d60ff7a2964ff7a2964ffd14d60fff27b40ffc64465ff3a143180000000005a245dff51235bffc64465fff27a40ffd04d60ff7a2964ff7a2964ffd04d60fff27b40ffc64465ff3a14318000000000732862ff3a2056ffae366affe96d4affec7146ffd04d60ffd04d60ffec7146ffe96d4affae3669ff2a122e800000000074244fbf26173fbf591e4abf98354bbfb15534bfb75d2fbfb75d2fbfb15534bf98354abf591e4abf0f0b1f6000000000b34056df692457df281a49df5d2254df942d5ddfaa385adfaa385adf942d5ddf5d2254df281a49df2810297000000000",
-    ),
-    (
-        "conical_overlay",
-        "0b0615ff0e0615ff110614ff150714ff190714ff1e0714ff240814ff2a0813ff2f0813ff350813ff1c040a80000000000b0619ff0e0619ffa6a2a8ffa7a2a8ff190718ff1e0718ff240817ff950e0fff980f0fff360817ff1d040b80000000000a061dff494455ffffffffffffffffff514555ff1d071cff25081bffff1507ffff1507ff39091aff1e040d80000000000a0621ff0c0621ffa5a1acffa6a1acff140621ff1a0620ff29081eff990f13ff9b1013ff3b091dff1f050f8000000000090526ff0b0526ff0d0526ff0f0526ff100526ff0e0527ff350a20ff360a20ff3a0920ff3e0921ff210510800000000008052aff0f3f2cff14782dff14782eff13782eff0f772fff497f25ff414424ff3d0a23ff410a24ff2205128000000000060422bf092123bf0c3d24bf0c3d24bf0b3d25bf0a3d25bf33421dbf31251dbf30081dbf32071dbf1a040f600000000007042ddf08042ddf09042ddf09042ddf09042edf09032edf330924df360924df390924df3c0925df1f04137000000000",
-    ),
+    ("defaults", "efefefffefefefffefefefffefefefffefefefffefefefffefefefffefefefffefefefffefefefffefefefffefefefffcfcfcfffcfcfcfffcfcfcfffcfcfcfffcfcfcfffcfcfcfffcfcfcfffcfcfcfffcfcfcfffcfcfcfffcfcfcfffcfcfcfffafafafffafafafffafafafffafafafffafafafffafafafffafafafffafafafffafafafffafafafffafafafffafafafff8f8f8fff8f8f8fff8f8f8fff8f8f8fff8f8f8fff8f8f8fff8f8f8fff909090ff8f8f8fff8f8f8fff909090ff8f8f8fff707070ff707070ff707070ff6f6f6fff6f6f6fff707070ff6f6f6fff6f6f6fff707070ff707070ff707070ff707070ff4f4f4fff505050ff505050ff505050ff505050ff505050ff505050ff505050ff505050ff505050ff505050ff505050ff303030ff303030ff303030ff303030ff303030ff303030ff303030ff303030ff303030ff303030ff303030ff303030ff101010ff101010ff101010ff101010ff101010ff101010ff101010ff101010ff101010ff101010ff101010ff101010ff"),
+    ("radial_three_mirror_fill", "932b5affdb8cb0fff3dae5ffdc8eb1ffba497cff9c3061ff9c3061ffba497cffdc8eb1fff3d9e5ff7356638000000000c6598afff2d4e1ffdc8eb1ff9c2f61ff431228ff260a17ff260a17ff441229ff9c2f61ffdc8eb2ff7c73778000000000db8cb0fff0ceddffba497cff441229ff3a0f23ff882652ff882652ff3a0f23ff431228ffba497cff7358648000000000e4a9c4ffe7b3cbff9c3061ff260a17ff882652ffd883aaffd883aaff882652ff260a17ff9c3061ff6d46588000000000e4a9c4ffe7b3cbff9c3061ff260a17ff882652ffd883aaffd883a9ff882652ff260a17ff9c3061ff6d45588000000000db8baffff0ceddffba497cff441229ff3a0f23ff882652ff882652ff3a1023ff441229ffba497cff735864800000000096466abfb6a1aabfa36581bf6f2144bf2b0b1abf1a0710bf1a0710bf2b0b1abf6f2144bfa36581bf5d565960000000007d244cdfbe7597dfd5c0cadfc283a0dfa74471df8f2c59df8f2c59dfa74471dfc283a0dfd5c0cadf6449557000000000"),
+    ("conical_overlay", "120d29ff150d29ff180c28ff1b0c26ff1d0b24ff1f0b22ff200a20ff21091eff21091cff22081aff11040d8000000000120d33ff160d32ffa9a4b1ffaaa4b0ff1e0c2dff1f0b29ff1f0a25ff8f0f16ff900e14ff20081eff11040e8000000000130e3dff504a6dffffffffffffffffff584969ff200b32ff1e092affff140affff1309ff1e0720ff0f03108000000000130e48ff170e48ffaaa5bbffaca5bbff230d45ff240c3fff1a082aff8b0c16ff8c0c15ff1b0621ff0e03108000000000140f53ff180f54ff1d0f54ff220f55ff280f57ff30105eff0d0417ff13051eff160620ff180621ff0d03118000000000140f5fff264964ff368469ff3a846cff3e8570ff468678ff0c7614ff103e1bff12051eff150520ff0c03118000000000100c50bf1a2952bf234655bf274758bf2b475bbf304860bf073b0ebf0a1f12bf0c0315bf0e0318bf08020c6000000000130e69df180e6bdf1c0e6ddf220f70df280f74df2e1078df070210df0a0315df0c0318df0f041bdf08020e7000000000"),
 ];
 
 #[test]
 fn the_new_controls_work() {
     let img = Image::new(64, 48);
-    let radial: &[(&str, &[f64])] = &[("shape", &[1.0]), ("start", &[32.0, 24.0]), ("end", &[32.0, 48.0]), ("dither", &[0.0])];
+    let radial: &[(&str, &[f64])] = &[("shape", &[1.0]), ("start", &[32.0, 24.0]), ("end", &[32.0, 48.0]), ("dither", &[0.0]), ("startColor", &[0.06, 0.1, 0.3, 1.0]), ("endColor", &[1.0, 0.55, 0.2, 1.0])];
     let go = |extra: &[(&str, &[f64])]| run(&img, &[radial, extra].concat());
     let at = |o: &Image, x: usize, y: usize| o.data[y * 64 + x];
     let plain = go(&[]);
@@ -294,4 +285,17 @@ fn every_control_survives_hostile_values() {
             run(&small, &[(d.id, &[v, v, v, v][..n])]);
         }
     }
+}
+
+#[test]
+fn further_middle_colors_take_their_places() {
+    let img = Image { width: 100, height: 1, data: vec![[0.0; 4]; 100] };
+    let set: &[(&str, &[f64])] = &[
+        ("start", &[0.0, 0.0]), ("end", &[100.0, 0.0]), ("dither", &[0.0]),
+        ("useMiddle2", &[1.0]), ("middleColor2", &[1.0, 0.0, 0.0, 1.0]),
+        ("useMiddle3", &[1.0]), ("middleColor3", &[0.0, 1.0, 0.0, 1.0]),
+    ];
+    let o = run(&img, set);
+    assert!(o.data[25][0] > 0.95 && o.data[25][1] < 0.1, "{:?}", o.data[25]);
+    assert!(o.data[75][1] > 0.95 && o.data[75][0] < 0.1, "{:?}", o.data[75]);
 }

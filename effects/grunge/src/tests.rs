@@ -20,7 +20,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Grunge");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 6 + 4 + 2 + 11 + 4);
+    assert_eq!(flat_len(PARAMS), 6 + 4 + 2 + 11 + 4 + 8);
 }
 
 #[test]
@@ -72,4 +72,31 @@ fn speck_hair_colour_emboss_blink_shake_and_combine() {
         let m = [f64::from(mode)];
         assert_ne!(go(&[st, ("combine", &m[..])], 0.0), plain, "{mode}");
     }
+}
+
+#[test]
+fn later_combines_edges_background_emboss_angle_shake_and_blink() {
+    let grey = Image { width: 200, height: 120, data: vec![[0.4, 0.4, 0.4, 1.0]; 200 * 120] };
+    let go = |set: &[(&str, &[f64])]| {
+        let flat = with(PARAMS, [200.0, 120.0], set);
+        let mut out = grey.clone();
+        let mut frame = Frame { width: 200, height: 120, pixels: &mut out.data, scale: 1.0 };
+        render(&mut frame, &Params::new(PARAMS, &flat), 0.4).unwrap();
+        out
+    };
+    for mode in 6..17 {
+        let o = go(&[("combine", &[f64::from(mode)])]);
+        assert!((mode == 13 || o != grey) && o.data.iter().all(|p| p.iter().all(|v| (0.0..=1.0).contains(v))), "{mode}");
+    }
+    let base = go(&[]);
+    for (id, v) in [("edgeWidth", 300.0), ("invertEdges", 1.0), ("stainOpacity", 20.0), ("background", 50.0)] {
+        assert_ne!(go(&[(id, &[v])]), base, "{id}");
+    }
+    let raised: &[(&str, &[f64])] = &[("emboss", &[200.0])];
+    assert_ne!(go(&[raised[0], ("embossAngle", &[0.0])]), go(raised));
+    let shaking: &[(&str, &[f64])] = &[("shake", &[40.0])];
+    assert_ne!(go(&[shaking[0], ("shakeX", &[0.0])]), go(shaking));
+    assert_eq!(go(&[shaking[0], ("shakeX", &[0.0]), ("shakeY", &[0.0])]), base);
+    let blinking: &[(&str, &[f64])] = &[("blink", &[100.0])];
+    assert_ne!(go(&[blinking[0], ("blinkTogether", &[0.0])]), go(blinking));
 }

@@ -26,8 +26,8 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_LensWarp");
     assert_eq!(v["category"], "Majestic VFX");
-    // 14 values up to 1.20.0, the ten adjustments and thirteen shape and wave controls.
-    assert_eq!(flat_len(PARAMS), 14 + 10 + 13);
+    // 14 values up to 1.20.0, the ten adjustments and fifteen shape and wave controls.
+    assert_eq!(flat_len(PARAMS), 14 + 10 + 15);
 }
 
 #[test]
@@ -165,4 +165,29 @@ fn puff_swells_bright_parts_and_edges_wrap() {
         run(&Image::new(1, 1), set);
         run(&Image::new(0, 0), set);
     }
+}
+
+#[test]
+fn displace_angle_turns_the_push_and_the_puddle_grid_matches_every_pixel() {
+    let base: &[(&str, &[f64])] = &[("mode", &[4.0]), ("speed", &[0.0]), ("direction", &[0.0])];
+    let p = [13.0, 7.0];
+    let along = warp(base, 0.0).source(p);
+    let turned = warp(&[base, &[("displaceAngle", &[90.0])]].concat(), 0.0).source(p);
+    assert!((along[0] - p[0]).abs() < 1e-3 && (turned[1] - p[1]).abs() < 1e-3, "{along:?} {turned:?}");
+    assert!(((turned[0] - p[0]).abs() - (along[1] - p[1]).abs()).abs() < 1e-3);
+    // Every drop at once, on the grid, against the exact warp on a smooth ramp.
+    let mut ramp = Image::new(96, 96);
+    ramp.data.iter_mut().enumerate().for_each(|(i, p)| *p = [(i % 96) as f32 / 96.0, (i / 96) as f32 / 96.0, 0.0, 1.0]);
+    let set: &[(&str, &[f64])] = &[("mode", &[8.0]), ("drops", &[64.0]), ("radius", &[60.0]), ("height", &[6.0]), ("wavelength", &[48.0])];
+    let out = run(&ramp, set);
+    let w = Warp::new(&Params::new(PARAMS, &with(PARAMS, [96.0, 96.0], set)), 96, 96, 1.0, 0.0);
+    let off: f32 = (20..76)
+        .flat_map(|y| (20..76).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            let q = w.source([x as f32 + 0.5, y as f32 + 0.5]);
+            (out.data[y * 96 + x][0] - (q[0] - 0.5).clamp(0.0, 95.0) / 96.0).abs()
+        })
+        .sum::<f32>()
+        / (56.0 * 56.0);
+    assert!(off < 0.004, "{off}");
 }

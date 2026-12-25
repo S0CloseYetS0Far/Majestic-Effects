@@ -27,7 +27,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Scramble");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 8 + 11);
+    assert_eq!(flat_len(PARAMS), 8 + 11 + 5);
 }
 
 #[test]
@@ -99,4 +99,22 @@ fn vertical_strips_and_the_extra_controls() {
     };
     assert_ne!(tiles(&[("tileAspect", &[300.0])]), tiles(&[]));
     assert_ne!(tiles(&[("gridX", &[4.0])]), tiles(&[]));
+}
+
+#[test]
+fn swap_distance_z_distance_strip_shift_and_slow_start() {
+    let img = ramp();
+    let go = |mode: f64, extra: &[(&'static str, &[f64])]| {
+        let m = [mode];
+        let mut set: Vec<(&str, &[f64])> = vec![("mode", &m), ("size", &[10.0]), ("amount", &[5.0]), ("shuffle", &[100.0])];
+        set.extend_from_slice(extra);
+        run(&img, &set, 0.0)
+    };
+    // No reach: every tile swaps with itself.
+    let still = go(1.0, &[("reachX", &[0.0]), ("reachY", &[0.0])]);
+    assert!(still.data.iter().zip(&img.data).all(|(a, b)| (a[0] - b[0]).abs() < 1e-5));
+    assert_ne!(go(1.0, &[("reachX", &[20.0])]), go(1.0, &[]));
+    assert_ne!(go(1.0, &[("tileDistance", &[2.0])]), go(1.0, &[]));
+    assert_ne!(go(2.0, &[("stripShift", &[5.0])]), go(2.0, &[]));
+    assert_ne!(go(2.0, &[("progress", &[25.0]), ("slowStart", &[0.0])]), go(2.0, &[("progress", &[25.0])]));
 }

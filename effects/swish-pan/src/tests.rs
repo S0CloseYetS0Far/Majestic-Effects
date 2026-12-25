@@ -21,7 +21,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_SwishPan");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 16);
+    assert_eq!(flat_len(PARAMS), 20);
 }
 
 #[test]
@@ -42,7 +42,7 @@ fn it_slides_off_in_the_direction_and_is_exact_at_the_ends() {
     let white = Image { width: 100, height: 50, data: vec![[1.0; 4]; 5000] };
     assert_eq!(run(&white, &[("progress", &[0.0])]), white);
     assert!(run(&white, &[("progress", &[100.0])]).data.iter().all(|p| *p == [0.0; 4]));
-    let mid = run(&white, &[("progress", &[50.0]), ("blur", &[0.0])]);
+    let mid = run(&white, &[("progress", &[50.0]), ("blur", &[0.0]), ("direction", &[90.0])]);
     // Direction 90° (right): half way through a whip it has moved half the width right.
     assert!(mid.data[25 * 100 + 10][3] < 0.01 && mid.data[25 * 100 + 90][3] > 0.99);
     assert!((coverage(&mid) - 0.5).abs() < 0.03);
@@ -92,23 +92,35 @@ fn bounce_and_snap_end_exact_and_rgb_split_tears_colour() {
     assert_ne!(plain, turned);
 }
 
-/// Shifting whole rows gives what looking up every sample gives.
+/// The running-sum streak gives what averaging many samples along it gives.
 #[test]
-fn shifted_rows_match_bilinear_samples() {
-    use majestic_core::Image;
-    use majestic_core::sample::{Edge, Padded};
-    let (w, h) = (23, 17);
-    let px: Vec<[f32; 4]> = (0..w * h).map(|i| [0, 1, 2, 3].map(|c| ((i * 37 + c * 11) % 101) as f32 / 101.0)).collect();
-    let offsets = [[0.0, 0.0], [3.25, -1.5], [-40.0, 2.0], [-7.7, 16.6], [0.4, -0.3]];
-    let got = shifted_mean(&px, w, h, &offsets);
-    let src = Padded::new(&Image::from_pixels(w, h, &px), Edge::Transparent);
-    for (i, g) in got.iter().enumerate() {
-        let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
-        for c in 0..4 {
-            let want = offsets.iter().map(|o| src.at(x + o[0], y + o[1])[c]).sum::<f32>() / offsets.len() as f32;
-            assert!((g[c] - want).abs() < 1e-4, "pixel {i}: {} is not {want}", g[c]);
+fn angled_streak_matches_brute_force() {
+    let (w, h) = (48, 40);
+    let smooth = |x: f32, y: f32| {
+        let v = 0.5 + 0.25 * (x * 0.21).sin() + 0.25 * (y * 0.17).cos();
+        [v, 1.0 - v, 0.5, 1.0]
+    };
+    for along in [[0.8, -0.6], [0.6, 0.8], [1.0, 0.0]] {
+        let mut out = vec![[0.0f32; 4]; w * h];
+        streak(&mut out, w, h, along, 30.0, smooth);
+        for (i, g) in out.iter().enumerate() {
+            let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+            for c in 0..3 {
+                let want = (0..300).map(|k| (k as f32 + 0.5) / 10.0 - 15.0).map(|t| smooth(x - along[0] * t, y - along[1] * t)[c]).sum::<f32>() / 300.0;
+                assert!((g[c] - want).abs() < 0.02, "{along:?} pixel {i}: {} is not {want}", g[c]);
+            }
         }
     }
+}
+
+#[test]
+fn colour_blurs_and_offset_darks() {
+    let card = test_card(false);
+    let base = run(&card, &[("progress", &[30.0])]);
+    assert!(run(&card, &[("progress", &[30.0]), ("redBlur", &[0.0])]) != base);
+    let black = Image { width: 40, height: 20, data: vec![[0.0, 0.0, 0.0, 1.0]; 800] };
+    let lifted = run(&black, &[("progress", &[50.0]), ("blur", &[0.0]), ("offsetDarks", &[20.0]), ("edges", &[1.0])]);
+    assert!(lifted.data[10 * 40 + 20][0] > 0.05);
 }
 
 #[test]
@@ -119,7 +131,7 @@ fn whip_on_edges_blur_angle_brightness_and_slow_ends_work() {
     assert_eq!(run(&white, &[("transition", on), ("progress", &[100.0])]), white);
     let still: &[f64] = &[0.0];
     let at = |set: &[(&str, &[f64])]| {
-        let mut all = vec![("progress", &[40.0][..]), ("blur", still)];
+        let mut all = vec![("progress", &[40.0][..]), ("blur", still), ("direction", &[90.0][..])];
         all.extend_from_slice(set);
         run(&white, &all)
     };
@@ -131,7 +143,7 @@ fn whip_on_edges_blur_angle_brightness_and_slow_ends_work() {
     // Slow ends hold the layer back early on.
     assert!(coverage(&at(&[("slowIn", &[100.0])])) > coverage(&at(&[])) + 0.01);
     // A blur turned across a sideways pan smears the top and bottom edges, not the leading one.
-    let across = run(&white, &[("progress", &[50.0]), ("blurAngle", &[90.0]), ("blur", &[20.0])]);
+    let across = run(&white, &[("progress", &[50.0]), ("direction", &[90.0]), ("blurAngle", &[90.0]), ("blur", &[20.0])]);
     assert!(across.data[2 * 100 + 90][3] < 0.9 && across.data[25 * 100 + 90][3] > 0.99);
     assert!(across.data[25 * 100 + 45][3] < 0.01);
     let bright = at(&[("brightness", &[200.0])]);

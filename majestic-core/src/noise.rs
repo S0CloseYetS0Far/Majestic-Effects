@@ -104,9 +104,9 @@ impl Gradient {
         if !(x.is_finite() && y.is_finite() && z.is_finite()) {
             return 0.0;
         }
-        // Keep the coordinates where f32 still has sub-unit precision; the table repeats
-        // every 256 units anyway, so wrapping by a multiple of 256 changes nothing.
-        let wrap = |v: f32| v - (v * (1.0 / 65_536.0)).floor() * 65_536.0;
+        // The table repeats every 256 units: wrapping by multiples of 256 changes nothing and
+        // keeps the numbers small, where f32 still has fine steps.
+        let wrap = |v: f32| v - (v * (1.0 / 256.0)).floor() * 256.0;
         let (x, y, z) = (wrap(x), wrap(y), wrap(z));
         let (fx, fy, fz) = (x.floor(), y.floor(), z.floor());
         let (xi, yi, zi) = (fx as usize & 255, fy as usize & 255, fz as usize & 255);

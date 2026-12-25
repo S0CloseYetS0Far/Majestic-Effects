@@ -32,12 +32,11 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use majestic_core::finish::FILTER;
-use majestic_core::blur::{extended_box, gaussian, gaussian_edges};
+use majestic_core::blur::{PASSES, Past, boxes};
 use majestic_core::color::LUMA_709;
 use majestic_core::par;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, join, popup, slider};
-use majestic_core::sample::Edge;
-use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS};
 
 pub const MODES: &[&str] = &["Blur", "Channels", "Chroma Only", "Soft Focus"];
 
@@ -58,6 +57,16 @@ const OWN: &[ParamDef] = &[
     slider("widthY", "Width Y %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
     popup("filter", "Filter", &["Gaussian", "Triangle", "Box"], 0),
     slider("lumaSize", "Luma Size", 0.0, 0.0, 2000.0, 0.0, 100.0, 1),
+    // Channels: 0 = alpha follows the widest colour.
+    slider("alphaSize", "Alpha Size (0 = widest)", 0.0, 0.0, 2000.0, 0.0, 100.0, 1),
+    slider("scaleRed", "Scale Red %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
+    slider("scaleGreen", "Scale Green %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
+    slider("scaleBlue", "Scale Blue %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
+    slider("scaleAlpha", "Scale Alpha %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
+    // Chroma Only.
+    slider("scaleChroma", "Scale Color %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
+    slider("scaleLuma", "Scale Brightness %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
+    popup("output", "Output", &["Colour", "Black And White"], 0),
 ];
 /// The shared picture controls but *Offset Darks*, which the table above already has: it acts on
 /// the soft layer in Soft Focus and on the result in the other modes.
@@ -80,97 +89,37 @@ pub fn sigma(size: f64, scale: f64) -> f64 {
     if size.is_finite() && size > 0.0 { size * scale / 2.0 } else { 0.0 }
 }
 
-/// Where in `0..n` position `i − margin` of the padded line reads: the edge pixel, or mirrored.
-fn source_of(i: usize, margin: usize, n: usize, mirror: bool) -> usize {
-    let v = i as i64 - margin as i64;
-    let n = n as i64;
-    if !mirror {
-        return v.clamp(0, n - 1) as usize;
-    }
-    let u = v.rem_euclid(2 * n);
-    (if u >= n { 2 * n - 1 - u } else { u }) as usize
-}
-
-/// One extended box of `variance` over every line (`len` long) of `lines`, transparent past the
-/// ends.
-fn box_lines(lines: &mut [Px], len: usize, variance: f64) {
-    let (r, alpha) = extended_box(variance);
-    if len == 0 || (r == 0 && alpha <= 0.0) {
-        return;
-    }
-    let norm = 1.0 / (2.0 * r as f64 + 1.0 + 2.0 * alpha);
-    let r = r.min(len) as i64;
-    let mut from = vec![[0.0f32; 4]; len];
-    for row in lines.chunks_exact_mut(len) {
-        from.copy_from_slice(row);
-        let at = |i: i64| usize::try_from(i).ok().and_then(|i| from.get(i)).copied().unwrap_or([0.0; 4]);
-        let mut sum = [0.0f64; 4];
-        for i in 0..=r {
-            let q = at(i);
-            for c in 0..4 {
-                sum[c] += f64::from(q[c]);
-            }
-        }
-        for (i, o) in row.iter_mut().enumerate() {
-            let i = i as i64;
-            let (before, after, leaving) = (at(i - r - 1), at(i + r + 1), at(i - r));
-            for c in 0..4 {
-                o[c] = ((sum[c] + alpha * f64::from(before[c] + after[c])) * norm) as f32;
-                sum[c] += f64::from(after[c]) - f64::from(leaving[c]);
-            }
-        }
-    }
-}
-
 /// `src` softened by `sx` / `sy` (σ, buffer px) with filter `kind` (0 Gaussian, 1 Triangle,
 /// 2 Box) and edges `edge` (0 transparent, 1 repeated, 2 mirrored).
 fn soften(src: &Image, sx: f64, sy: f64, edge: usize, kind: usize) -> Image {
-    if kind == 0 && edge < 2 {
-        return gaussian_edges(src, sx, sy, if edge == 1 { Edge::Repeat } else { Edge::Transparent });
-    }
-    let (w, h) = (src.width, src.height);
-    // Boxes end where their widest tap does: under 3σ for one, two or three passes.
-    let reach = |s: f64| if edge > 0 && s > 0.0 { ((3.0 * s).ceil() as usize).min(4096) } else { 0 };
-    let (mx, my) = (reach(sx), reach(sy));
-    let (pw, ph) = (w + 2 * mx, h + 2 * my);
-    let mut big = Image::new(pw, ph);
-    par::rows(&mut big.data, pw, |y0, band| {
-        for (j, row) in band.chunks_exact_mut(pw).enumerate() {
-            let y = source_of(y0 + j, my, h, edge == 2);
-            let Some(line) = src.data.get(y * w..y * w + w) else { continue };
-            for (x, o) in row.iter_mut().enumerate() {
-                if let Some(v) = line.get(source_of(x, mx, w, edge == 2)) {
-                    *o = *v;
-                }
-            }
-        }
-    });
-    if kind == 0 {
-        gaussian(&mut big, sx, sy);
-    } else {
-        let passes = if kind == 1 { 2 } else { 1 };
-        let (vx, vy) = (sx * sx / passes as f64, sy * sy / passes as f64);
-        for _ in 0..passes {
-            par::rows(&mut big.data, pw, |_, band| box_lines(band, pw, vx));
-            par::columns(&mut big.data, pw, |lines| box_lines(lines, ph, vy));
-        }
-    }
-    let mut out = Image::new(w, h);
-    for (y, row) in out.data.chunks_exact_mut(w).enumerate() {
-        let at = (y + my) * pw + mx;
-        if let Some(line) = big.data.get(at..at + w) {
-            row.copy_from_slice(line);
-        }
-    }
+    let mut out = Image { width: src.width, height: src.height, data: par::to_vec(&src.data) };
+    boxes(&mut out, sx, sy, [Past::Nothing, Past::Edge, Past::Mirror][edge.min(2)], [PASSES, 2, 1][kind.min(2)]);
     out
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    styled(frame, p, time)?;
+    if p.e("output") == 1 {
+        par::each(frame.pixels, |_, px| {
+            let l = LUMA_709[0] * px[0] + LUMA_709[1] * px[1] + LUMA_709[2] * px[2];
+            *px = [l, l, l, px[3]];
+        });
+    }
+    Ok(())
+}
+
+fn styled(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     if p.e("mode") != 3 {
         return majestic_core::finish::filter(frame, p, time, draw);
     }
     let flat = p.flat_with("offsetDarks", 0.0);
     majestic_core::finish::filter(frame, &p.with_flat(&flat), time, |f, _, t| draw(f, p, t))
+}
+
+/// A *Scale* control as a factor.
+fn scale(p: &Params, id: &str) -> f32 {
+    let v = p.f(id);
+    (if v.is_finite() { v.clamp(0.0, 800.0) } else { 100.0 } / 100.0) as f32
 }
 
 fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
@@ -194,7 +143,9 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let out: Image = match p.e("mode") {
         1 => {
             let sz = [sigma(p.f("red"), s), sigma(p.f("green"), s), sigma(p.f("blue"), s)];
-            if sz.iter().all(|v| *v <= 0.0) || (wx <= 0.0 && wy <= 0.0) {
+            let alpha = sigma(p.f("alphaSize"), s);
+            let gain = ["scaleRed", "scaleGreen", "scaleBlue", "scaleAlpha"].map(|id| scale(p, id));
+            if gain == [1.0; 4] && alpha <= 0.0 && (sz.iter().all(|v| *v <= 0.0) || (wx <= 0.0 && wy <= 0.0)) {
                 return Ok(());
             }
             let mut out = Image { width: w, height: h, data: par::to_vec(&src.data) };
@@ -204,17 +155,30 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                     let b = soft(&src, sg, sg);
                     par::each(&mut out.data, |i, o| {
                         o[c] = b.data[i][c];
-                        if sg == widest {
+                        if sg == widest && alpha <= 0.0 {
                             o[3] = b.data[i][3];
                         }
                     });
                 }
             }
+            if alpha > 0.0 {
+                let b = soft(&src, alpha, alpha);
+                par::each(&mut out.data, |i, o| o[3] = b.data[i][3]);
+            }
+            if gain != [1.0; 4] {
+                par::each(&mut out.data, |_, o| {
+                    for c in 0..4 {
+                        o[c] *= gain[c];
+                    }
+                    o[3] = o[3].min(1.0);
+                });
+            }
             out
         }
         2 => {
             let (sg, sl) = (sigma(p.f("size"), s), sigma(p.f("lumaSize"), s));
-            if (sg <= 0.0 && sl <= 0.0) || (wx <= 0.0 && wy <= 0.0) {
+            let (chroma, luma) = (scale(p, "scaleChroma"), scale(p, "scaleLuma"));
+            if chroma == 1.0 && luma == 1.0 && ((sg <= 0.0 && sl <= 0.0) || (wx <= 0.0 && wy <= 0.0)) {
                 return Ok(());
             }
             // Colour difference (RGB − Y), blurred; Y stays.
@@ -244,7 +208,7 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                     _ => y,
                 };
                 for c in 0..3 {
-                    o[c] = (y + q[c] * k).max(0.0);
+                    o[c] = (y * luma + q[c] * k * chroma).max(0.0);
                 }
             });
             out

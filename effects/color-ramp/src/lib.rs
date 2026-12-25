@@ -63,8 +63,8 @@ pub const PARAMS: &[ParamDef] = &[
     ),
     point("start", "Start Point", [0.5, 0.0]),
     point("end", "End Point", [0.5, 1.0]),
-    color("startColor", "Start Color", [0.06, 0.1, 0.3, 1.0]),
-    color("endColor", "End Color", [1.0, 0.55, 0.2, 1.0]),
+    color("startColor", "Start Color", [1.0, 1.0, 1.0, 1.0]),
+    color("endColor", "End Color", [0.0, 0.0, 0.0, 1.0]),
     checkbox("useMiddle", "Use Middle Color", false),
     color("middleColor", "Middle Color", [0.75, 0.2, 0.45, 1.0]),
     slider("middle", "Middle Position", 50.0, 0.0, 100.0, 0.0, 100.0, 1),
@@ -87,6 +87,12 @@ pub const PARAMS: &[ParamDef] = &[
     angle("hue", "Hue Shift", 0.0),
     slider("noise", "Grain %", 0.0, 0.0, 400.0, 0.0, 100.0, 1),
     slider("bgBrightness", "Background Brightness %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    checkbox("useMiddle2", "Use Middle Color 2", false),
+    color("middleColor2", "Middle Color 2", [0.5, 0.5, 0.5, 1.0]),
+    slider("middle2", "Middle Position 2", 25.0, 0.0, 100.0, 0.0, 100.0, 1),
+    checkbox("useMiddle3", "Use Middle Color 3", false),
+    color("middleColor3", "Middle Color 3", [0.2, 0.2, 0.2, 1.0]),
+    slider("middle3", "Middle Position 3", 75.0, 0.0, 100.0, 0.0, 100.0, 1),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -154,6 +160,8 @@ pub struct Ramp {
     /// Middle position, or `None` for two colours.
     middle: Option<f32>,
     smooth: bool,
+    /// With more than one middle colour: every stop as (position, colour), in order.
+    many: Vec<(f32, [f32; 4])>,
 }
 
 fn premultiply(c: [f32; 4]) -> [f32; 4] {
@@ -173,12 +181,44 @@ impl Ramp {
             stops: [premultiply(start), premultiply(mid), premultiply(end)],
             middle: middle.map(|m| fast::clamp(m.1, 1e-4, 1.0 - 1e-4)),
             smooth,
+            many: Vec::new(),
         }
+    }
+
+    /// Further middle colours, each at its position, beside the ones given to [`Ramp::new`].
+    pub fn add(&mut self, extra: &[([f32; 4], f32)]) {
+        if extra.is_empty() {
+            return;
+        }
+        let [s, m, e] = self.stops;
+        let mut all = vec![(0.0, s)];
+        all.extend(self.middle.map(|p| (p, m)));
+        all.extend(extra.iter().map(|(c, at)| (fast::clamp(*at, 1e-4, 1.0 - 1e-4), premultiply(*c))));
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        all.push((1.0, e));
+        self.many = all;
+    }
+
+    /// [`Ramp::at`] with more stops than three: between the pair around `t`. Kept out of line so
+    /// that the usual two or three colours stay cheap.
+    #[inline(never)]
+    fn among_many(&self, t: f32) -> [f32; 4] {
+        let next = self.many.iter().position(|k| t < k.0).unwrap_or(self.many.len().saturating_sub(1)).max(1);
+        let (p, a) = self.many.get(next - 1).copied().unwrap_or((0.0, [0.0; 4]));
+        let (q, b) = self.many.get(next).copied().unwrap_or((1.0, [0.0; 4]));
+        let mut f = fast::clamp((t - p) / fast::max(q - p, 1e-6), 0.0, 1.0);
+        if self.smooth {
+            f = f * f * (3.0 - 2.0 * f);
+        }
+        [0, 1, 2, 3].map(|k| a[k] + (b[k] - a[k]) * f)
     }
 
     /// The premultiplied colour at `t` (0..1).
     #[inline(always)]
     pub fn at(&self, t: f32) -> [f32; 4] {
+        if !self.many.is_empty() {
+            return self.among_many(t);
+        }
         let [s, m, e] = &self.stops;
         let (a, b, mut f) = match self.middle {
             None => (s, e, t),
@@ -274,12 +314,18 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let rel = fin("relWidth", 100.0, 1.0, 1000.0) / 100.0;
     let noise = fin("noise", 0.0, 0.0, 400.0) / 100.0;
     let under = fin("bgBrightness", 100.0, 0.0, 1000.0) / 100.0;
-    let ramp = Ramp::new(
+    let mut ramp = Ramp::new(
         first,
         middle,
         last,
         p.e("interpolation") == 1,
     );
+    let extra: Vec<([f32; 4], f32)> = [("useMiddle2", "middleColor2", "middle2", 25.0), ("useMiddle3", "middleColor3", "middle3", 75.0)]
+        .into_iter()
+        .filter(|m| p.b(m.0))
+        .map(|(_, c, at, fb)| (graded(p.color(c)), fin(at, fb, 0.0, 100.0) / 100.0))
+        .collect();
+    ramp.add(&extra);
     let dither = (p.f("dither") / 100.0) as f32 * LSB_8;
     let mode = p.e("composite").min(MODES.len() - 1);
 

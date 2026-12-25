@@ -11,7 +11,7 @@
 
 use crate::color::{LUMA_709, light_alpha, luma};
 use crate::params::{Kind, ParamDef, Params, angle, color, popup, slider};
-use crate::{Error, Frame, Px, fast, fill, noise, par};
+use crate::{Error, Frame, fast, noise, par};
 
 /// The controls [`light`] reads, to add to the end of an effect's table (see
 /// [`crate::params::join`]).
@@ -181,7 +181,7 @@ pub fn light(
             g = m.map(|r| fast::max(r[0] * g[0] + r[1] * g[1] + r[2] * g[2], 0.0));
         }
         if let Some(d) = &drift {
-            g = g.map(|v| v * d[i][0]);
+            g = g.map(|v| v * d[i]);
         }
         if alone {
             *px = [g[0], g[1], g[2], light_alpha(g) * fast::min(cover, 1.0)];
@@ -202,20 +202,18 @@ pub fn light(
     Ok(())
 }
 
-/// What haze lets through at each pixel (the first value; 1 = clear air), 0 or more: drifting
+/// What haze lets through at each pixel (1 = clear air), 0 or more: drifting
 /// fractal noise, `amount` of it.
-fn atmosphere(w: usize, h: usize, p: &Params, time: f64, amount: f32) -> Vec<Px> {
+fn atmosphere(w: usize, h: usize, p: &Params, time: f64, amount: f32) -> Vec<f32> {
     let freq = p.f("atmosFreq") as f32 / w.max(1) as f32;
     let detail = pct(p, "atmosDetail");
     let octaves = 1.0 + 4.0 * detail;
     let n = noise::Gradient::new(0xa7_05 ^ p.f("atmosSeed") as u32);
-    let t = (time * p.f("atmosSpeed")) as f32;
-    // The finest octave decides how coarsely the haze may be worked out.
-    let step = fill::grid_step(1.0 / (freq * octaves.ceil().exp2() * 0.5));
-    fill::coarse_field(w, h, step, |x, y| {
-        let v = n.fbm(x * freq + t * 0.15, y * freq - t * 0.05, t * 0.25, octaves, 0.35 + 0.4 * detail);
-        [fast::max(1.0 + amount * 2.0 * v, 0.0), 0.0, 0.0, 0.0]
-    })
+    let (t, step) = (time * p.f("atmosSpeed"), f64::from(freq));
+    let line = |y: usize| Some((0.5 * step + t * 0.15, step, (y as f64 + 0.5) * step - t * 0.05));
+    let mut field = crate::layers::rows(&n, w, h, line, (t * 0.25) as f32, octaves, 0.35 + 0.4 * detail);
+    par::each(&mut field, |_, v| *v = fast::max(1.0 + amount * 2.0 * *v, 0.0));
+    field
 }
 
 /// Draws an effect that changes the picture with the [`FILTER`] controls.
@@ -254,6 +252,7 @@ pub fn filter(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Px;
     use crate::params::with;
 
     const OWN: &[ParamDef] = &[popup("blend", "Blend Mode", SCREEN_FIRST, 0), popup("output", "Output", &["Composite", "Light Only"], 0)];

@@ -22,7 +22,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_MotionTransition");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 39);
+    assert_eq!(flat_len(PARAMS), 60);
 }
 
 #[test]
@@ -61,7 +61,7 @@ fn swish_3d_is_identity_at_rest_and_swings_away() {
         assert_eq!(p.map(sx, sy, 120.0).map(|m| (m.0.round(), m.1.round())), p.map_fast(sx, sy, 120.0).map(|m| (m.0.round(), m.1.round())));
     }
     let white = Image { width: 100, height: 60, data: vec![[1.0; 4]; 6000] };
-    let mid = run(&white, &[("style", &[8.0]), ("progress", &[40.0])], 0.0);
+    let mid = run(&white, &[("style", &[8.0]), ("progress", &[40.0]), ("wrap", &[0.0])], 0.0);
     let c = coverage(&mid);
     assert!(c > 0.05 && c < 0.8, "{c}");
 }
@@ -105,7 +105,7 @@ fn every_setting_changes_its_style() {
         (4.0, "speedVary", 0.0),
         (4.0, "wrap", 1.0),
         (5.0, "wrap", 1.0),
-        (5.0, "wrap", 2.0),
+        (5.0, "wrap", 0.0),
         (5.0, "center", 0.0),
         (5.0, "rotate", 90.0),
         (5.0, "fringe", 0.0),
@@ -121,6 +121,23 @@ fn every_setting_changes_its_style() {
         (8.0, "depth", 0.0),
         (8.0, "wrap", 1.0),
         (8.0, "fringe", 0.0),
+        (0.0, "brightness", 200.0),
+        (0.0, "midBrightness", 200.0),
+        (0.0, "cardShadow", 80.0),
+        (1.0, "filmGlow", 100.0),
+        (1.0, "filmFlicker", 100.0),
+        (1.0, "filmShake", 400.0),
+        (2.0, "tvBars", 100.0),
+        (2.0, "tvStripes", 100.0),
+        (2.0, "tvJitter", 40.0),
+        (3.0, "stripStagger", 80.0),
+        (3.0, "stripShift", 50.0),
+        (5.0, "lensDistort", -80.0),
+        (5.0, "shakeRate", 0.0),
+        (5.0, "boostThreshold", 10.0),
+        (6.0, "darken", 100.0),
+        (8.0, "swingScale", 50.0),
+        (8.0, "swingShear", 60.0),
     ];
     let img = detail();
     for &(style, id, v) in cases {
@@ -128,11 +145,16 @@ fn every_setting_changes_its_style() {
         let val: &[f64] = if id == "center" { &point } else { &val };
         let pr: &[f64] = &[40.0];
         // A time at which the flutter cut is off.
-        let t = (0..200)
+        let t = (1..200)
             .map(|k| k as f64 / 24.0)
             .find(|&t| style != 7.0 || coverage(&run(&img, &[("style", &st), ("progress", pr), ("strip", &[10.0])], t)) == 0.0)
             .unwrap();
-        let base: &[(&str, &[f64])] = &[("style", &st), ("progress", pr), ("strip", &[10.0])];
+        let mut base: Vec<(&str, &[f64])> = vec![("style", &st), ("progress", pr), ("strip", &[10.0])];
+        // Settings that only show with another one on.
+        if id == "shakeRate" {
+            base.push(("camShake", &[100.0]));
+        }
+        let base = &base[..];
         let mut set = base.to_vec();
         set.push((id, val));
         let t = if style == 7.0 {

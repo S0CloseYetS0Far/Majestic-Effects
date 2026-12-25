@@ -72,6 +72,19 @@ const OWN: &[ParamDef] = &[
     slider("cycles", "Pseudo Color Repeats", 1.0, 0.1, 50.0, 0.5, 8.0, 2),
     angle("hueShift", "Pseudo Color Hue Shift", 0.0),
     slider("keepColor", "Keep Source Color %", 0.0, -200.0, 400.0, 0.0, 100.0, 0),
+    slider("soft12", "Softness Color 1 to 2 %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("soft23", "Softness Color 2 to 3 %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("soft34", "Softness Color 3 to 4 %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("triAt2", "Tritone: Color 2 At %", 50.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("quadAt2", "Quadtone: Color 2 At %", 33.33, 0.0, 100.0, 0.0, 100.0, 2),
+    slider("quadAt3", "Quadtone: Color 3 At %", 66.67, 0.0, 100.0, 0.0, 100.0, 2),
+    checkbox("use2", "Multitone: Use Color 2", true),
+    checkbox("use3", "Multitone: Use Color 3", true),
+    checkbox("use4", "Multitone: Use Color 4", true),
+    checkbox("use5", "Multitone: Use Color 5", true),
+    checkbox("use6", "Multitone: Use Color 6", true),
+    checkbox("use7", "Multitone: Use Color 7", true),
+    slider("bySource", "Pseudo Color: Shade By Source %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
 
@@ -131,6 +144,11 @@ pub fn shape(l: f32, balance: f32, contrast: f32) -> f32 {
 /// The colour at `t` among `stops` placed at their own positions (any order), blended across
 /// each gap with `soft` (1 linear, 0 a hard step at the gap's middle).
 pub fn placed(stops: &[(f32, [f32; 3])], t: f32, soft: f32) -> [f32; 3] {
+    placed_each(stops, t, |_| soft)
+}
+
+/// [`placed`] with its own softness for each gap (counted from the darkest).
+fn placed_each(stops: &[(f32, [f32; 3])], t: f32, soft: impl Fn(usize) -> f32) -> [f32; 3] {
     let mut s: Vec<(f32, [f32; 3])> = stops.to_vec();
     s.sort_by(|a, b| a.0.total_cmp(&b.0));
     let (Some(first), Some(last)) = (s.first().copied(), s.last().copied()) else { return [0.0; 3] };
@@ -140,11 +158,11 @@ pub fn placed(stops: &[(f32, [f32; 3])], t: f32, soft: f32) -> [f32; 3] {
     if t >= last.0 {
         return last.1;
     }
-    for w in s.windows(2) {
+    for (gap, w) in s.windows(2).enumerate() {
         let (a, b) = (w[0], w[1]);
         if t <= b.0 {
             let f = if b.0 - a.0 > 1e-6 { (t - a.0) / (b.0 - a.0) } else { 1.0 };
-            let f = ((f - 0.5) / soft.max(1e-3) + 0.5).clamp(0.0, 1.0);
+            let f = ((f - 0.5) / soft(gap).max(1e-3) + 0.5).clamp(0.0, 1.0);
             return [0, 1, 2].map(|k| a.1[k] + (b.1[k] - a.1[k]) * f);
         }
     }
@@ -178,7 +196,23 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     };
     let soft = num("softness", 100.0, 0.0, 100.0) / 100.0;
     let mode = p.e("tones");
-    let table: Vec<[f32; 3]> = if mode == 4 {
+    // Softness per gap (Tritone, Quadtone) and where their middle colours sit.
+    let gaps = ["soft12", "soft23", "soft34"].map(|id| soft * num(id, 100.0, 0.0, 100.0) / 100.0);
+    let mids = match mode {
+        2 => vec![0.0, num("triAt2", 50.0, 0.0, 100.0) / 100.0, 1.0],
+        3 => vec![0.0, num("quadAt2", 33.33, 0.0, 100.0) / 100.0, num("quadAt3", 66.67, 0.0, 100.0) / 100.0, 1.0],
+        _ => vec![0.0, 1.0],
+    };
+    let moved = match mode {
+        2 => mids[1] != 0.5,
+        3 => (mids[1] - 0.3333).abs() > 1e-4 || (mids[2] - 0.6667).abs() > 1e-4,
+        _ => false,
+    };
+    let each_gap = mode < 4 && mode > 0 && (moved || gaps.iter().take(st.len() - 1).any(|g| *g != soft));
+    let table: Vec<[f32; 3]> = if each_gap {
+        let st: Vec<(f32, [f32; 3])> = mids.iter().copied().zip(st.iter().copied()).collect();
+        (0..=N).map(|i| placed_each(&st, shape(i as f32 / N as f32, bal, con), |g| gaps[g.min(2)])).collect()
+    } else if mode == 4 {
         let cycles = num("cycles", 1.0, 0.1, 50.0);
         let turn = num("hueShift", 0.0, -1e6, 1e6);
         let m = majestic_core::finish::hue_sat(f64::from(turn), 1.0);
@@ -200,7 +234,8 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             let v = p.f(&format!("at{k}"));
             if v.is_finite() { (v.clamp(0.0, 100.0) / 100.0) as f32 } else { (k - 1) as f32 / 7.0 }
         };
-        let st: Vec<(f32, [f32; 3])> = (1..=8).map(|k| (pos(k), col(&format!("color{k}")))).collect();
+        let used = |k: usize| k == 1 || k == 8 || p.b(&format!("use{k}"));
+        let st: Vec<(f32, [f32; 3])> = (1..=8).filter(|&k| used(k)).map(|k| (pos(k), col(&format!("color{k}")))).collect();
         (0..=N).map(|i| placed(&st, shape(i as f32 / N as f32, bal, con), soft)).collect()
     } else {
         (0..=N).map(|i| along(&st, shape(i as f32 / N as f32, bal, con))).collect()
@@ -211,7 +246,8 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let invert = p.b("invert");
     let th = (num("threshold", 50.0, 0.0, 100.0) / 100.0).clamp(1e-3, 1.0 - 1e-3);
     let keep = num("keepColor", 0.0, -200.0, 400.0) / 100.0;
-    let plain = !own && bright == 1.0 && !invert && th == 0.5 && keep == 0.0;
+    let by_source = if mode == 4 { num("bySource", 0.0, 0.0, 100.0) / 100.0 } else { 0.0 };
+    let plain = !own && bright == 1.0 && !invert && th == 0.5 && keep == 0.0 && by_source == 0.0;
     // Brightness before the map, when any control of it is set.
     let level = |rgb: [f32; 3], grey: f32| {
         let mut l = if own { (rgb[0] * weights[0] + rgb[1] * weights[1] + rgb[2] * weights[2]) / 100.0 } else { grey } * bright;
@@ -259,8 +295,9 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             let rgb = [px[0] / a, px[1] / a, px[2] / a];
             let grey = luma(rgb);
             let m = at(level(rgb, grey));
+            let shade = 1.0 + (grey.clamp(0.0, 1.0) - 1.0) * by_source;
             for k in 0..3 {
-                let v = (m[k] + (rgb[k] - grey) * keep).max(0.0);
+                let v = (m[k] * shade + (rgb[k] - grey) * keep).max(0.0);
                 px[k] = (rgb[k] + (v - rgb[k]) * mix) * a;
             }
         }

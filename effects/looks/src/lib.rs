@@ -72,7 +72,9 @@
 //!   `1/(1 + k)` when the corners would read past the frame.
 //! * **Edge Blur**: three blurs (σ = ⅓, ⅔ and 1 × *Blur*); a pixel at radius `r` (corners 1)
 //!   reads `t = 3·smoothstep(start, 1, r)` of the way up that stack (linear between levels).
-//! * **Halation** (laid over with *Combine*: Add, Screen, or the halo alone): light scattered back from the film base around bright areas: the highlights
+//! * **Tint** (Grade): source saturation, then black and white taken to two colours, scaled and
+//!   offset.
+//! * **Halation** (*Color Spread* lets red scatter wider and blue narrower; laid over with *Combine*: Add, Screen, or the halo alone): light scattered back from the film base around bright areas: the highlights
 //!   above *Threshold*, blurred over *Size*, tinted *Color* (red-orange) and added times
 //!   *Amount*.
 //! * **Exposure**: `c·2^stops`.
@@ -433,7 +435,7 @@ const GRADE_B: [ParamDef; 39] = cat::<3, 36, 39>(
 );
 
 const N_BASE: usize = 2 + 15 + 22 + 33 + 25 + 33 + 39;
-const N_PARAMS: usize = N_BASE + 1;
+const N_PARAMS: usize = N_BASE + 10;
 
 pub const PARAMS: &[ParamDef] = &{
     let a = cat::<2, 15, 17>(GLOBAL, SCENE);
@@ -443,7 +445,23 @@ pub const PARAMS: &[ParamDef] = &{
     let e = cat::<97, 33, 130>(d, GRADE_A);
     let f = cat::<130, 39, N_BASE>(e, GRADE_B);
     // Added later, so they sit at the end of the table.
-    cat::<N_BASE, 1, N_PARAMS>(f, [popup("halCombine", "Halation: Combine", &["Add", "Screen", "Halation Only"], 0)])
+    cat::<N_BASE, 10, N_PARAMS>(
+        f,
+        cat::<1, 9, 10>(
+            [popup("halCombine", "Halation: Combine", &["Add", "Screen", "Halation Only"], 0)],
+            cat::<3, 6, 9>(
+                tool_head!("tintOn", "tintStr", "tintOrd", "Tint", 8.0, 8.0),
+                [
+                    color("tintLights", "Tint: Lights", [1.0, 1.0, 1.0, 1.0]),
+                    color("tintDarks", "Tint: Darks", [0.0, 0.0, 0.0, 1.0]),
+                    slider("tintSat", "Tint: Source Saturation %", 100.0, -200.0, 800.0, 0.0, 200.0, 0),
+                    slider("tintScale", "Tint: Scale Lights %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+                    slider("tintOffset", "Tint: Offset Darks %", 0.0, -800.0, 200.0, -50.0, 50.0, 1),
+                    slider("halColorSpread", "Halation: Color Spread %", 0.0, 0.0, 500.0, 0.0, 200.0, 0),
+                ],
+            ),
+        ),
+    )
 };
 
 pub const DEF: EffectDef = EffectDef {
@@ -493,6 +511,7 @@ pub const TOOLS: &[(Stage, &str)] = &[
     (Stage::Grade, "to"),
     (Stage::Grade, "sharp"),
     (Stage::Grade, "lut"),
+    (Stage::Grade, "tint"),
 ];
 
 fn stage_on(p: &Params, s: Stage) -> bool {
@@ -548,6 +567,7 @@ enum Point {
     Range { hue: f32, width: f32, soft: f32, shift: f32, sat: f32, light: f32 },
     Contrast { k: f32, pivot: f32 },
     TealOrange { orange: f32, push: f32, border: f32 },
+    Tint { lo: [f32; 3], hi: [f32; 3], sat: f32, scale: f32, offset: f32 },
     Lut { lut: Arc<cube::Lut>, linear: bool, clamp: bool },
 }
 
@@ -664,6 +684,14 @@ impl Point {
                 let l2 = len * if warm { 1.0 + 0.15 * w } else { 1.0 };
                 cm::from_ycc([v[0], l2 * a.cos(), l2 * a.sin()])
             }
+            Point::Tint { lo, hi, sat, scale, offset } => {
+                let l = cm::luma(c);
+                [0, 1, 2].map(|i| {
+                    let v = l + (c[i] - l) * sat;
+                    let v = lo[i] + (hi[i] - lo[i]) * v;
+                    v * scale + offset * (1.0 - v).max(0.0)
+                })
+            }
             Point::Lut { lut, linear, clamp } => {
                 let mut i = if *linear { [cm::decode(c[0]), cm::decode(c[1]), cm::decode(c[2])] } else { c };
                 if *clamp {
@@ -687,7 +715,7 @@ enum Spatial {
     Ca { k: f32, start: f32, c: [f32; 2], green: bool },
     Dist { k: f32, zoom: f32 },
     Edge { sigma: f32, start: f32 },
-    Halation { thr: f32, sigma: f32, amount: f32, color: [f32; 3], edge: f32, combine: usize },
+    Halation { thr: f32, sigma: f32, amount: f32, color: [f32; 3], edge: f32, combine: usize, spread: f32 },
     Grain { amount: f32, sigma: f32, balance: f32, color: f32, seed: u32 },
     Sharpen { sigma: f32, amount: f32 },
 }
@@ -939,8 +967,10 @@ fn run_spatial(op: &Spatial, s: f32, w: &mut Work, width: usize, height: usize, 
                 }
             });
         }
-        Spatial::Halation { thr, sigma, amount, color, edge, combine } => {
+        Spatial::Halation { thr, sigma, amount, color, edge, combine, spread } => {
             let g = low_blur(w, width, height, *sigma, bright(*thr));
+            // Color Spread: red scatters wider than green, blue narrower.
+            let other = (*spread > 0.0).then(|| [sigma * (1.0 + spread), sigma / (1.0 + spread)].map(|s| low_blur(w, width, height, s, bright(*thr))));
             // "Edge Only": the glow minus a share of the highlight itself, so it rings the
             // bright area instead of filling it.
             let core = (*edge > 0.0).then(|| low_blur(w, width, height, sigma * 0.2, bright(*thr)));
@@ -950,13 +980,19 @@ fn run_spatial(op: &Spatial, s: f32, w: &mut Work, width: usize, height: usize, 
                     let q = g.at(x, y);
                     let a = o[3].max(1e-6);
                     let mut l = cm::luma([q[0], q[1], q[2]]);
+                    let mut wide = other.as_ref().map(|[r, b]| {
+                        let (r, b) = (r.at(x, y), b.at(x, y));
+                        [cm::luma([r[0], r[1], r[2]]), l, cm::luma([b[0], b[1], b[2]])]
+                    });
                     if let Some(c) = &core {
                         let c = c.at(x, y);
-                        l = (l - edge * cm::luma([c[0], c[1], c[2]])).max(0.0);
+                        let less = edge * cm::luma([c[0], c[1], c[2]]);
+                        l = (l - less).max(0.0);
+                        wide = wide.map(|v| v.map(|v| (v - less).max(0.0)));
                     }
                     let add = l / a * amount;
                     let v = [0, 1, 2].map(|c| {
-                        let g = color[c] * add;
+                        let g = color[c] * wide.map_or(add, |v| v[c] / a * amount);
                         match combine {
                             1 => o[c] + g * (1.0 - o[c]).max(0.0),
                             2 => g,
@@ -1127,6 +1163,7 @@ fn step(
                 color: [c[0], c[1], c[2]],
                 edge: pct(p, "halSpread"),
                 combine: p.e("halCombine"),
+                spread: pct(p, "halColorSpread"),
             })
         }
         "expo" => {
@@ -1204,6 +1241,13 @@ fn step(
                 push: pct(p, "toPush"),
                 border: 90.0 + 60.0 * pct(p, "toBalance"),
             })
+        }
+        "tint" => {
+            let rgb = |id: &str| {
+                let c = p.color(id);
+                [c[0], c[1], c[2]]
+            };
+            point(Point::Tint { lo: rgb("tintDarks"), hi: rgb("tintLights"), sat: pct(p, "tintSat"), scale: pct(p, "tintScale"), offset: pct(p, "tintOffset") })
         }
         "sharp" => spatial(Spatial::Sharpen { sigma: px(p.f("sharpRadius")).max(0.3), amount: pct(p, "sharpAmount") }),
         "lut" => {

@@ -25,7 +25,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_Sparkles");
     assert_eq!(v["category"], "Majestic VFX");
     // 11 + 15 own values, the blend popup and 11 light values; 1 + 1 colours.
-    assert_eq!(flat_len(PARAMS), (10 + 15 + 1 + 11) + 4 * 2);
+    assert_eq!(flat_len(PARAMS), (10 + 15 + 3 + 1 + 11) + 4 * 2);
 }
 
 #[test]
@@ -75,8 +75,22 @@ fn layout_axes_channel_sizes_and_movement_act() {
     for id in ["sizeRed", "sizeGreen", "sizeBlue", "moveX", "moveY", "spikeTurn"] {
         assert_ne!(go(&[(id, &[30.0])]), base, "{id}");
     }
-    assert_ne!(base, run(&black(), &[], 0.3), "the layout itself");
+    assert_ne!(base, run(&black(), &[("layout", &[0.0])], 0.3), "the layout itself");
+    for id in ["startX", "startY", "swapDiag"] {
+        assert_ne!(go(&[(id, &[1.0]), ("sizeD2", &[80.0])]), go(&[("sizeD2", &[80.0])]), "{id}");
+    }
     for (w, h) in [(0, 0), (1, 1), (1, 9)] {
         run(&Image::new(w, h), &[("layout", &[1.0]), ("moveX", &[4000.0]), ("sizeRed", &[400.0])], 5.0);
     }
+}
+
+#[test]
+fn big_sparkles_look_the_same_from_the_smaller_copy() {
+    // One level-changing size either side: the light from both is nearly the same amount.
+    let img = Image { width: 640, height: 360, data: vec![[0.0, 0.0, 0.0, 1.0]; 640 * 360] };
+    let sum = |size: f64| run(&img, &[("size", &[size]), ("count", &[30.0])], 0.4).data.iter().map(|p| f64::from(p[0])).sum::<f64>() / (size * size);
+    let (a, b) = (sum(99.0), sum(101.0));
+    assert!((a / b - 1.0).abs() < 0.08, "{a} {b}");
+    // Very many very big ones still finish quickly.
+    run(&img, &[("count", &[5000.0]), ("size", &[1000.0])], 0.4);
 }

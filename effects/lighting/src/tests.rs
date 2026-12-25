@@ -4,7 +4,8 @@ use majestic_core::params::{flat_len, manifest_json, validate, with};
 use majestic_core::testing::test_card;
 
 fn run(img: &Image, set: &[(&str, &[f64])]) -> Image {
-    let flat = with(PARAMS, [img.width as f64, img.height as f64], set);
+    let base: &[(&str, &[f64])] = &[("ambient", &[25.0]), ("intensity", &[130.0])];
+    let flat = with(PARAMS, [img.width as f64, img.height as f64], &[base, set].concat());
     let mut out = img.clone();
     let mut frame = Frame { width: out.width, height: out.height, pixels: &mut out.data, scale: 1.0 };
     render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
@@ -21,7 +22,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Lighting");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 1 + 2 + 2 + 4 + 4 + 6 + (1 + 2 + 2 + 4 + 3 + 4 + 2));
+    assert_eq!(flat_len(PARAMS), 1 + 2 + 2 + 4 + 4 + 6 + (1 + 2 + 2 + 4 + 3 + 4 + 2) + (1 + 4 + 2 + 2 + 3) + 2 * (1 + 1 + 1 + 4 + 1));
 }
 
 #[test]
@@ -74,5 +75,20 @@ fn second_light_ambient_colour_falloff_and_combine() {
         for mode in [0.0, 1.0] {
             run(&img, &[("mode", &[mode]), ("light2On", &[1.0]), ("falloff", &[f64::NAN]), ("elevation2", &[1e30])]);
         }
+    }
+}
+
+#[test]
+fn all_lights_controls_and_more_lamps() {
+    let spot: &[(&str, &[f64])] = &[("light", &[10.0, 5.0]), ("target", &[50.0, 40.0]), ("cone", &[20.0])];
+    let go = |set: &[(&str, &[f64])]| run(&grey(), &[spot, set].concat());
+    let plain = go(&[]);
+    for (id, v) in [("allBright", &[50.0][..]), ("allColor", &[1.0, 0.0, 0.0, 1.0]), ("allShift", &[70.0, 40.0]), ("aimShift", &[70.0, 40.0])] {
+        assert!(go(&[(id, v)]) != plain, "{id}");
+    }
+    let relief: &[(&str, &[f64])] = &[("mode", &[1.0])];
+    let a = run(&grey(), relief);
+    for (id, v) in [("diffuse", 30.0), ("shine1", 300.0), ("light3On", 1.0), ("light4On", 1.0), ("allBright", 50.0)] {
+        assert!(run(&grey(), &[relief, &[(id, &[v])]].concat()) != a, "{id}");
     }
 }

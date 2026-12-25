@@ -34,8 +34,11 @@ impl TimeHost for Clip {
     }
 }
 
+/// Renders with two-frame echo steps, no time shifts and a steady mosh interval (the settings the
+/// sums below are for).
 fn run(t: f64, set: &[(&str, &[f64])]) -> (Vec<Px>, Vec<f64>) {
-    let flat = with(PARAMS, [W as f64, H as f64], set);
+    let old: [(&str, &[f64]); 4] = [("step", &[2.0]), ("blackShift", &[0.0]), ("whiteShift", &[0.0]), ("moshVary", &[0.0])];
+    let flat = with(PARAMS, [W as f64, H as f64], &[&old[..], set].concat());
     let v = frame_value(t);
     let mut px = vec![[v, v, v, 1.0]; W * H];
     let mut host = Clip { asked: vec![] };
@@ -163,12 +166,32 @@ fn hold_displace_shifts_and_slices() {
 #[test]
 fn mosh_interval_can_vary() {
     let anchors = |vary: f64| {
-        (0..40).map(|k| {
+        (0..40).filter_map(|k| {
             let t = 2.0 + k as f64 / 10.0;
             let (_, asked) = run(t, &[("mode", &[7.0]), ("moshEvery", &[10.0]), ("moshVary", &[vary]), ("moshBlockY", &[2.0])]);
             asked.first().map(|a| (a * 10.0).round() as i64)
-        }).flatten().collect::<std::collections::BTreeSet<_>>()
+        }).collect::<std::collections::BTreeSet<_>>()
     };
     assert!(anchors(0.0).iter().all(|a| a % 10 == 0));
     assert!(anchors(100.0).iter().any(|a| a % 10 != 0));
+}
+
+#[test]
+fn streamed_displace_and_batched_average_match_and_ask_once() {
+    // Nine frames averaged: two full batches, each time asked for once.
+    let (o, asked) = run(5.0, &[("mode", &[4.0]), ("frames", &[9.0])]);
+    assert!((o[0][0] - 0.5).abs() < 1e-5 && asked.len() == 8, "{} {asked:?}", o[0][0]);
+    // At 0.3 s only three frames back exist: pixels wanting more take the farthest there is.
+    let (o, asked) = run(0.3, &[("mode", &[5.0]), ("displaceBy", &[1.0]), ("maxFrames", &[10.0])]);
+    assert!(o[(H - 1) * W][0].abs() < 1e-6, "{}", o[(H - 1) * W][0]);
+    assert_eq!(asked.len(), 8, "nothing below a frame that was found");
+    // New layers: frames from 10 back to 10 ahead by brightness, each read at most once.
+    let flat = with(PARAMS, [W as f64, H as f64], &[("mode", &[5.0])]);
+    let mut px = vec![[0.5, 0.5, 0.5, 1.0]; W * H];
+    px[0] = [1.0; 4];
+    px[1] = [0.0, 0.0, 0.0, 1.0];
+    let mut host = Clip { asked: vec![] };
+    render(&mut Frame { width: W, height: H, pixels: &mut px, scale: 1.0 }, &Params::new(PARAMS, &flat), 5.0, &mut host).unwrap();
+    assert!((px[0][0] - 0.6).abs() < 1e-5 && (px[1][0] - 0.4).abs() < 1e-5, "{:?}", &px[..2]);
+    assert_eq!(host.asked.len(), 2);
 }

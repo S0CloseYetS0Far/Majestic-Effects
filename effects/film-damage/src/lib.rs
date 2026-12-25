@@ -29,6 +29,10 @@
 //! long), grain (size, colour, darks and brights), flicker (rate, wave, colour), defocus
 //! (random part), jumpy gate shake with blur, vignette (radius, softness) and a two-colour tint.
 //!
+//! Also: scratches can taper and light ones run longer; stains can have a second colour; the
+//! weave has a speed, a black frame border shows when the picture moves in the gate, grain has
+//! its own amount per colour and can stay for several frames, and there are a gamma and a glow.
+//!
 //! Damage is dark (dirt on the print), light (dirt on the negative) or mixed. All randomness is
 //! hashed from the frame time and *Seed*, so a frame always renders the same. *Amount* scales
 //! everything at once.
@@ -111,6 +115,22 @@ const OWN: &[ParamDef] = &[
     slider("vignetteSoft", "Vignette Softness %", 100.0, 1.0, 100.0, 1.0, 100.0, 0),
     color("tintDarks", "Tint Darks", [0.0, 0.0, 0.0, 1.0]),
     color("tintLights", "Tint Lights", [1.0, 1.0, 1.0, 1.0]),
+    slider("scratchTaper", "Scratch Taper %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("scratchLightLength", "Light Scratch Length %", 100.0, 1.0, 1000.0, 10.0, 200.0, 0),
+    color("stainColor2", "Stain Second Color", [0.25, 0.125, 0.0, 1.0]),
+    slider("stainMix", "Stain Second Color %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("weaveRate", "Weave Speed %", 100.0, 0.0, 2000.0, 0.0, 400.0, 0),
+    slider("frameBorder", "Frame Border %", 0.0, 0.0, 50.0, 0.0, 20.0, 1),
+    slider("vignetteHeight", "Vignette Height %", 100.0, 10.0, 1000.0, 30.0, 300.0, 0),
+    slider("grainRed", "Grain Red %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("grainGreen", "Grain Green %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("grainBlue", "Grain Blue %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("grainHold", "Grain Stays (seconds, 0 = one frame)", 0.0, 0.0, 10.0, 0.0, 0.5, 3),
+    slider("gamma", "Gamma", 1.0, 0.1, 10.0, 0.3, 3.0, 2),
+    slider("glow", "Glow %", 0.0, 0.0, 500.0, 0.0, 200.0, 0),
+    slider("glowWidth", "Glow Width %", 5.0, 0.0, 100.0, 0.0, 30.0, 1),
+    slider("glowThreshold", "Glow Threshold %", 70.0, 0.0, 100.0, 0.0, 100.0, 0),
+    color("glowColor", "Glow Color", [1.0, 0.85, 0.7, 1.0]),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
 
@@ -200,7 +220,8 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     // Gate weave and flicker.
     let weave = fin(p.f("weave"), 1.5).max(0.0) as f32 * s * amount;
     let g = Gradient::new(seed ^ 0x5eed);
-    let (dx, dy) = (g.fbm(t as f32 * 2.0, 0.5, 0.0, 2.0, 0.5) * 1.6 * weave, g.fbm(t as f32 * 2.0, 7.5, 0.0, 2.0, 0.5) * 1.6 * weave);
+    let wt = t * fin(p.f("weaveRate"), 100.0).clamp(0.0, 2000.0) / 100.0;
+    let (dx, dy) = (g.fbm(wt as f32 * 2.0, 0.5, 0.0, 2.0, 0.5) * 1.6 * weave, g.fbm(wt as f32 * 2.0, 7.5, 0.0, 2.0, 0.5) * 1.6 * weave);
     // Flicker: a new level every frame, or held `flickerRate` times a second, plus a steady wave
     // and a separate wobble per colour.
     let rate = fin(p.f("flickerRate"), 0.0).clamp(0.0, 120.0);
@@ -231,16 +252,33 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     }
     if mx != 0.0 || my != 0.0 || trail != [0.0; 2] {
         let src = Padded::of(w, h, frame.pixels, Edge::Repeat);
+        // The black bar between two frames of film: what moves in past it is the next frame.
+        let gap = num("frameBorder", 0.0, 0.0, 50.0) / 100.0 * hf;
+        let at = |x: f32, y: f32| {
+            if gap <= 0.0 {
+                return src.at(x, y);
+            }
+            let y = y.rem_euclid(hf + gap);
+            if y < hf { src.at(x, y) } else { [0.0, 0.0, 0.0, 1.0] }
+        };
         // One sample every 3 px of streak, at most 12.
         let taps = ((trail[0].hypot(trail[1]) / 3.0).ceil() as usize + 1).min(12);
+        let plain = gap <= 0.0 && taps <= 1;
         par::rows(frame.pixels, w, |y0, band| {
+            if plain {
+                // The weave alone, the usual case: one sample each.
+                for (i, px) in band.iter_mut().enumerate() {
+                    *px = src.at((i % w) as f32 + 0.5 - mx, (y0 + i / w) as f32 + 0.5 - my);
+                }
+                return;
+            }
             for (i, px) in band.iter_mut().enumerate() {
                 let (x, y) = ((i % w) as f32 + 0.5 - mx, (y0 + i / w) as f32 + 0.5 - my);
-                *px = src.at(x, y);
+                *px = at(x, y);
                 if taps > 1 {
                     for k in 1..taps {
                         let u = k as f32 / (taps - 1) as f32;
-                        let q = src.at(x - trail[0] * u, y - trail[1] * u);
+                        let q = at(x - trail[0] * u, y - trail[1] * u);
                         for c in 0..4 {
                             px[c] += q[c];
                         }
@@ -275,7 +313,9 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (vr, vs) = (num("vignetteRadius", 100.0, 10.0, 400.0) / 100.0, num("vignetteSoft", 100.0, 1.0, 100.0) / 100.0);
     let (lo, hi) = (rgb("tintDarks"), rgb("tintLights"));
     let tinted = lo != [0.0; 3] || hi != [1.0; 3];
-    if fade > 0.0 || vig > 0.0 || tinted {
+    let tall = num("vignetteHeight", 100.0, 10.0, 1000.0) / 100.0;
+    let gamma = num("gamma", 1.0, 0.1, 10.0);
+    if fade > 0.0 || vig > 0.0 || tinted || gamma != 1.0 {
         let (cx, cy) = (wf / 2.0, hf / 2.0);
         let r2 = cx * cx + cy * cy;
         par::each(frame.pixels, |i, px| {
@@ -292,13 +332,16 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     c[k] = (0.08 * fade + d * (1.0 - 0.12 * fade)) * (1.0 + (warm[k] - 1.0) * fade);
                 }
             }
+            if gamma != 1.0 {
+                c = c.map(|v| majestic_core::fast::min(majestic_core::fast::max(v, 0.0).powf(1.0 / gamma), 65_504.0));
+            }
             if tinted {
                 for k in 0..3 {
                     c[k] = lo[k] + (hi[k] - lo[k]) * c[k];
                 }
             }
             if vig > 0.0 {
-                let (dx, dy) = ((i % w) as f32 + 0.5 - cx, (i / w) as f32 + 0.5 - cy);
+                let (dx, dy) = ((i % w) as f32 + 0.5 - cx, ((i / w) as f32 + 0.5 - cy) / tall);
                 // 0 at the centre, 1 at the corner (at Radius 100 %); Softness is how far in
                 // from the radius the darkening starts.
                 let e = ((dx * dx + dy * dy) / r2).sqrt() / vr;
@@ -319,15 +362,18 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let size = (hf.min(wf) * 0.12 * num("stainSize", 100.0, 5.0, 1000.0) / 100.0).max(1.0);
         let st = rgb("stainColor");
         let op = num("stainOpacity", 100.0, 0.0, 200.0) / 100.0;
+        let (st2, mix2) = (rgb("stainColor2"), num("stainMix", 0.0, 0.0, 100.0) / 100.0);
         let field = majestic_core::fill::coarse_field(w, h, majestic_core::fill::grid_step(size / 3.0), |x, y| {
-            [ns.fbm(x / size, y / size, 0.0, 4.0, 0.55), 0.0, 0.0, 0.0]
+            let other = if mix2 > 0.0 { ns.fbm(x / size + 31.7, y / size + 11.3, 0.0, 2.0, 0.5) } else { 0.0 };
+            [ns.fbm(x / size, y / size, 0.0, 4.0, 0.55), other, 0.0, 0.0]
         });
         par::each(frame.pixels, |i, px| {
             let f = field[i];
             let k = (((f[0] - (0.45 - 0.25 * stains)) * 6.0).clamp(0.0, 1.0) * 0.55 * stains * op).min(1.0);
             if k > 0.0 {
                 for c in 0..3 {
-                    px[c] *= 1.0 - k * (1.0 - st[c]);
+                    let tone = st[c] + (st2[c] - st[c]) * (0.5 + f[1] * 4.0).clamp(0.0, 1.0) * mix2;
+                    px[c] *= 1.0 - k * (1.0 - tone);
                 }
             }
         });
@@ -343,6 +389,8 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let area_c = num("scratchCenter", 50.0, -100.0, 200.0) / 100.0;
     let area_w = num("scratchArea", 100.0, 0.0, 400.0) / 100.0;
     let (scr_dark, scr_light) = (rgb("scratchColor"), rgb("scratchLight"));
+    let taper = num("scratchTaper", 0.0, 0.0, 100.0) / 100.0;
+    let light_long = num("scratchLightLength", 100.0, 1.0, 1000.0) / 100.0;
     // Each band of rows draws its own rows of every mark, in the same order.
     let mut scratches = Vec::new();
     for i in 0..n_scr {
@@ -354,7 +402,8 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let x = (area_c + (unit(id) - 0.5) * area_w) * wf + (rnd(id, fr, 4) - 0.5) * 3.0 * s;
         let width = (0.6 + unit(hash32(id ^ 5)) * 1.2) * s * widen;
         let op = scr_op * (0.4 + 0.6 * rnd(id, fr, 6));
-        let v = if light(hash32(id ^ 7)) { scr_light } else { scr_dark };
+        let bright = light(hash32(id ^ 7));
+        let v = if bright { scr_light } else { scr_dark };
         // Some scratches run only part of the frame.
         let (mut y_a, mut y_b) = if unit(hash32(id ^ 9)) < 0.3 {
             let a = unit(hash32(id ^ 10)) * hf;
@@ -362,6 +411,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         } else {
             (0.0, hf)
         };
+        let long = if bright { long * light_long } else { long };
         if long < 1.0 {
             let len = (y_b - y_a) * long;
             y_a += unit(hash32(id ^ 11)) * (y_b - y_a - len);
@@ -384,9 +434,16 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 if gaps > 0.0 && rnd(id ^ (y as f32 / (7.0 * s)) as u32, fr, 0x6a9) < gaps {
                     continue;
                 }
+                // Tapered ends: thinner and fainter over up to half the scratch at each end.
+                let end = if taper > 0.0 {
+                    let near = (y - y_a).min(y_b - 1 - y) as f32 + 0.5;
+                    (near / ((y_b - y_a) as f32 * 0.5 * taper)).min(1.0)
+                } else {
+                    1.0
+                };
                 for xx in x0..x1 {
                     let d = ((xx as f32 + 0.5) - x).abs();
-                    let k = ((width / 2.0 + 0.5 - d).clamp(0.0, 1.0)) * op;
+                    let k = ((width * end / 2.0 + 0.5 - d).clamp(0.0, 1.0)) * op * end;
                     if let Some(px) = band.get_mut((y - b0) * w + xx) {
                         paint(px, v, k);
                     }
@@ -545,6 +602,25 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             }
         });
     }
+    // Glow: light spreading out of the bright parts.
+    let glow = num("glow", 0.0, 0.0, 500.0) / 100.0 * amount;
+    if glow > 0.0 {
+        let thr = num("glowThreshold", 70.0, 0.0, 100.0) / 100.0;
+        let tint = rgb("glowColor");
+        let mut lit = Image::from_pixels(w, h, frame.pixels);
+        par::each(&mut lit.data, |_, px| {
+            let l = 0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2];
+            let k = if l > thr { (l - thr) / l.max(1e-6) } else { 0.0 };
+            *px = [px[0] * k * tint[0], px[1] * k * tint[1], px[2] * k * tint[2], 0.0];
+        });
+        let sigma = f64::from(num("glowWidth", 5.0, 0.0, 100.0) / 100.0 * wf * 0.5);
+        majestic_core::blur::boxes(&mut lit, sigma, sigma, majestic_core::blur::Past::Edge, 3);
+        par::each(frame.pixels, |i, px| {
+            for c in 0..3 {
+                px[c] += (lit.data[i][c] * glow).min(1.0) * (px[3] - px[c]).max(0.0);
+            }
+        });
+    }
     // Grain, last: fresh every frame, strongest in the mid-tones.
     let grain = pc("grain").min(1.0) * amount;
     if grain > 0.0 {
@@ -552,6 +628,10 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let chroma = num("grainColor", 0.0, 0.0, 100.0) / 100.0;
         let darks = num("grainDarks", 100.0, 0.0, 400.0) / 100.0;
         let brights = num("grainBrights", 100.0, 0.0, 400.0) / 100.0;
+        let per_color = ["grainRed", "grainGreen", "grainBlue"].map(|id| num(id, 100.0, 0.0, 400.0) / 100.0);
+        // The grain pattern's own clock: held for a while when asked.
+        let stay = fin(p.f("grainHold"), 0.0).clamp(0.0, 10.0);
+        let fr = if stay > 0.0 { (t / stay).floor() as i64 as u32 } else { fr };
         par::rows(frame.pixels, w, |y0, band| {
             for (i, px) in band.iter_mut().enumerate() {
                 let (x, y) = ((i % w) as u32, (y0 + i / w) as u32);
@@ -568,7 +648,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 let k = grain * 0.18 * (0.35 + 2.6 * l * (1.0 - l)) * (darks + (brights - darks) * l) * a;
                 let per = if chroma > 0.0 { [0x77a, 0x88b, 0x99c].map(|salt| n + (noise(salt) - n) * chroma) } else { [n; 3] };
                 for c in 0..3 {
-                    px[c] = (px[c] + k * per[c]).max(0.0);
+                    px[c] = (px[c] + k * per[c] * per_color[c]).max(0.0);
                 }
             }
         });

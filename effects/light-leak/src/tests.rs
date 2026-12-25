@@ -19,7 +19,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_LightLeak");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), (9 + 18 + 11) + 4 * (3 + 1 + 1) + 2);
+    assert_eq!(flat_len(PARAMS), (9 + 28 + 11) + 4 * (3 + 1 + 1) + 2);
 }
 
 #[test]
@@ -90,4 +90,14 @@ fn noise_boils_on_its_own_and_tiny_frames_are_fine() {
     for (w, h) in [(0, 0), (1, 1), (1, 9)] {
         run(&Image::new(w, h), &[("noiseAmp", &[100.0]), ("glow", &[100.0]), ("softness", &[5.0])], 1.0);
     }
+}
+
+#[test]
+fn each_colour_has_its_own_size_brightness_and_speed() {
+    let base = run(&grey(), &[], 1.3);
+    for id in ["size1", "size2", "size3", "bright1", "bright2", "bright3", "speed1", "speed2", "speed3"] {
+        assert_ne!(run(&grey(), &[(id, &[250.0])], 1.3), base, "{id}");
+    }
+    let noisy: [(&str, &[f64]); 1] = [("noiseAmp", &[100.0])];
+    assert_ne!(run(&grey(), &[noisy[0], ("noiseHeight", &[20.0])], 1.3), run(&grey(), &noisy, 1.3));
 }

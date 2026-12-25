@@ -30,12 +30,14 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::layers;
+
 use majestic_core::fast::sin_turns;
 use majestic_core::fill::{Composite, MODES, combine, composite};
 use majestic_core::finish::hue_sat;
 use majestic_core::noise::Gradient;
 use majestic_core::params::{
-    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, point, popup, slider,
+    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, point, popup, slider,
 };
 use majestic_core::{Error, Frame, MAX_PIXELS};
 
@@ -76,6 +78,10 @@ pub const PARAMS: &[ParamDef] = &[
     slider("saturation", "Saturation %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
     angle("hue", "Hue Shift", 0.0),
     slider("bgBrightness", "Background Brightness %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    checkbox("useColor5", "Use Color 5", false),
+    color("color5", "Color 5", [1.0, 1.0, 1.0, 1.0]),
+    angle("swing", "Perspective Swing", 0.0),
+    slider("lens", "Perspective Lens Width %", 100.0, 20.0, 300.0, 20.0, 300.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -90,12 +96,15 @@ pub const DEF: EffectDef = EffectDef {
 
 majestic_core::export_effect!(crate::DEF, crate::render);
 
-/// Colour at `t` along four evenly spaced stops.
-pub fn ramp(c: &[[f32; 4]; 4], t: f32) -> [f32; 4] {
-    let x = t.clamp(0.0, 1.0) * 3.0;
-    let i = (x as usize).min(2);
+/// Colour at `t` along two or more evenly spaced stops.
+pub fn ramp(c: &[[f32; 4]], t: f32) -> [f32; 4] {
+    let n = c.len().max(2) - 1;
+    let x = t.clamp(0.0, 1.0) * n as f32;
+    let i = (x as usize).min(n - 1);
     let f = x - i as f32;
-    [0, 1, 2, 3].map(|k| c[i][k] + (c[i + 1][k] - c[i][k]) * f)
+    let at = |i: usize| c.get(i).copied().unwrap_or([0.0; 4]);
+    let (a, b) = (at(i), at(i + 1));
+    [0, 1, 2, 3].map(|k| a[k] + (b[k] - a[k]) * f)
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
@@ -128,7 +137,9 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         p.color("color2"),
         p.color("color3"),
         p.color("color4"),
+        p.color("color5"),
     ];
+    let count = if p.b("useColor5") { 5 } else { 4 };
     let horizon = (fin(p.f("horizon"), 40.0).clamp(0.0, 100.0) / 100.0) as f32 * h as f32;
     let twist = fin(p.f("twist"), 1.0).clamp(-10.0, 10.0) as f32;
     let hf = h as f32;
@@ -153,6 +164,10 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let turned = (sat != 1.0 || hue != 0.0).then(|| hue_sat(f64::from(hue), sat));
     let graded = gain != 1.0 || lift != 0.0 || turned.is_some();
     let under = num("bgBrightness", 100.0, 0.0, 1000.0) / 100.0;
+    // Perspective's camera: turned about the upright axis, and how wide it sees.
+    let swing = (num("swing", 0.0, -1e6, 1e6) / 360.0).rem_euclid(1.0);
+    let (ssn, scs) = (sin_turns(swing), sin_turns(swing + 0.25));
+    let wide = num("lens", 100.0, 20.0, 300.0) / 100.0;
     // Phase cycles the colour position, mirrored so there is no seam.
     let cycle = |v: f32| {
         if phase == 0.0 {
@@ -181,8 +196,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let finest = size / 2f32.powf(oct - 1.0) * if style == 1 { 0.25 / far.max(1.0) } else { 1.0 }
         / freq_y.max(1.0)
         / if style == 2 { band.max(1.0) } else { 1.0 };
-    let field =
-        majestic_core::fill::coarse_field(w, h, majestic_core::fill::grid_step(finest), |x, y| {
+    // The pixel at (x, y); `done` is its cloud value when already worked out.
+    let shade = |x: f32, y: f32, done: Option<f32>, spots: Option<[f32; 3]>| {
             // Rotate turns the whole picture about Center.
             let (x, y) = if roll == 0.0 {
                 (x, y)
@@ -192,15 +207,17 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             // The noise colour at cloud coordinates (`u`, `v`).
             let mottled = |u: f32, v: f32, mut col: [f32; 4]| {
                 if color_noise > 0.0 {
-                    for (c, k) in col.iter_mut().take(3).zip([0.0, 1.0, 2.0]) {
-                        *c = (*c + color_noise * g.fbm(u + 13.1 * k, v - 8.7 * k, z + 21.0, 2.0, 0.5)).max(0.0);
+                    let n = spots.unwrap_or_else(|| [0.0, 1.0, 2.0].map(|k| g.fbm(u + 13.1 * k, v - 8.7 * k, z + 21.0, 2.0, 0.5)));
+                    for (c, n) in col.iter_mut().take(3).zip(n) {
+                        *c = (*c + color_noise * n).max(0.0);
                     }
                 }
                 col
             };
+            let value = |u: f32, v: f32| done.unwrap_or_else(|| cloud(u, v, z));
             let flat = |u: f32, v: f32| {
                 let (u, v) = (u + drift, v * freq_y + drift_y);
-                mottled(u, v, ramp(&cols, cycle(cloud(u, v, z))))
+                mottled(u, v, ramp(&cols[..count], cycle(value(u, v))))
             };
             let (u, v) = ((x - cx) / size, (y - cy) / size);
             grade(match style {
@@ -209,17 +226,23 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         cols[0]
                     } else {
                         let d = ((horizon - y) / hf).max(1e-3);
-                        let (pu, pv) = ((x - cx) / size / d * 0.3 * far + drift, 1.0 / d * 0.6 * far * freq_y + drift_y);
+                        let (mut pu, mut pv) = ((x - cx) / size / d * 0.3 * far * wide, 1.0 / d * 0.6 * far);
+                        if swing != 0.0 {
+                            (pu, pv) = (pu * scs + pv * ssn, pv * scs - pu * ssn);
+                        }
+                        let (pu, pv) = (pu + drift, pv * freq_y + drift_y);
                         let fog = (1.0 - d * 6.0).clamp(0.0, 1.0);
-                        let col = mottled(pu, pv, ramp(&cols, cycle(cloud(pu, pv, z))));
+                        let col = mottled(pu, pv, ramp(&cols[..count], cycle(value(pu, pv))));
                         [0, 1, 2, 3].map(|k| col[k] + (cols[0][k] - col[k]) * fog)
                     }
                 }
                 2 => {
                     let (u, v) = (u + drift, v * freq_y + drift_y);
-                    let a = g.fbm(u, v, z + 7.0, oct.min(4.0), rough);
-                    let b = g.fbm(u + 3.3, v - 1.7, z + 9.0, oct.min(4.0), rough);
-                    let val = cloud(u + 1.5 * a, v + 1.5 * b, z);
+                    let val = done.unwrap_or_else(|| {
+                        let a = g.fbm(u, v, z + 7.0, oct.min(4.0), rough);
+                        let b = g.fbm(u + 3.3, v - 1.7, z + 9.0, oct.min(4.0), rough);
+                        cloud(u + 1.5 * a, v + 1.5 * b, z)
+                    });
                     let sp = rgb_freq.map(|(f, o)| 0.5 + 0.5 * sin_turns(val * f + o + phase + 0.25));
                     mottled(u, v, [sp[0], sp[1], sp[2], 1.0])
                 }
@@ -233,7 +256,82 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 }
                 _ => flat(u, v),
             })
+    };
+    let step = majestic_core::fill::grid_step(finest);
+    // Detail down to the pixels: the clouds are built row by row or octave by octave (`layers`).
+    // A turned Perspective has no regular grid to use.
+    let field = if step == 1 && !(style == 1 && (roll != 0.0 || swing != 0.0)) {
+        // Past the frame by `margin`: the coarse grids of a warped layer read from there.
+        let margin = 8;
+        let (bw, bh) = (w + margin, h + margin);
+        // Cloud coordinates of pixel (x, y) (Perspective: see below).
+        let at = |x: usize, y: usize| {
+            let (mut x, mut y) = (x as f32 + 0.5, y as f32 + 0.5);
+            if roll != 0.0 {
+                (x, y) = (cx + (x - cx) * rcs + (y - cy) * rsn, cy + (y - cy) * rcs - (x - cx) * rsn);
+            }
+            if style == 3 {
+                let (dx, dy) = (x - cx, y - cy);
+                let r = (dx * dx + dy * dy).sqrt() / (diag * 0.5);
+                let turn = twist * (1.0 - r.max(inner).min(1.0)).powi(2) + spin;
+                let (sn, cs) = (sin_turns(turn), sin_turns(turn + 0.25));
+                (x, y) = (cx + dx * cs - dy * sn, cy + dx * sn + dy * cs);
+            }
+            ((x - cx) / size + drift, (y - cy) / size * freq_y + drift_y)
+        };
+        // Size in pixels of the first octave's cells, smaller where the coordinates are bent.
+        let stretch = match style {
+            2 => 3.0,
+            3 => 1.0 + twist.abs(),
+            _ => 1.0,
+        };
+        let lattice = size / freq_y.max(1.0) / stretch;
+        let amp = layers::weights(oct, rough);
+        let noise = if style == 1 {
+            let line = |y: usize| {
+                let y = y as f32 + 0.5;
+                let d = ((horizon - y) / hf).max(1e-3);
+                let x0 = (0.5 - cx) / size / d * 0.3 * far * wide + drift;
+                (y < horizon).then(|| (f64::from(x0), f64::from(0.3 * far * wide / size / d), f64::from(1.0 / d * 0.6 * far * freq_y + drift_y)))
+            };
+            layers::rows(&g, w, h, line, z, oct, rough)
+        } else if style == 0 && roll == 0.0 {
+            let line = |y: usize| {
+                let (u, v) = at(0, y);
+                Some((f64::from(u), f64::from(1.0 / size), f64::from(v)))
+            };
+            layers::rows(&g, w, h, line, z, oct, rough)
+        } else if style == 2 {
+            // The two warp layers have at most four octaves.
+            let low = layers::weights(oct.min(4.0), rough);
+            let bend = |ox: f32, oy: f32, oz: f32| {
+                layers::layered(bw, bh, &low, [size / freq_y.max(1.0), size], at, |(u, v), o| layers::octave(&g, u + ox, v + oy, z + oz, o))
+            };
+            let (a, b) = (bend(0.0, 0.0, 7.0), bend(3.3, -1.7, 9.0));
+            let point = |x: usize, y: usize| {
+                let (u, v) = at(x, y);
+                let get = |f: &[f32]| f.get(y * bw + x).copied().unwrap_or(0.0);
+                (u + 1.5 * get(&a), v + 1.5 * get(&b))
+            };
+            layers::layered(w, h, &amp, [lattice, size], point, |(u, v), o| layers::octave(&g, u, v, z, o))
+        } else {
+            layers::layered(w, h, &amp, [lattice, size], at, |(u, v), o| layers::octave(&g, u, v, z, o))
+        };
+        // Color Noise is smooth (two octaves): from a coarse grid too.
+        let two = layers::weights(2.0, 0.5);
+        let spots = (color_noise > 0.0 && style != 1).then(|| {
+            [0.0f32, 1.0, 2.0].map(|k| {
+                layers::layered(w, h, &two, [size / freq_y.max(1.0), size], at, |(u, v), o| layers::octave(&g, u + 13.1 * k, v - 8.7 * k, z + 21.0, o))
+            })
         });
+        majestic_core::par::map(w * h, |i| {
+            let value = (0.5 + noise.get(i).copied().unwrap_or(0.0) * 0.8).clamp(0.0, 1.0);
+            let spot = spots.as_ref().map(|s| [0, 1, 2].map(|c: usize| s.get(c).and_then(|f| f.get(i)).copied().unwrap_or(0.0)));
+            shade((i % w) as f32 + 0.5, (i / w) as f32 + 0.5, Some(value), spot)
+        })
+    } else {
+        majestic_core::fill::coarse_field(w, h, step, |x, y| shade(x, y, None, None))
+    };
     if mode < 5 && under == 1.0 {
         let mode = Composite::from_index(mode);
         majestic_core::par::each(frame.pixels, |i, px| *px = composite(*px, field[i], mode, opacity));

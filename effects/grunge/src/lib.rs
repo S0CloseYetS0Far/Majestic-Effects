@@ -28,7 +28,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use majestic_core::noise::{Gradient, hash2, hash32, unit};
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, color, popup, slider};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, popup, slider};
 use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const PARAMS: &[ParamDef] = &[
@@ -52,7 +52,20 @@ pub const PARAMS: &[ParamDef] = &[
     slider("blinkSpeed", "Blink Speed (per s)", 6.0, 0.0, 120.0, 0.0, 30.0, 1),
     slider("shake", "Shake", 0.0, 0.0, 1000.0, 0.0, 60.0, 1),
     slider("shakeRate", "Shake Rate (per s)", 24.0, 0.0, 120.0, 0.0, 60.0, 1),
-    popup("combine", "Combine", &["Multiply", "Screen", "Add", "Overlay", "Normal", "Dirt Only"], 0),
+    popup(
+        "combine",
+        "Combine",
+        &["Multiply", "Screen", "Add", "Overlay", "Normal", "Dirt Only", "Difference", "Subtract", "Hard Light", "Soft Light", "Color Dodge", "Color Burn", "Darken", "Lighten", "Exclusion", "Linear Burn", "Linear Light"],
+        0,
+    ),
+    angle("embossAngle", "Emboss Light Angle", 135.0),
+    slider("background", "Background Brightness %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("edgeWidth", "Edge Width %", 100.0, 0.0, 800.0, 0.0, 400.0, 0),
+    checkbox("invertEdges", "Invert Edges", false),
+    slider("stainOpacity", "Stain Opacity %", 100.0, 0.0, 300.0, 0.0, 200.0, 0),
+    slider("shakeX", "Shake Across %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("shakeY", "Shake Down %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("blinkTogether", "Blink Together %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -66,6 +79,25 @@ pub const DEF: EffectDef = EffectDef {
 };
 
 majestic_core::export_effect!(crate::DEF, crate::render);
+
+/// The later *Combine* modes: picture `u` with dirt colour `d`, both straight.
+fn blend(mode: usize, u: f32, d: f32) -> f32 {
+    let hard = |u: f32, d: f32| if d < 0.5 { 2.0 * u * d } else { 1.0 - 2.0 * (1.0 - u) * (1.0 - d) };
+    let o = match mode {
+        6 => (u - d).abs(),
+        7 => u - d,
+        8 => hard(u, d),
+        9 => u * u * (1.0 - 2.0 * d) + 2.0 * u * d,
+        10 => u / (1.0 - d).max(1e-3),
+        11 => 1.0 - (1.0 - u) / d.max(1e-3),
+        12 => u.min(d),
+        13 => u.max(d),
+        14 => u + d - 2.0 * u * d,
+        15 => u + d - 1.0,
+        _ => u + 2.0 * d - 1.0,
+    };
+    o.clamp(0.0, 1.0)
+}
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
@@ -94,6 +126,9 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let num = |id: &str, fb: f64, lo: f64, hi: f64| fin(p.f(id), fb).clamp(lo, hi) as f32;
     let speck_size = (num("speckleSize", 1.0, 1.0, 100.0) * s).max(1.0);
     let scr_op = num("scratchOpacity", 100.0, 0.0, 300.0) / 100.0;
+    let edge_w = 0.12 * num("edgeWidth", 100.0, 0.0, 800.0) / 100.0;
+    let invert_edges = p.b("invertEdges");
+    let stain_op = num("stainOpacity", 100.0, 0.0, 300.0) / 100.0;
     let mut k = vec![0.0f32; w * h];
     // One-pixel specks go in with the stains; bigger ones are added after.
     let small = if speck_size > 1.0 { 0.0 } else { speck * 0.01 };
@@ -102,8 +137,10 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let st = stain.get(i).copied().unwrap_or([0.0; 4]);
         let sp = if unit(hash2(i as u32, 0x5b, seed)) < small { 0.8 } else { 0.0 };
         let ex = (x.min(wf - x) / wf).min(y.min(hf - y) / hf);
-        let edge = ((0.12 - ex) / 0.12).clamp(0.0, 1.0) * edges * (0.6 + 0.6 * st[1]).min(1.0);
-        *o = st[0] * 0.8 + sp + edge;
+        let near = if edge_w > 0.0 { ((edge_w - ex) / edge_w).clamp(0.0, 1.0) } else { 0.0 };
+        // Inverted, the dirt gathers in the middle and leaves the edges clean.
+        let edge = if invert_edges { 1.0 - near } else { near } * edges * (0.6 + 0.6 * st[1]).min(1.0);
+        *o = st[0] * 0.8 * stain_op + sp + edge;
     });
     if speck_size > 1.0 && speck > 0.0 {
         majestic_core::par::each(&mut k, |i, o| {
@@ -166,19 +203,46 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let mut amount = amount;
     if blink > 0.0 {
         let n = (fin(time, 0.0) * fin(p.f("blinkSpeed"), 6.0).clamp(0.0, 120.0)).floor() as i64 as u32;
-        amount *= 1.0 - blink * unit(hash2(n, 0xb11c, seed));
+        let together = num("blinkTogether", 100.0, 0.0, 100.0) / 100.0;
+        let all = unit(hash2(n, 0xb11c, seed));
+        if together >= 1.0 {
+            amount *= 1.0 - blink * all;
+        } else {
+            // Each patch of the stain size also blinks on its own.
+            let cell = scale.max(8.0);
+            majestic_core::par::each(&mut k, |i, o| {
+                let (x, y) = (((i % w) as f32 / cell) as u32, ((i / w) as f32 / cell) as u32);
+                let own = unit(hash2(hash2(x, y, seed), n, 0xb11d));
+                *o *= 1.0 - blink * (own + (all - own) * together);
+            });
+        }
     }
     let shake = num("shake", 0.0, 0.0, 1000.0) * s;
     let (mut mx, mut my) = (0usize, 0usize);
     if shake > 0.0 {
         let n = (fin(time, 0.0) * fin(p.f("shakeRate"), 24.0).clamp(0.0, 120.0)).floor() as i64 as u32;
         let at = |salt: u32, size: usize| (((unit(hash2(n, salt, seed)) - 0.5) * 2.0 * shake).round() as i64).rem_euclid(size as i64) as usize;
-        (mx, my) = (at(0x51, w), at(0x52, h));
+        let part = |id: &str| num(id, 100.0, 0.0, 1000.0) / 100.0;
+        let scaled = |v: usize, size: usize, k: f32| {
+            let v = if v > size / 2 { v as f32 - size as f32 } else { v as f32 };
+            ((v * k).round() as i64).rem_euclid(size as i64) as usize
+        };
+        (mx, my) = (scaled(at(0x51, w), w, part("shakeX")), scaled(at(0x52, h), h, part("shakeY")));
     }
     let emboss = num("emboss", 0.0, 0.0, 400.0) / 100.0;
     let dirt2 = p.color("dirt2");
     let second = num("dirt2Amount", 0.0, 0.0, 100.0) / 100.0;
     let combine = p.e("combine");
+    let back = num("background", 100.0, 0.0, 400.0) / 100.0;
+    let lamp = num("embossAngle", 135.0, -1e6, 1e6).to_radians();
+    let (lx, ly) = ((lamp.cos() * 2.828).round() as isize, (-lamp.sin() * 2.828).round() as isize);
+    if back != 1.0 {
+        majestic_core::par::each(frame.pixels, |_, px| {
+            for v in px.iter_mut().take(3) {
+                *v *= back;
+            }
+        });
+    }
     if combine == 0 && second == 0.0 && emboss == 0.0 && mx == 0 && my == 0 {
         majestic_core::par::each(frame.pixels, |i, px| {
             let t = (k[i] * amount).clamp(0.0, 1.0);
@@ -204,7 +268,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             }
         }
         // Raised bumps lit from the top left.
-        let light = if emboss > 0.0 { (dirt_at(x, y) - dirt_at(x.saturating_sub(2), y.saturating_sub(2))) * emboss * amount } else { 0.0 };
+        let light = if emboss > 0.0 { (dirt_at(x, y) - dirt_at(x.saturating_add_signed(lx).min(w - 1), y.saturating_add_signed(ly).min(h - 1))) * emboss * amount } else { 0.0 };
         let a = px[3];
         for c in 0..3 {
             let (v, d) = (px[c], col[c]);
@@ -218,6 +282,10 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 }
                 4 => v + (d * a - v) * t,
                 5 => (1.0 - t + t * d) * a,
+                6.. => {
+                    let u = if a > 1e-6 { v / a } else { 0.0 };
+                    v + (blend(combine, u, d) * a - v) * t
+                }
                 // Multiply by a mix of white and the dirt colour (premultiplied stays valid).
                 _ => v * (1.0 - t + t * d),
             };

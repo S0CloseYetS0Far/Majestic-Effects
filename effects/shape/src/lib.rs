@@ -36,7 +36,7 @@ pub const PARAMS: &[ParamDef] = &[
     slider("inner", "Inner Radius %", 45.0, 1.0, 99.0, 5.0, 95.0, 0),
     slider("roundness", "Roundness", 0.0, 0.0, 5000.0, 0.0, 200.0, 1),
     slider("feather", "Feather", 1.0, 0.0, 1000.0, 0.0, 100.0, 1),
-    color("fill", "Fill Color", [1.0, 0.8, 0.2, 1.0]),
+    color("fill", "Fill Color", [1.0, 1.0, 1.0, 1.0]),
     slider("fillOpacity", "Fill Opacity %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("stroke", "Stroke Width", 0.0, 0.0, 1000.0, 0.0, 50.0, 1),
     color("strokeColor", "Stroke Color", [1.0, 1.0, 1.0, 1.0]),
@@ -45,6 +45,7 @@ pub const PARAMS: &[ParamDef] = &[
     slider("circle", "Round Toward Circle %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
     color("background", "Background Color", [0.0, 0.0, 0.0, 1.0]),
     slider("backgroundOpacity", "Background Opacity %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    angle("innerRotation", "Rotate Before Stretch", 0.0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -138,8 +139,12 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let round_to = (fin(p.f("circle"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
     let bc = p.color("background");
     let ba = (fin(p.f("backgroundOpacity"), 0.0).clamp(0.0, 100.0) / 100.0) as f32 * bc[3];
-    // None of swirl, rounding, background or blend modes: the short loop.
-    if swirl == 0.0 && round_to == 0.0 && ba == 0.0 && mode < 3 {
+    // Turns the shape inside its stretched box (in units of the half sizes).
+    let turn = (fin(p.f("innerRotation"), 0.0) % 360.0) as f32;
+    let (tsn, tcs) = turn.to_radians().sin_cos();
+    let (bw, bh) = (hw.max(1e-3), hh.max(1e-3));
+    // None of swirl, rounding, turning, background or blend modes: the short loop.
+    if swirl == 0.0 && turn == 0.0 && round_to == 0.0 && ba == 0.0 && mode < 3 {
         majestic_core::par::rows(frame.pixels, w, |y0, band| {
             for (i, px) in band.iter_mut().enumerate() {
                 let (dx, dy) = ((i % w) as f32 + 0.5 - cx, (y0 + i / w) as f32 + 0.5 - cy);
@@ -176,6 +181,10 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             if swirl != 0.0 {
                 let (s, c) = (swirl * q[0].hypot(q[1]) / hw.max(hh).max(1e-3)).sin_cos();
                 q = [q[0] * c + q[1] * s, q[1] * c - q[0] * s];
+            }
+            if turn != 0.0 {
+                let (u, v) = (q[0] / bw, q[1] / bh);
+                q = [(u * tcs + v * tsn) * bw, (v * tcs - u * tsn) * bh];
             }
             let mut d = sdf(kind, q, hw, hh, sides, inner, round);
             if round_to > 0.0 {

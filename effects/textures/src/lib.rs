@@ -42,6 +42,8 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::layers;
+
 use majestic_core::fast::{atan2_turns, sin_turns};
 use majestic_core::fill::{Composite, MODES, combine, composite};
 use majestic_core::finish::hue_sat;
@@ -88,6 +90,12 @@ pub const PARAMS: &[ParamDef] = &[
     slider("glow", "Glow %", 0.0, 0.0, 1000.0, 0.0, 300.0, 0),
     slider("glowWidth", "Glow Width", 30.0, 1.0, 1000.0, 2.0, 200.0, 0),
     slider("bgBrightness", "Background Brightness %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    checkbox("useMiddle2", "Use Middle Color 2", false),
+    color("middle2", "Middle Color 2", [0.5, 0.5, 0.5, 1.0]),
+    checkbox("useMiddle3", "Use Middle Color 3", false),
+    color("middle3", "Middle Color 3", [0.8, 0.8, 0.8, 1.0]),
+    slider("moireX", "Moire Ring Offset X", 0.0, -100.0, 100.0, -3.0, 3.0, 2),
+    slider("moireY", "Moire Ring Offset Y", 0.0, -100.0, 100.0, -3.0, 3.0, 2),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -144,12 +152,14 @@ pub struct Look {
     pub soft: f32,
     /// Rings, arms, bands, stripes or paint levels (Folded: fold strength).
     pub bands: f32,
+    /// Moire: the second set of rings, moved by this much more.
+    pub rings: [f32; 2],
     /// Noise Emboss: the direction the slope is taken, away from the light.
     pub light: [f32; 2],
 }
 
 impl Look {
-    pub const PLAIN: Look = Look { thick: 1.0, soft: 1.0, bands: 1.0, light: [1.0, 1.0] };
+    pub const PLAIN: Look = Look { thick: 1.0, soft: 1.0, bands: 1.0, rings: [0.0, 0.0], light: [1.0, 1.0] };
 
     /// Thickness and Softness for the patterns without edges of their own.
     fn tone(&self, k: usize, t: f32) -> f32 {
@@ -182,7 +192,7 @@ pub fn value_raw(k: usize, u: f32, v: f32, z: f32, oct: f32, g: &Gradient, seed:
         1 => {
             let off = 0.4 + 0.2 * sin_turns(z * 0.1);
             let r1 = (u * u + v * v).sqrt();
-            let r2 = ((u - off).powi(2) + (v - off * 0.5).powi(2)).sqrt();
+            let r2 = ((u - off - look.rings[0]).powi(2) + (v - off * 0.5 - look.rings[1]).powi(2)).sqrt();
             0.5 + 0.25 * (sin_turns(r1 * 4.0 * b) + sin_turns(r2 * 4.0 * b))
         }
         2 => {
@@ -240,16 +250,7 @@ pub fn value_raw(k: usize, u: f32, v: f32, z: f32, oct: f32, g: &Gradient, seed:
             let n = 0.5 + 0.5 * fbm(u + a, v - a, z + 3.1);
             if raw { n } else { (n * 6.0 * b).floor() / (6.0 * b - 1.0).max(1.0) }
         }
-        13 => {
-            // Metaballs wandering on Lissajous paths, their field cut into repeating bands.
-            let mut f = 0.0;
-            for i in 0..6 {
-                let k = i as f32;
-                let (bx, by) = (1.5 * sin_turns(z * 0.07 * (1.0 + k * 0.3) + k * 0.17), 1.2 * sin_turns(z * 0.05 * (1.0 + k * 0.21) + k * 0.31 + 0.25));
-                f += 0.25 / ((u - bx).powi(2) + (v - by).powi(2) + 0.02);
-            }
-            (f * 0.25 * b).rem_euclid(1.0)
-        }
+        13 => blob_value(&blobs(z), u, v, b),
         _ => {
             // Stripes bent by noise, flowing.
             let x = u * 0.8 * b + fbm(u * 0.5, v * 0.5, z) * 1.5 - (z * 0.3).rem_euclid(1.0);
@@ -258,6 +259,17 @@ pub fn value_raw(k: usize, u: f32, v: f32, z: f32, oct: f32, g: &Gradient, seed:
         }
     };
     val.clamp(0.0, 1.0)
+}
+
+/// Where the six metaballs of Psyko Blobs are at evolution `z` (Lissajous paths).
+fn blobs(z: f32) -> [(f32, f32); 6] {
+    [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0].map(|k| (1.5 * sin_turns(z * 0.07 * (1.0 + k * 0.3) + k * 0.17), 1.2 * sin_turns(z * 0.05 * (1.0 + k * 0.21) + k * 0.31 + 0.25)))
+}
+
+/// The metaballs' field cut into repeating bands.
+fn blob_value(at: &[(f32, f32); 6], u: f32, v: f32, bands: f32) -> f32 {
+    let f: f32 = at.iter().map(|&(bx, by)| 0.25 / ((u - bx).powi(2) + (v - by).powi(2) + 0.02)).sum();
+    (f * 0.25 * bands).rem_euclid(1.0)
 }
 
 /// Mirrors `t` back into 0–1 (the identity inside it).
@@ -310,6 +322,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         thick: num("thickness", 100.0, 0.0, 400.0) / 100.0,
         soft: num("softness", 100.0, 1.0, 1000.0) / 100.0,
         bands: num("bands", 100.0, 1.0, 1000.0) / 100.0,
+        rings: [num("moireX", 0.0, -100.0, 100.0), num("moireY", 0.0, -100.0, 100.0)],
         // Away from the light: (1, 1) at 315°.
         light: [-sin_turns(light_turn) * std::f32::consts::SQRT_2, sin_turns(light_turn + 0.25) * std::f32::consts::SQRT_2],
     };
@@ -318,18 +331,115 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let finest = size / 2f32.powf(oct - 1.0) / freq_y.max(1.0) / look.bands.max(1.0);
     let step = if matches!(kind, 0 | 9 | 10 | 11 | 12 | 14) && look.soft >= 1.0 { majestic_core::fill::grid_step(finest) } else { 1 };
     let banded = kind == 12 || kind == 14;
-    // The value on the grid; Noise Paint is cut into its bands only after interpolation, so the
-    // band edges stay sharp.
-    let field = majestic_core::fill::coarse_field(w, h, step, |x, y| {
+    // Warp is smooth (two octaves): worked out on a coarse grid that reaches past the frame.
+    let (wstep, margin) = (majestic_core::fill::grid_step(size / freq_y.max(1.0) / 2.0), 8);
+    let bend = (warp > 0.0).then(|| {
+        let (gw, gh) = ((w + margin) / wstep + 2, (h + margin) / wstep + 2);
+        let grid: Vec<[f32; 2]> = majestic_core::par::map(gw * gh, |i| {
+            let (x, y) = (((i % gw) * wstep) as f32 + 0.5, ((i / gw) * wstep) as f32 + 0.5);
+            let (dx, dy) = ((x - cx) / size, (y - cy) / size);
+            let (u, v) = (dx * cs + dy * sn + shift[0], (dy * cs - dx * sn) * freq_y + shift[1]);
+            [g.fbm(u + 11.3, v, z, 2.0, 0.5) * warp, g.fbm(u, v + 7.9, z, 2.0, 0.5) * warp]
+        });
+        (grid, gw)
+    });
+    // Texture coordinates of buffer point (x, y).
+    let uv = |x: f32, y: f32| {
         let (dx, dy) = ((x - cx) / size, (y - cy) / size);
         let (mut u, mut v) = (dx * cs + dy * sn + shift[0], (dy * cs - dx * sn) * freq_y + shift[1]);
-        if warp > 0.0 {
-            let (a, b) = (g.fbm(u + 11.3, v, z, 2.0, 0.5), g.fbm(u, v + 7.9, z, 2.0, 0.5));
-            u += a * warp;
-            v += b * warp;
+        if let Some((grid, gw)) = &bend {
+            let (fx, fy) = ((x - 0.5) / wstep as f32, (y - 0.5) / wstep as f32);
+            let (x0, y0) = (fx as usize, fy as usize);
+            let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+            let at = |a: usize, b: usize| grid.get(b * gw + a).copied().unwrap_or([0.0; 2]);
+            let (p, q, r, t) = (at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1));
+            let mix = |c: usize| (p[c] * (1.0 - tx) + q[c] * tx) * (1.0 - ty) + (r[c] * (1.0 - tx) + t[c] * tx) * ty;
+            u += mix(0);
+            v += mix(1);
         }
-        [value_raw(kind, u, v, z, oct, &g, seed, banded, &look), 0.0, 0.0, 0.0]
-    });
+        (u, v)
+    };
+    // Noise textures with detail down to the pixels: built octave by octave (see `layers`).
+    let field = if step == 1 && matches!(kind, 7 | 9..=12 | 14) {
+        let b = look.bands;
+        // Past the frame by `margin`: the coarse grids of a second layer read from there.
+        let (bw, bh) = (w + margin, h + margin);
+        let straight = warp == 0.0 && sn == 0.0 && cs == 1.0;
+        let lattice = size / freq_y.max(1.0) / (1.0 + warp);
+        // fbm(u·k + ox, v·k + oy, z) at every pixel.
+        let noise = |k: f32, [ox, oy]: [f32; 2], rough: f32| {
+            if straight {
+                let x0 = f64::from(((0.5 - cx) / size + shift[0]) * k + ox);
+                let row = |y: usize| f64::from(((y as f32 + 0.5 - cy) / size * freq_y + shift[1]) * k + oy);
+                layers::rows(&g, bw, bh, |y| Some((x0, f64::from(k / size), row(y))), z, oct, rough)
+            } else {
+                let amp = layers::weights(oct, rough);
+                let point = |x: usize, y: usize| uv(x as f32 + 0.5, y as f32 + 0.5);
+                layers::layered(bw, bh, &amp, [lattice / k, size / k], point, |(u, v), o| layers::octave(&g, u * k + ox, v * k + oy, z, o))
+            }
+        };
+        // The second, bent layer: fbm at coordinates pushed by `bent` (stretch: how much finer
+        // the bending makes it on screen).
+        let second = |stretch: f32, dz: f32, bent: &(dyn Fn(usize, f32, f32) -> (f32, f32) + Sync)| {
+            let amp = layers::weights(oct, 0.5);
+            let point = |x: usize, y: usize| {
+                let (u, v) = uv(x as f32 + 0.5, y as f32 + 0.5);
+                bent(y * bw + x, u, v)
+            };
+            layers::layered(w, h, &amp, [lattice / stretch, size], point, |(u, v), o| layers::octave(&g, u, v, z + dz, o))
+        };
+        let get = |f: &[f32], i: usize| 1.6 * f.get(i).copied().unwrap_or(0.0);
+        // Each pixel's value from its coordinates, its index and its index in the wider fields.
+        let paint = |value: &(dyn Fn(f32, f32, usize, usize) -> f32 + Sync)| {
+            majestic_core::par::map(w * h, |i| {
+                let (x, y) = (i % w, i / w);
+                let (u, v) = uv(x as f32 + 0.5, y as f32 + 0.5);
+                [value(u, v, i, y * bw + x).clamp(0.0, 1.0), 0.0, 0.0, 0.0]
+            })
+        };
+        match kind {
+            7 => {
+                let n = noise(6.0, [0.0, 0.0], 0.6);
+                paint(&|_, _, _, j| (1.0 - n.get(j).map_or(0.0, |n| n.abs()) * 2.5).clamp(0.0, 1.0).powi(3))
+            }
+            9 => {
+                let (a, c) = (noise(1.0, [0.0, 0.0], 0.5), noise(1.0, [5.2, 1.3], 0.5));
+                let n = second(1.0 + b, 0.0, &|j, u, v| (u + 2.0 * b * get(&a, j), v + 2.0 * b * get(&c, j)));
+                paint(&|_, _, i, _| 0.5 + 0.5 * get(&n, i))
+            }
+            10 => {
+                let n = noise(0.5, [0.0, 0.0], 0.5);
+                paint(&|u, _, _, j| 0.5 + 0.5 * sin_turns((u * 1.5 + get(&n, j) * 1.5) * b - z))
+            }
+            11 => {
+                let (ex, ey) = (0.02 * look.light[0], 0.02 * look.light[1]);
+                let (p, m) = (noise(1.0, [ex, ey], 0.5), noise(1.0, [-ex, -ey], 0.5));
+                paint(&|_, _, _, j| 0.5 + (get(&p, j) - get(&m, j)) * 8.0)
+            }
+            12 => {
+                let a = noise(0.7, [0.0, 0.0], 0.5);
+                let n = second(3.0, 3.1, &|j, u, v| (u + get(&a, j), v - get(&a, j)));
+                paint(&|_, _, i, _| 0.5 + 0.5 * get(&n, i))
+            }
+            _ => {
+                let n = noise(0.5, [0.0, 0.0], 0.5);
+                paint(&|u, _, _, j| (u * 0.8 * b + get(&n, j) * 1.5 - (z * 0.3).rem_euclid(1.0)) / 64.0 + 0.5)
+            }
+        }
+    } else {
+        // The value on the grid; Noise Paint is cut into its bands only after interpolation, so
+        // the band edges stay sharp.
+        let balls = blobs(z);
+        majestic_core::fill::coarse_field(w, h, step, |x, y| {
+            let (u, v) = uv(x, y);
+            let val = if kind == 13 {
+                blob_value(&balls, u, v, look.bands).clamp(0.0, 1.0)
+            } else {
+                value_raw(kind, u, v, z, oct, &g, seed, banded, &look)
+            };
+            [val, 0.0, 0.0, 0.0]
+        })
+    };
     let levels = 6.0 * look.bands;
     let tone_of = |raw: f32| {
         let t = match kind {
@@ -353,12 +463,25 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let graded = gain != 1.0 || lift != 0.0 || turned.is_some();
     let (lo, hi) = (p.color("low"), p.color("high"));
     let mid = p.b("useMiddle").then(|| p.color("middle"));
+    // More than one middle colour: all the stops, evenly spaced.
+    let mut stops = Vec::new();
+    if p.b("useMiddle2") || p.b("useMiddle3") {
+        stops.push(lo);
+        stops.extend(mid);
+        stops.extend([("useMiddle2", "middle2"), ("useMiddle3", "middle3")].iter().filter(|m| p.b(m.0)).map(|m| p.color(m.1)));
+        stops.push(hi);
+    }
     let ramp = |t: f32| -> [f32; 4] {
         if colorful {
             let sp = spectrum(t);
             return [sp[0], sp[1], sp[2], 1.0];
         }
         let (a, b, f) = match mid {
+            _ if stops.len() > 2 => {
+                let x = t.clamp(0.0, 1.0) * (stops.len() - 1) as f32;
+                let i = (x as usize).min(stops.len() - 2);
+                (stops.get(i).copied().unwrap_or(lo), stops.get(i + 1).copied().unwrap_or(hi), x - i as f32)
+            }
             Some(m) if t < 0.5 => (lo, m, t * 2.0),
             Some(m) => (m, hi, t * 2.0 - 1.0),
             None => (lo, hi, t),
@@ -371,7 +494,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         glow_of(&tones, w, h, f64::from(num("glowWidth", 30.0, 1.0, 1000.0)) * s)
     });
     // The plain two-colour texture, with nothing new switched on.
-    let plain = !cycled && !graded && !colorful && mid.is_none() && halo.is_none() && !banded && mode < 5 && under == 1.0;
+    let plain = !cycled && !graded && !colorful && mid.is_none() && stops.is_empty() && halo.is_none() && !banded && mode < 5 && under == 1.0;
     if plain && look.thick == 1.0 && look.soft == 1.0 {
         let mode = Composite::from_index(mode);
         majestic_core::par::each(frame.pixels, |i, px| {

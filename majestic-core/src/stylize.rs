@@ -230,26 +230,6 @@ pub fn smear<const N: usize>(img: &[[f32; N]], w: usize, h: usize, dir: &[[f32; 
     out
 }
 
-#[cfg(test)]
-mod stroke_tests {
-    use super::*;
-
-    #[test]
-    fn strokes_follow_a_vertical_edge() {
-        // Left half dark, right half bright: the edge runs up and down, so the tangent is
-        // vertical.
-        let (w, h) = (20usize, 20usize);
-        let l: Vec<f32> = (0..w * h).map(|i| if i % w < 10 { 0.0 } else { 1.0 }).collect();
-        let d = orientation(&l, w, h, 2);
-        let t = d[10 * w + 10];
-        assert!(t[1].abs() > 0.99, "{t:?}");
-        // Smearing along vertical lines keeps the edge sharp.
-        let img: Vec<[f32; 1]> = l.iter().map(|v| [*v]).collect();
-        let s = smear(&img, w, h, &d, 4.0, 4);
-        assert!(s[10 * w + 5][0] < 0.01 && s[10 * w + 15][0] > 0.99);
-    }
-}
-
 /// `img` (`w × h`) halved each way by 2 × 2 averages (odd edges repeat): `(small, sw, sh)`.
 pub fn halve<const N: usize>(img: &[[f32; N]], w: usize, h: usize) -> (Vec<[f32; N]>, usize, usize) {
     let (sw, sh) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
@@ -291,4 +271,24 @@ pub fn double<const N: usize>(small: &[[f32; N]], sw: usize, sh: usize, w: usize
         }
     });
     out
+}
+
+#[cfg(test)]
+mod stroke_tests {
+    use super::*;
+
+    #[test]
+    fn strokes_follow_a_vertical_edge() {
+        // Left half dark, right half bright: the edge runs up and down, so the tangent is
+        // vertical.
+        let (w, h) = (20usize, 20usize);
+        let l: Vec<f32> = (0..w * h).map(|i| if i % w < 10 { 0.0 } else { 1.0 }).collect();
+        let d = orientation(&l, w, h, 2);
+        let t = d[10 * w + 10];
+        assert!(t[1].abs() > 0.99, "{t:?}");
+        // Smearing along vertical lines keeps the edge sharp.
+        let img: Vec<[f32; 1]> = l.iter().map(|v| [*v]).collect();
+        let s = smear(&img, w, h, &d, 4.0, 4);
+        assert!(s[10 * w + 5][0] < 0.01 && s[10 * w + 15][0] > 0.99);
+    }
 }

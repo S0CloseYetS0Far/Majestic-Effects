@@ -79,7 +79,7 @@ const MORE: &[ParamDef] = &[
     angle("shapeAngle", "Shape Rotation", 0.0),
     slider("inner", "Inner Radius", 0.0, 0.0, 20_000.0, 0.0, 500.0, 1),
     slider("vortexSpeed", "Vortex Speed (turns/s)", 0.0, -100.0, 100.0, -2.0, 2.0, 2),
-    slider("lensEdge", "Lens Edge Width % (Magnify)", 15.0, 0.1, 100.0, 0.1, 100.0, 1),
+    slider("lensEdge", "Lens Edge Width % (Magnify)", 50.0, 0.1, 100.0, 0.1, 100.0, 1),
     angle("polarAngle", "Polar Angle", 0.0),
     slider("polarRepeats", "Polar Repeats", 1.0, 0.01, 100.0, 0.25, 8.0, 2),
     slider("polarInner", "Polar Inner Radius %", 0.0, -500.0, 500.0, 0.0, 100.0, 1),
@@ -87,6 +87,8 @@ const MORE: &[ParamDef] = &[
     slider("wave2Height", "Wave 2 Height %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
     slider("wave2Speed", "Wave 2 Speed %", 130.0, -1000.0, 1000.0, -300.0, 300.0, 0),
     slider("puffSmooth", "Puff Smoothness", 40.0, 1.0, 1000.0, 2.0, 200.0, 1),
+    angle("displaceAngle", "Wave Displace Angle", 0.0),
+    angle("displaceAngle2", "Wave 2 Displace Angle", 0.0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -130,6 +132,8 @@ pub struct Warp {
     /// Polar: turn (in turns), repeats, inner and outer radius (fractions of half the diagonal).
     pub polar: [f32; 4],
     pub height2: f32,
+    /// Which way the two wave trains push: their direction turned by the displace angles.
+    push: [[f32; 2]; 2],
     /// A round warp with an elliptical shape.
     shaped: bool,
 }
@@ -148,12 +152,17 @@ impl Warp {
         let shaped = (f("shapeHeight", 100.0) != 100.0 || ts != 0.0) && matches!(p.e("mode"), 0 | 1 | 5 | 6);
         let pct = |id: &str, fb: f64| (f(id, fb).clamp(-10_000.0, 10_000.0) / 100.0) as f32;
         let shift = f("phase", 0.0) / 360.0;
+        // The waves run across `direction`; the push is along it unless turned.
+        let push = [("direction", 0.0, "displaceAngle"), ("direction2", 60.0, "displaceAngle2")].map(|(d, fb, turn)| {
+            let v = (f(d, fb) + f(turn, 0.0)).to_radians();
+            [v.sin() as f32, -v.cos() as f32]
+        });
         Warp {
             tall: pct("shapeHeight", 100.0).clamp(0.05, 20.0),
             tilt: [ts as f32, tc as f32],
             inner: (f("inner", 0.0).clamp(0.0, 20_000.0) * s) as f32,
             spin: (f("vortexSpeed", 0.0).clamp(-100.0, 100.0) * t) as f32,
-            edge: pct("lensEdge", 15.0).clamp(0.001, 1.0),
+            edge: pct("lensEdge", 50.0).clamp(0.001, 1.0),
             polar: [
                 (f("polarAngle", 0.0) / 360.0).rem_euclid(1.0) as f32,
                 f("polarRepeats", 1.0).clamp(0.01, 100.0) as f32,
@@ -161,6 +170,7 @@ impl Warp {
                 pct("polarOuter", 100.0),
             ],
             height2: pct("wave2Height", 100.0).max(0.0),
+            push,
             shaped,
             mode: p.e("mode"),
             c: [c[0] as f32, c[1] as f32],
@@ -239,7 +249,7 @@ impl Warp {
                 let across = [-self.dir[1], self.dir[0]];
                 let s = p[0] * across[0] + p[1] * across[1];
                 let off = self.height * sin_turns(s / self.wavelength - self.phase);
-                [p[0] + self.dir[0] * off, p[1] + self.dir[1] * off]
+                [p[0] + self.push[0][0] * off, p[1] + self.push[0][1] * off]
             }
             5 => {
                 if t >= 1.0 || r < 1e-4 {
@@ -253,11 +263,11 @@ impl Warp {
             }
             7 => {
                 let mut q = p;
-                for (dir, wl, ph, amp) in [(self.dir, self.wavelength, self.phase, 1.0), (self.dir2, self.wavelength2, self.phase2, self.height2)] {
+                for (dir, push, wl, ph, amp) in [(self.dir, self.push[0], self.wavelength, self.phase, 1.0), (self.dir2, self.push[1], self.wavelength2, self.phase2, self.height2)] {
                     let across = [-dir[1], dir[0]];
                     let s = p[0] * across[0] + p[1] * across[1];
                     let off = self.height * 0.7 * amp * sin_turns(s / wl - ph);
-                    q = [q[0] + dir[0] * off, q[1] + dir[1] * off];
+                    q = [q[0] + push[0] * off, q[1] + push[1] * off];
                 }
                 q
             }
@@ -275,8 +285,15 @@ impl Warp {
                         let e = self.into_shape(p, c);
                         d = [e[0] - c[0], e[1] - c[1]];
                     }
-                    let r = (d[0] * d[0] + d[1] * d[1]).sqrt();
+                    let r2 = d[0] * d[0] + d[1] * d[1];
                     let ring = age * self.radius.max(1.0);
+                    // Far from this drop's ring: nothing to add (and no square root).
+                    let reach = (3.0 + self.phase_shift()) * self.wavelength;
+                    let (near, far) = ((ring - 3.0 * self.wavelength).max(0.0), ring + reach);
+                    if r2 > far * far || r2 < near * near {
+                        continue;
+                    }
+                    let r = r2.sqrt();
                     let x = (r - ring) / self.wavelength - self.phase_shift();
                     if x.abs() > 3.0 || r < 1e-3 {
                         continue;
@@ -373,11 +390,20 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let smooth = (if v.is_finite() { v.clamp(1.0, 1000.0) } else { 40.0 } * s) as f32;
         puff(frame.pixels, w, h, smooth.max(0.5), warp.k)
     });
+    // Puddle adds up every drop: worked out on a grid (its rings are smooth) and interpolated.
+    let ripples = (warp.mode == 8).then(|| {
+        // Many drops are never worked out finer than every other pixel (the host has a budget).
+        let step = ((warp.wavelength / 16.0) as usize).clamp(1, 4).max(if warp.drops > 16 { 2 } else { 1 });
+        majestic_core::fill::coarse_field(w, h, step, |x, y| {
+            let q = warp.source([x, y]);
+            [q[0] - x, q[1] - y, 0.0, 0.0]
+        })
+    });
     let src = Padded::of(w, h, frame.pixels, Adjust::edge(edges));
     let plain = adj.plain();
     let wraps = edges >= 2;
     // The plain loop on its own: nothing but the warp (and the wrap) per pixel.
-    if plain && puffed.is_none() && !warp.shaped {
+    if plain && puffed.is_none() && !warp.shaped && ripples.is_none() {
         par::rows(frame.pixels, w, |y0, band| {
             for (i, px) in band.iter_mut().enumerate() {
                 let mut q = warp.round([(i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5]);
@@ -392,12 +418,13 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     par::rows(frame.pixels, w, |y0, band| {
         for (i, px) in band.iter_mut().enumerate() {
             let at = [(i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5];
-            let q = match &puffed {
-                Some(f) => {
-                    let d = f(at[0], at[1]);
-                    [at[0] + d[0], at[1] + d[1]]
-                }
-                None => warp.source(at),
+            let q = if let Some(f) = &puffed {
+                let d = f(at[0], at[1]);
+                [at[0] + d[0], at[1] + d[1]]
+            } else if let Some(d) = ripples.as_ref().and_then(|f| f.get(y0 * w + i)) {
+                [at[0] + d[0], at[1] + d[1]]
+            } else {
+                warp.source(at)
             };
             *px = adj.sample(&src, at, [q[0] - at[0], q[1] - at[1]], [1.0; 3]);
         }

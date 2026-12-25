@@ -39,7 +39,7 @@
 use majestic_core::finish::FILTER;
 use majestic_core::color::LUMA_709;
 use majestic_core::fill::{LSB_8, tpdf};
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, join, popup, slider};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, color, join, popup, slider};
 use majestic_core::{Error, Frame, MAX_PIXELS, par};
 use std::sync::Mutex;
 
@@ -62,6 +62,13 @@ const OWN: &[ParamDef] = &[
     slider("skinRange", "Skin Range %", 40.0, 1.0, 200.0, 1.0, 100.0, 0),
     slider("texture", "Keep Texture %", 30.0, 0.0, 200.0, 0.0, 100.0, 0),
     popup("show", "Show", &["Result", "Matte"], 0),
+    // Edge Blur: the layer's outline counts as an edge too.
+    checkbox("alphaEdges", "Use Alpha Edges", false),
+    // Skin Smooth.
+    slider("shine", "Reduce Shine %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("shineThreshold", "Shine Threshold %", 90.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("shadows", "Soften Shadows %", 0.0, -100.0, 100.0, -100.0, 100.0, 0),
+    slider("shadowThreshold", "Shadow Threshold %", 60.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
 
@@ -85,6 +92,11 @@ pub fn box_mean<const N: usize>(v: &[[f32; N]], w: usize, h: usize, r: usize) ->
 
 /// [`box_mean`] over `(2·rx + 1) × (2·ry + 1)`.
 pub fn box_mean_xy<const N: usize>(v: &[[f32; N]], w: usize, h: usize, rx: usize, ry: usize) -> Vec<[f32; N]> {
+    box_mean_into(v.to_vec(), w, h, rx, ry)
+}
+
+/// [`box_mean_xy`] that gives up `v`: the result is made in its place (a buffer less).
+fn box_mean_into<const N: usize>(mut v: Vec<[f32; N]>, w: usize, h: usize, rx: usize, ry: usize) -> Vec<[f32; N]> {
     let n = (2 * rx + 1) as f64;
     let at = |src: &[[f32; N]], x: isize, y: isize| -> [f32; N] {
         let (x, y) = (x.clamp(0, w as isize - 1) as usize, y.clamp(0, h as isize - 1) as usize);
@@ -97,7 +109,7 @@ pub fn box_mean_xy<const N: usize>(v: &[[f32; N]], w: usize, h: usize, rx: usize
             let y = (y0 + dy) as isize;
             let mut acc = [0.0f64; N];
             for x in -ri..=ri {
-                let q = at(v, x, y);
+                let q = at(&v, x, y);
                 for c in 0..N {
                     acc[c] += f64::from(q[c]);
                 }
@@ -105,7 +117,7 @@ pub fn box_mean_xy<const N: usize>(v: &[[f32; N]], w: usize, h: usize, rx: usize
             for (x, o) in row.iter_mut().enumerate() {
                 let x = x as isize;
                 *o = acc.map(|a| (a / n) as f32);
-                let (add, sub) = (at(v, x + ri + 1, y), at(v, x - ri, y));
+                let (add, sub) = (at(&v, x + ri + 1, y), at(&v, x - ri, y));
                 for c in 0..N {
                     acc[c] += f64::from(add[c]) - f64::from(sub[c]);
                 }
@@ -115,12 +127,11 @@ pub fn box_mean_xy<const N: usize>(v: &[[f32; N]], w: usize, h: usize, rx: usize
     // The column pass, a block of columns per job, walked row by row.
     let n = (2 * ry + 1) as f64;
     let ri = ry as isize;
-    let mut out = vec![[0.0f32; N]; w * h];
     let blocks = if par::threads() > 1 { (par::threads() * 2).min(w) } else { 1 };
     let per = w.div_ceil(blocks.max(1)).max(1);
     // Each block's slice of every output row (only its own job locks it).
     let mut parts: Vec<Vec<&mut [[f32; N]]>> = (0..w.div_ceil(per)).map(|_| Vec::with_capacity(h)).collect();
-    for row in out.chunks_mut(w.max(1)) {
+    for row in v.chunks_mut(w.max(1)) {
         for (part, s) in parts.iter_mut().zip(row.chunks_mut(per)) {
             part.push(s);
         }
@@ -154,7 +165,7 @@ pub fn box_mean_xy<const N: usize>(v: &[[f32; N]], w: usize, h: usize, rx: usize
         }
     });
     drop(parts);
-    out
+    v
 }
 
 /// The guided filter of straight colours `c` guided by their luma, radius `r`, `eps`.
@@ -171,7 +182,7 @@ pub fn guided_xy(c: &[[f32; 3]], w: usize, h: usize, r: [usize; 2], eps: f32) ->
         let i = lum(p);
         [i, i * i, p[0], p[1], p[2], i * p[0], i * p[1], i * p[2]]
     });
-    let m = box_mean_xy(&stats, w, h, r[0], r[1]);
+    let m = box_mean_into(stats, w, h, r[0], r[1]);
     let ab: Vec<[f32; 6]> = par::map(m.len(), |j| {
         let s = &m[j];
         let var = (s[1] - s[0] * s[0]).max(0.0);
@@ -184,7 +195,8 @@ pub fn guided_xy(c: &[[f32; 3]], w: usize, h: usize, r: [usize; 2], eps: f32) ->
         }
         o
     });
-    let mab = box_mean_xy(&ab, w, h, r[0], r[1]);
+    drop(m);
+    let mab = box_mean_into(ab, w, h, r[0], r[1]);
     par::map(c.len().min(mab.len()), |j| {
         let (i, q) = (lum(&c[j]), &mab[j]);
         [0, 1, 2].map(|k| q[k] * i + q[3 + k])
@@ -229,11 +241,17 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             let l = |x: isize, y: isize| lum.get(y.clamp(0, h as isize - 1) as usize * w + x.clamp(0, w as isize - 1) as usize).copied().unwrap_or(0.0);
             let thr = pct("edgeThreshold", 0.0).clamp(0.0, 1.0);
             let strength = pct("edgeStrength", 100.0).clamp(0.0, 20.0);
+            let alpha_edges = p.b("alphaEdges");
             let mut edge: Vec<f32> = par::map(w * h, |i| {
                 let (x, y) = ((i % w) as isize, (i / w) as isize);
                 let gx = l(x + 1, y) - l(x - 1, y);
                 let gy = l(x, y + 1) - l(x, y - 1);
-                ((((gx * gx + gy * gy).sqrt() - thr).max(0.0) / (keep + 0.02)) * strength).clamp(0.0, 1.0)
+                let mut g = (gx * gx + gy * gy).sqrt();
+                if alpha_edges {
+                    let a = |x: isize, y: isize| px[y.clamp(0, h as isize - 1) as usize * w + x.clamp(0, w as isize - 1) as usize][3];
+                    g = g.max((a(x + 1, y) - a(x - 1, y)).hypot(a(x, y + 1) - a(x, y - 1)));
+                }
+                (((g - thr).max(0.0) / (keep + 0.02)) * strength).clamp(0.0, 1.0)
             });
             let spread = (fin(p.f("edgeWidth"), 0.0).clamp(0.0, 200.0) * s).round() as usize;
             if spread > 0 {
@@ -273,12 +291,21 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             let g = guided_xy(&col, w, h, radii, keep * keep);
             let back = pct("texture", 30.0).clamp(0.0, 2.0);
             let fine = (back > 0.0).then(|| box_mean(&col, w, h, 1));
+            let (shine, shine_at) = (pct("shine", 0.0).clamp(0.0, 1.0), pct("shineThreshold", 90.0));
+            let (lift, lift_at) = (pct("shadows", 0.0).clamp(-1.0, 1.0), pct("shadowThreshold", 60.0));
             let done = par::map(col.len(), |i| {
                 let c = col[i];
-                [0, 1, 2].map(|k| {
+                let mut o = [0, 1, 2].map(|k| {
                     let detail = fine.as_ref().map_or(0.0, |f| (c[k] - f[i][k]) * back);
                     c[k] + (g[i][k] + detail - c[k]) * mask[i]
-                })
+                });
+                if shine > 0.0 || lift != 0.0 {
+                    // Highlights are pulled down to the threshold, shadows up towards theirs.
+                    let l = lum_of(o);
+                    let d = ((lift_at - l).max(0.0) * lift - (l - shine_at).max(0.0) * shine) * mask[i];
+                    o = o.map(|v| v + d);
+                }
+                o
             });
             matte = Some(mask);
             done

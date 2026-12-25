@@ -43,6 +43,9 @@ fn the_shadow_falls_down_right_and_the_layer_stays_on_top() {
 
 #[test]
 fn softness_spread_and_shadow_only() {
+    // A short, faint shadow (the defaults throw it past this small picture).
+    let near: &[(&str, &[f64])] = &[("distance", &[15.0]), ("opacity", &[60.0])];
+    let run = |img: &Image, set: &[(&str, &[f64])]| run(img, &[near, set].concat());
     let soft = run(&square(), &[("softness", &[20.0])]);
     let edge = soft.data[70 * 100 + 50][3];
     assert!(edge > 0.0 && edge < 0.6, "soft edge {edge}");

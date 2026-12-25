@@ -52,16 +52,16 @@ pub const PARAMS: &[ParamDef] = &[
     point("tr", "Top Right", [0.9, 0.05]),
     point("bl", "Bottom Left", [0.05, 0.95]),
     point("br", "Bottom Right", [0.95, 0.9]),
-    slider("tiltX", "Tilt X", 25.0, -89.0, 89.0, -80.0, 80.0, 1),
+    slider("tiltX", "Tilt X", 35.0, -89.0, 89.0, -80.0, 80.0, 1),
     slider("tiltY", "Tilt Y", 0.0, -89.0, 89.0, -80.0, 80.0, 1),
     slider("lens", "Lens %", 100.0, 10.0, 1000.0, 20.0, 300.0, 0),
     point("position", "Position", [0.5, 0.5]),
     slider("scale", "Scale %", 50.0, 1.0, 1000.0, 5.0, 200.0, 1),
     angle("rotation", "Rotation", 0.0),
     popup("repeat", "Repeat", &["Tile", "Mirror"], 1),
-    slider("keep", "Keep %", 60.0, 0.0, 100.0, 0.0, 100.0, 0),
-    slider("stretch", "Stretch %", 50.0, 0.0, 400.0, 0.0, 200.0, 0),
-    slider("ratio", "Zoom Ratio", 3.0, 1.2, 20.0, 1.5, 8.0, 2),
+    slider("keep", "Keep %", 40.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("stretch", "Stretch %", 33.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("ratio", "Zoom Ratio", 2.0, 1.2, 20.0, 1.5, 8.0, 2),
     slider("speed", "Zoom Speed", 0.25, -10.0, 10.0, -2.0, 2.0, 3),
     // Parallax Strips (1.20.0)
     slider("stripSize", "Strip Size", 40.0, 1.0, 5000.0, 4.0, 300.0, 1),
@@ -93,6 +93,13 @@ pub const PARAMS: &[ParamDef] = &[
     slider("fromShiftX", "Echo From Shift X", 0.0, -100_000.0, 100_000.0, -1000.0, 1000.0, 1),
     slider("fromShiftY", "Echo From Shift Y", 0.0, -100_000.0, 100_000.0, -1000.0, 1000.0, 1),
     slider("echoBias", "Echo Exposure Bias %", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
+    point("echoCenter", "Echo Center", [0.5, 0.5]),
+    slider("echoAmount", "Echo Amount %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+    angle("swivel", "Swivel (Transform)", 0.0),
+    angle("tilt", "Tilt (Transform)", 0.0),
+    popup("spiral", "Spiral Strands (Infinite Zoom)", &["No Spiral", "1 Clockwise", "1 Counterclockwise", "2 Clockwise", "2 Counterclockwise"], 0),
+    slider("infZoom", "Zoom % (Infinite Zoom)", 100.0, 0.1, 100_000.0, 25.0, 400.0, 1),
+    slider("stretchSmooth", "Stretch Smooth %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -187,7 +194,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         0 => invert(square_to_quad([p.point("tl", size), p.point("tr", size), p.point("br", size), p.point("bl", size)])),
         1 => {
             let f = (wf * wf + hf * hf).sqrt() * fin(p.f("lens"), 100.0).clamp(10.0, 1000.0) / 100.0;
-            invert(square_to_quad(tilted_corners(wf, hf, fin(p.f("tiltX"), 25.0).clamp(-89.0, 89.0), fin(p.f("tiltY"), 0.0).clamp(-89.0, 89.0), f)))
+            invert(square_to_quad(tilted_corners(wf, hf, fin(p.f("tiltX"), 35.0).clamp(-89.0, 89.0), fin(p.f("tiltY"), 0.0).clamp(-89.0, 89.0), f)))
         }
         _ => None,
     };
@@ -230,10 +237,35 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (sn, cs) = fin(p.f("rotation"), 0.0).to_radians().sin_cos();
     let (sn, cs) = (sn as f32, cs as f32);
     let mirror = p.e("repeat") == 1;
-    let keep = (fin(p.f("keep"), 60.0).clamp(0.0, 100.0) / 100.0) as f32;
-    let stretch = 1.0 + (fin(p.f("stretch"), 50.0).clamp(0.0, 400.0) / 100.0) as f32;
-    let ratio = fin(p.f("ratio"), 3.0).clamp(1.2, 20.0) as f32;
-    let phase = (fin(time, 0.0) * fin(p.f("speed"), 0.25)).rem_euclid(1.0) as f32;
+    let keep = (fin(p.f("keep"), 40.0).clamp(0.0, 100.0) / 100.0) as f32;
+    let stretch = 1.0 + (fin(p.f("stretch"), 33.0).clamp(0.0, 400.0) / 100.0) as f32;
+    let ratio = fin(p.f("ratio"), 2.0).clamp(1.2, 20.0) as f32;
+    // Levels zoomed through: with time, and by Zoom.
+    let phase = (fin(time, 0.0) * fin(p.f("speed"), 0.25) + (fin(p.f("infZoom"), 100.0).clamp(0.1, 100_000.0) / 100.0).ln() / f64::from(ratio).ln()).rem_euclid(1.0) as f32;
+    let strands = [0.0f32, -1.0, 1.0, -2.0, 2.0][p.e("spiral").min(4)];
+    let level = ratio.powf(phase);
+    // The join of Stretch Edges' middle and sides, rounded over this much of the half width.
+    let soft = num("stretchSmooth", 0.0, 0.0, 100.0) / 100.0 * keep.min(1.0 - keep);
+    let bend = move |a: f32| {
+        if soft > 0.0 && a > keep - soft && a < keep + soft {
+            let d = a - (keep - soft);
+            a - (1.0 - 1.0 / stretch) * d * d / (4.0 * soft)
+        } else if a <= keep {
+            a
+        } else {
+            keep + (a - keep) / stretch
+        }
+    };
+    // Transform turned in 3D (Swivel about the upright axis, Tilt about the level one).
+    let (tilt, swivel) = (fin(p.f("tilt"), 0.0).clamp(-1e7, 1e7), fin(p.f("swivel"), 0.0).clamp(-1e7, 1e7));
+    let leaning = matches!(mode, 2 | 3) && (tilt != 0.0 || swivel != 0.0);
+    let lean = leaning
+        .then(|| {
+            let (wd, hd) = (size[0], size[1]);
+            let f = (wd * wd + hd * hd).sqrt() * fin(p.f("lens"), 100.0).clamp(10.0, 1000.0) / 100.0;
+            invert(square_to_quad(tilted_corners(wd, hd, tilt, swivel, f)))
+        })
+        .flatten();
     let (wf, hf) = (w as f32, h as f32);
     let (cx, cy) = (wf / 2.0, hf / 2.0);
     let strip = (fin(p.f("stripSize"), 40.0).clamp(1.0, 5000.0) as f32 * sc).max(1.0);
@@ -299,8 +331,19 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     }
                     (zz > 0.0 && (folds || ((-0.001..=1.001).contains(&u) && (-0.001..=1.001).contains(&v)))).then(|| [(u * f64::from(wf)) as f32, (v * f64::from(hf)) as f32])
                 }),
-                2 | 3 => {
-                    let (dx, dy) = (x - pos[0] as f32, y - pos[1] as f32);
+                2 | 3 => 'transform: {
+                    let (mut dx, mut dy) = (x - pos[0] as f32, y - pos[1] as f32);
+                    if leaning {
+                        // Back off the tilted plane first.
+                        let Some(m) = lean else { break 'transform None };
+                        let (xd, yd) = (f64::from(dx + cx), f64::from(dy + cy));
+                        let zz = m[6] * xd + m[7] * yd + m[8];
+                        if zz <= 1e-12 {
+                            break 'transform None;
+                        }
+                        dx = ((m[0] * xd + m[1] * yd + m[2]) / zz * f64::from(wf)) as f32 - cx;
+                        dy = ((m[3] * xd + m[4] * yd + m[5]) / zz * f64::from(hf)) as f32 - cy;
+                    }
                     let (mut rx, mut ry) = ((dx * cs + dy * sn) / scale, (-dx * sn + dy * cs) / scale);
                     if skewed {
                         (rx, ry) = ((rx - shear[0] * ry) / unshear / axes[0], (ry - shear[1] * rx) / unshear / axes[1]);
@@ -321,8 +364,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     // stretched.
                     let d = (x - cx) / cx;
                     let a = d.abs();
-                    let g = 1.0 / (keep + (1.0 - keep) / stretch).max(1e-3);
-                    let s = if a <= keep { a } else { keep + (a - keep) / stretch } * g;
+                    let s = bend(a) / bend(1.0).max(1e-3);
                     Some([cx + d.signum() * s * cx, y])
                 }
                 6 if slanted || depth > 0.0 => {
@@ -360,7 +402,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     }
                     let m = vx.abs().max(vy.abs()).max(1e-6);
                     // Bring the point into the ring (1/ratio, 1] of the frame at this zoom.
-                    let z = ratio.powf(phase);
+                    // A spiral moves a level (or two) once round: the strands join up.
+                    let z = if strands == 0.0 { level } else { ratio.powf((phase + strands * majestic_core::fast::atan2_turns(y - zc[1], x - zc[0])).rem_euclid(1.0)) };
                     let mut k = m / z;
                     let mut sc = 1.0 / z;
                     while k <= 1.0 / ratio {
@@ -387,6 +430,15 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     Ok(())
 }
 
+/// Echo Repeat beyond this many steps is drawn at every other pixel: the host stops a plug-in
+/// that works too long on one frame.
+const FULL_STEPS: usize = 20;
+/// Copies drawn at most: more lie under a pixel apart and can't be told apart.
+const MOST_COPIES: usize = 56;
+
+/// One copy of the picture: zoom, sine, cosine, shift and weight.
+type Pose = (f32, f32, f32, [f32; 2], f32);
+
 /// Echo Repeat: *Echo Steps* copies of the picture from the *From* transform to the picture
 /// transform, averaged; *Exposure Bias* leans the weight to the first (0 %) or last (100 %).
 fn echo_repeat(frame: &mut Frame, p: &Params, wrap_to: Wrap, picture: impl Fn([f32; 2]) -> [f32; 2] + Sync) {
@@ -401,37 +453,72 @@ fn echo_repeat(frame: &mut Frame, p: &Params, wrap_to: Wrap, picture: impl Fn([f
     let turn = fin("fromRotate", 0.0, -1e7, 1e7).to_radians();
     let shift = [fin("fromShiftX", 0.0, -1e5, 1e5) * sc, fin("fromShiftY", 0.0, -1e5, 1e5) * sc];
     let lean = fin("echoBias", 50.0, 0.0, 100.0) / 50.0 - 1.0;
-    let mut poses: Vec<(f32, f32, f32, [f32; 2], f32)> = (0..steps)
-        .map(|i| {
-            let t = i as f32 / (steps - 1) as f32;
-            let part = 1.0 - t;
-            let (s, c) = (turn * part).sin_cos();
-            (zoom.powf(part), s, c, [shift[0] * part, shift[1] * part], (1.0 + lean * (2.0 * t - 1.0)).max(0.0))
-        })
-        .collect();
-    let total: f32 = poses.iter().map(|q| q.4).sum();
-    for q in &mut poses {
-        q.4 /= total.max(1e-6);
-    }
+    let amount = fin("echoAmount", 100.0, 0.0, 400.0) / 100.0;
+    // `n` copies, their weights adding up to 1.
+    let build = |n: usize| -> Vec<Pose> {
+        let mut poses: Vec<Pose> = (0..n)
+            .map(|i| {
+                let t = i as f32 / (n - 1) as f32;
+                let part = (1.0 - t) * amount;
+                let (s, c) = (turn * part).sin_cos();
+                (zoom.powf(part), s, c, [shift[0] * part, shift[1] * part], (1.0 + lean * (2.0 * t - 1.0)).max(0.0))
+            })
+            .collect();
+        let total: f32 = poses.iter().map(|q| q.4).sum();
+        for q in &mut poses {
+            q.4 /= total.max(1e-6);
+        }
+        poses
+    };
     let src = Padded::of(w, h, frame.pixels, if wrap_to == Wrap::No { Edge::Transparent } else { Edge::Repeat });
     let (wf, hf) = (w as f32, h as f32);
-    let (cx, cy) = (wf / 2.0, hf / 2.0);
+    let at = p.point("echoCenter", [w as f64, h as f64]);
+    let (cx, cy) = (at[0] as f32, at[1] as f32);
+    let read = |&(z, s, c, d, _): &Pose, x: f32, y: f32| {
+        let (dx, dy) = (x - cx - d[0], y - cy - d[1]);
+        [cx + (dx * c + dy * s) / z, cy + (-dx * s + dy * c) / z]
+    };
+    let mix = |poses: &[Pose], x: f32, y: f32| {
+        let mut acc = [0.0f32; 4];
+        for pose in poses {
+            let mut q = picture(read(pose, x, y));
+            if wrap_to != Wrap::No {
+                q = [wrap_to.fold(q[0], wf), wrap_to.fold(q[1], hf)];
+            }
+            let v = src.at(q[0], q[1]);
+            for ch in 0..4 {
+                acc[ch] += v[ch] * pose.4;
+            }
+        }
+        acc
+    };
+    let full = build(steps.min(MOST_COPIES));
+    if steps <= FULL_STEPS {
+        majestic_core::par::rows(frame.pixels, w, |y0, band| {
+            for (i, o) in band.iter_mut().enumerate() {
+                *o = mix(&full, (i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
+            }
+        });
+        return;
+    }
+    // Copies only a few pixels apart (around the centre of a zoom) stay sharp: a few are enough
+    // there, at full resolution.
+    let short = build(9);
+    // A large turn can bring the first and last copy together with a long way between them.
+    let can_be_short = turn.abs() * amount < 1.5;
+    let span = |x: f32, y: f32| match (full.first(), full.last()) {
+        (Some(a), Some(b)) if can_be_short => {
+            let (p, q) = (read(a, x, y), read(b, x, y));
+            (p[0] - q[0]).abs() + (p[1] - q[1]).abs()
+        }
+        _ => f32::MAX,
+    };
+    // Grid points well inside the sharp area are never read.
+    let half = majestic_core::fill::coarse_field(w, h, 2, |x, y| if span(x, y) < 4.0 { [0.0; 4] } else { mix(&full, x, y) });
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (i, o) in band.iter_mut().enumerate() {
-            let (x, y) = ((i % w) as f32 + 0.5 - cx, (y0 + i / w) as f32 + 0.5 - cy);
-            let mut acc = [0.0f32; 4];
-            for &(z, s, c, d, weight) in &poses {
-                let (dx, dy) = (x - d[0], y - d[1]);
-                let mut q = picture([cx + (dx * c + dy * s) / z, cy + (-dx * s + dy * c) / z]);
-                if wrap_to != Wrap::No {
-                    q = [wrap_to.fold(q[0], wf), wrap_to.fold(q[1], hf)];
-                }
-                let v = src.at(q[0], q[1]);
-                for ch in 0..4 {
-                    acc[ch] += v[ch] * weight;
-                }
-            }
-            *o = acc;
+            let (x, y) = ((i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
+            *o = if span(x, y) < 8.0 { mix(&short, x, y) } else { half.get(y0 * w + i).copied().unwrap_or([0.0; 4]) };
         }
     });
 }

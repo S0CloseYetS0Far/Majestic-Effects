@@ -84,6 +84,7 @@ const OWN: &[ParamDef] = &[
     slider("soften", "Soften", 0.0, 0.0, 500.0, 0.0, 30.0, 1),
     slider("catsEye", "Cat's Eye %", 0.0, -100.0, 100.0, -100.0, 100.0, 0),
     popup("edges", "Edges", &["Repeat", "Transparent", "Reflect"], 0),
+    popup("output", "Output", &["Colour", "Black And White"], 0),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
 
@@ -125,7 +126,14 @@ fn regamma(img: &mut Image, power: f32) {
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
-    majestic_core::finish::filter(frame, p, time, draw)
+    majestic_core::finish::filter(frame, p, time, draw)?;
+    if p.e("output") == 1 {
+        par::each(frame.pixels, |_, px| {
+            let l = LUMA_709[0] * px[0] + LUMA_709[1] * px[1] + LUMA_709[2] * px[2];
+            *px = [l, l, l, px[3]];
+        });
+    }
+    Ok(())
 }
 
 fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
@@ -276,10 +284,9 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                     }
                     total += wt;
                 }
-                if prism > 0.0 || chroma != 0.0 {
+                if prism > 0.0 {
                     for c in 0..3 {
-                        let (ox, oy) = if chroma != 0.0 { (mx + (x - mx) * zoom[c], my + (y - my) * zoom[c]) } else { (x, y) };
-                        let q = src.at(ox + m + k[0] * r * ks[c], oy + m + k[1] * r * ks[c]);
+                        let q = src.at(x + m + k[0] * r * ks[c], y + m + k[1] * r * ks[c]);
                         acc[c] += q[c] * wt;
                         if c == 1 {
                             acc[3] += q[3] * wt;
@@ -295,6 +302,19 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             *o = if total > 1e-6 { acc.map(|v| v / total) } else { src.at(x + m, y + m) };
         }
     });
+    // Red magnified and blue shrunk: the defocused copy read again (one read a channel, not one
+    // for every sample of the lens).
+    if chroma != 0.0 {
+        let soft = Padded::new(&out, if edges == 1 { Edge::Transparent } else { Edge::Repeat });
+        par::rows(&mut out.data, sw, |y0, band| {
+            for (i, o) in band.iter_mut().enumerate() {
+                let (x, y) = ((i % sw) as f32 + 0.5, (y0 + i / sw) as f32 + 0.5);
+                for c in [0, 2] {
+                    o[c] = soft.at(mx + (x - mx) * zoom[c], my + (y - my) * zoom[c])[c];
+                }
+            }
+        });
+    }
     if soften > 0.0 {
         let sg = f64::from(soften / scale / 2.0);
         out = gaussian_edges(&out, sg, sg, if edges == 1 { Edge::Transparent } else { Edge::Repeat });

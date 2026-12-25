@@ -92,7 +92,7 @@ Product names are trademarks of their owners and are named only for comparison. 
 
 You need Windows and EffectCraft 0.24 or newer.
 
-1. Download `MajesticVFX-1.22.0-Windows.zip` from [Releases](../../releases) and unzip it.
+1. Download `MajesticVFX-1.23.0-Windows.zip` from [Releases](../../releases) and unzip it.
 2. Close EffectCraft.
 3. Double-click **Install Majestic VFX.cmd** and pick a mode:
    * **1 Standard**: the effects run inside EffectCraft's plug-in sandbox (slower).
@@ -104,7 +104,7 @@ To update, run the installer of the new version the same way. To remove everythi
 **Uninstall Majestic VFX.cmd**.
 
 **Build from source** (needs [Rust](https://rustup.rs)): run `.\build.ps1 -Package` in PowerShell;
-the installer is then in `dist\MajesticVFX-1.22.0-Windows`.
+the installer is then in `dist\MajesticVFX-1.23.0-Windows`.
 
 Every effect's settings are described in [docs/GUIDE.md](docs/GUIDE.md).
 

@@ -154,12 +154,19 @@ fn brush(col: &[[f32; 3]], w: usize, h: usize, p: &Params, s: f64, seed: u32) ->
     // Worked out at half size on large frames (soft strokes lose nothing), in one smear of
     // colour and bristle noise together.
     let half = w >= 512 && h >= 288;
-    let (base, bw, bh) = if half { majestic_core::stylize::halve(col, w, h) } else { (col.to_vec(), w, h) };
+    let (base, bw, bh) = if half {
+        let (b, bw, bh) = majestic_core::stylize::halve(col, w, h);
+        (std::borrow::Cow::Owned(b), bw, bh)
+    } else {
+        (std::borrow::Cow::Borrowed(col), w, h)
+    };
     let k = if half { 0.5 } else { 1.0 };
     let r = ((fin(p.f("radius"), 5.0).clamp(1.0, 50.0) * s * k).round() as usize).max(1);
     let sm = kuwahara(&base, bw, bh, r);
     let lum: Vec<f32> = par::map(sm.len(), |i| luma(sm[i]));
     let dir = majestic_core::stylize::orientation(&lum, bw, bh, r.max(2));
+    // (Each stage gives up what it was made from: a plug-in has little memory.)
+    drop((base, lum));
     let len = (fin(p.f("strokeLength"), 12.0).clamp(1.0, 200.0) * s * k) as f32;
     let n = ((len / 2.0) as usize).clamp(2, 6);
     let tex = (fin(p.f("strokeTexture"), 50.0).clamp(0.0, 100.0) / 100.0) as f32;
@@ -167,12 +174,15 @@ fn brush(col: &[[f32; 3]], w: usize, h: usize, p: &Params, s: f64, seed: u32) ->
         let c = sm[i];
         [c[0], c[1], c[2], majestic_core::noise::unit(majestic_core::noise::hash2((i % bw) as u32, (i / bw) as u32, 0xb25 ^ seed))]
     });
+    drop(sm);
     let smeared = majestic_core::stylize::smear(&four, bw, bh, &dir, len, n);
+    drop((four, dir));
     let painted: Vec<[f32; 3]> = par::map(smeared.len(), |i| {
         let q = smeared[i];
         let g = 1.0 + (q[3] - 0.5) * 2.5 * tex;
         [q[0] * g, q[1] * g, q[2] * g]
     });
+    drop(smeared);
     if half { majestic_core::stylize::double(&painted, bw, bh, w, h) } else { painted }
 }
 
@@ -255,7 +265,6 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let mode = p.e("mode").min(MODES.len() - 1);
     let px = &*frame.pixels;
     let mut col: Vec<[f32; 3]> = par::map(px.len(), |i| straight(&px[i]));
-    let source = col.clone();
     // A new drawing every Jitter Frames frames (24 a second).
     let every = fin(p.f("jitterFrames"), 0.0).clamp(0.0, 1000.0).round();
     let take = if every >= 1.0 { (fin(time, 0.0) * 24.0 / every + 1e-6).floor() as i64 as u32 } else { 0 };
@@ -334,7 +343,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         let dist = line(turn + 0.25, wave);
                         ((d * 0.5 * weight - dist) / aa + 0.5).clamp(0.0, 1.0)
                     };
-                    let src = source[i];
+                    let src = straight(&px[i]);
                     let outline = edge.as_ref().map_or(0.0, |e| (e[i] * inked).min(1.0));
                     [0, 1, 2].map(|j| {
                         let sheet = paper[j] + (src[j] - paper[j]) * under;
@@ -357,8 +366,8 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         par::each(&mut out, |_, c| *c = [0, 1, 2].map(|j| lo[j] + c[j] * (hi[j] - lo[j])));
     }
     par::rows(frame.pixels, w, |y0, band| {
-        for ((px, o), c) in band.iter_mut().zip(&out[y0 * w..]).zip(&source[y0 * w..]) {
-            let a = px[3];
+        for (px, o) in band.iter_mut().zip(&out[y0 * w..]) {
+            let (a, c) = (px[3], straight(px));
             for j in 0..3 {
                 let v = c[j] + (o[j] - c[j]) * mix;
                 px[j] = if v.is_finite() { v.max(0.0) * a } else { 0.0 };

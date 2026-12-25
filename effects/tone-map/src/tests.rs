@@ -26,7 +26,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_ToneMap");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 4 + 4 * 4 + 4 * 4 + 9 + 9 + 4);
+    assert_eq!(flat_len(PARAMS), 4 + 4 * 4 + 4 * 4 + 9 + 9 + 4 + 13);
 }
 
 #[test]
@@ -115,4 +115,25 @@ fn brightness_controls_pseudo_extras_and_source_colour() {
     let twice = pseudo(&[("cycles", &[2.0])]);
     assert!(twice.data[100][2] > twice.data[100][0] && twice.data[50][0] > twice.data[50][2]);
     assert_ne!(pseudo(&[("hueShift", &[90.0])]), pseudo(&[]));
+}
+
+#[test]
+fn gap_softness_middle_places_unused_colors_and_source_shading() {
+    let tri: &[(&str, &[f64])] = &[("tones", &[2.0]), ("color1", &[0.0, 0.0, 0.0, 1.0]), ("color2", &[1.0, 0.0, 0.0, 1.0]), ("color3", &[1.0, 1.0, 1.0, 1.0])];
+    let go = |extra: &[(&'static str, &[f64])]| {
+        let mut set = tri.to_vec();
+        set.extend_from_slice(extra);
+        run(&ramp(), &set)
+    };
+    let base = go(&[]);
+    let hard = go(&[("soft12", &[0.0])]);
+    assert!(hard.data[20][0] < 1e-3 && base.data[20][0] > 0.3);
+    assert!((hard.data[75][1] - base.data[75][1]).abs() < 1e-3, "the other gap stays soft");
+    assert!((go(&[("triAt2", &[20.0])]).data[20][0] - 1.0).abs() < 2e-3);
+    let multi: &[(&str, &[f64])] = &[("tones", &[5.0])];
+    let mut off = multi.to_vec();
+    off.push(("use2", &[0.0]));
+    assert_ne!(run(&ramp(), multi), run(&ramp(), &off));
+    let shaded = run(&ramp(), &[("tones", &[4.0]), ("bySource", &[100.0])]);
+    assert!(shaded.data[0][2] < 1e-3 && run(&ramp(), &[("tones", &[4.0])]).data[0][2] > 0.5);
 }

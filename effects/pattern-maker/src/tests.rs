@@ -51,7 +51,8 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["category"], "Majestic VFX");
     // 14 one-value parameters, a point and 2 colours.
     // The original 24 values, then 10 one-value controls and the middle colour.
-    assert_eq!(flat_len(PARAMS), 24 + 10 + 4);
+    // Then a popup, a slider, two switches and two colours.
+    assert_eq!(flat_len(PARAMS), 24 + 10 + 4 + 12);
 }
 
 /// Every pattern spreads over most of 0–1 at the defaults, centred near ½ (the mapping

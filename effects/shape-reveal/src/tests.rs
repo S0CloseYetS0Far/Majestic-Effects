@@ -4,7 +4,10 @@ use majestic_core::params::{flat_len, manifest_json, validate, with};
 use majestic_core::testing::{check_golden, summary, test_card};
 
 fn run_s(img: &Image, scale: f64, set: &[(&str, &[f64])]) -> Image {
-    let flat = with(PARAMS, [img.width as f64, img.height as f64], set);
+    // The tests describe a feathered wipe with a white edge line; the defaults are hard and red.
+    let mut all: Vec<(&str, &[f64])> = vec![("feather", &[20.0]), ("edgeColor", &[1.0, 1.0, 1.0, 1.0])];
+    all.extend_from_slice(set);
+    let flat = with(PARAMS, [img.width as f64, img.height as f64], &all);
     let mut out = img.clone();
     let mut frame = Frame {
         width: out.width,
@@ -43,7 +46,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_ShapeReveal");
     assert_eq!(v["category"], "Majestic VFX");
     // 7 one-value parameters, a point and a colour.
-    assert_eq!(flat_len(PARAMS), 7 + 2 + 4 + 1 + 13 + 4);
+    assert_eq!(flat_len(PARAMS), 7 + 2 + 4 + 1 + 13 + 4 + 7);
 }
 
 #[test]
@@ -449,4 +452,20 @@ fn every_extra_setting_changes_the_wipe_and_keeps_the_ends() {
     let on: &[(&str, &[f64])] = &[("transition", &[1.0])];
     assert!(run(&img, &[on, &[("progress", &[0.0])]].concat()).data.iter().all(|p| *p == [0.0; 4]));
     assert_eq!(run(&img, &[on, &[("progress", &[100.0])]].concat()), img);
+}
+
+#[test]
+fn rectangle_turn_checker_squares_and_glow_colours() {
+    let img = white(160, 90);
+    for (shape, id, v) in [(4.0, "rectAngle", 30.0), (7.0, "checkerStyle", 1.0)] {
+        let go = |p: f64, set: f64| run(&img, &[("shape", &[shape]), ("progress", &[p]), (id, &[set])]);
+        assert!(go(40.0, v) != go(40.0, 0.0), "{id}");
+        assert!(go(100.0, v).data.iter().all(|p| *p == [0.0; 4]), "{id}");
+        assert!(go(0.0, v) == img, "{id}");
+    }
+    let glow = |id: &str, v: f64| run(&img, &[("progress", &[50.0]), ("glow", &[100.0]), ("glowColor", &[1.0, 1.0, 1.0, 1.0]), (id, &[v])]);
+    let plain = glow("glowNoise", 0.0);
+    assert!(glow("glowNoise", 100.0) != plain);
+    let red = glow("glowRed", 0.0);
+    assert!(red != plain && red.data.iter().zip(&plain.data).all(|(a, b)| a[1] == b[1]));
 }

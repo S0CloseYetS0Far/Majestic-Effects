@@ -7,6 +7,7 @@
 //! system allocator.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// Blocks from this size are kept.
@@ -25,6 +26,26 @@ struct Free {
 }
 
 static FREE: Mutex<Free> = Mutex::new(Free { blocks: [(0, 0); SLOTS], n: 0, bytes: 0 });
+
+/// Bytes in large blocks handed out now, and the most since [`start_peak`].
+static HELD: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn hand_out(size: usize) {
+    let now = HELD.fetch_add(size, Ordering::Relaxed) + size;
+    PEAK.fetch_max(now, Ordering::Relaxed);
+}
+
+/// Forgets the peak; returns the bytes held now.
+pub fn start_peak() -> usize {
+    let now = HELD.load(Ordering::Relaxed);
+    PEAK.store(now, Ordering::Relaxed);
+    now
+}
+
+pub fn peak() -> usize {
+    PEAK.load(Ordering::Relaxed)
+}
 
 pub struct Reuse;
 
@@ -59,14 +80,17 @@ fn take(size: usize) -> Option<*mut u8> {
 unsafe impl GlobalAlloc for Reuse {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         match rounded(l) {
-            Some(r) => take(r.size()).unwrap_or_else(|| unsafe { System.alloc(r) }),
+            Some(r) => {
+                hand_out(r.size());
+                take(r.size()).unwrap_or_else(|| unsafe { System.alloc(r) })
+            }
             None => unsafe { System.alloc(l) },
         }
     }
 
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         match rounded(l) {
-            Some(r) => match take(r.size()) {
+            Some(r) => match { hand_out(r.size()); take(r.size()) } {
                 Some(p) => {
                     // SAFETY: the block is at least `l.size()` bytes long, was written before
                     // (it is a reused one) and belongs to nobody else.
@@ -90,6 +114,7 @@ unsafe impl GlobalAlloc for Reuse {
             unsafe { System.dealloc(p, l) };
             return;
         };
+        HELD.fetch_sub(r.size(), Ordering::Relaxed);
         if r.size() > KEEP {
             unsafe { System.dealloc(p, r) };
             return;

@@ -16,7 +16,8 @@
 //! or the moon alone on transparent. *Phase From Date* takes the phase from a calendar date
 //! instead. *Surface Gamma* deepens or flattens the surface, *Edge Softness* blurs the limb,
 //! *Sky Color* adds a sky behind, *Halo Color Fringe* splits the halo's colours and
-//! *Atmosphere Turbulence* sets how ragged the haze is.
+//! *Atmosphere Turbulence* sets how ragged the haze is. *Halo As Ring* draws the halo as a
+//! soft-edged ring, and *Earth Glow Color* colours the earthshine.
 
 #![deny(
     clippy::unwrap_used,
@@ -34,23 +35,23 @@ use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSI
 use majestic_core::{Error, Frame, MAX_PIXELS, fast};
 
 pub const PARAMS: &[ParamDef] = &[
-    angle("phase", "Lunar Phase", 140.0),
+    angle("phase", "Lunar Phase", 65.0),
     point("center", "Center", [0.7, 0.3]),
     slider("size", "Size", 160.0, 1.0, 10_000.0, 10.0, 1000.0, 1),
     angle("rotation", "Rotation", -20.0),
     slider("bump", "Bumpiness %", 60.0, 0.0, 300.0, 0.0, 200.0, 0),
     slider("contrast", "Contrast %", 100.0, 0.0, 300.0, 0.0, 200.0, 0),
     slider("brightness", "Brightness %", 85.0, 0.0, 1000.0, 0.0, 300.0, 0),
-    color("color", "Color", [1.0, 0.97, 0.9, 1.0]),
+    color("color", "Color", [1.0, 1.0, 1.0, 1.0]),
     slider("earth", "Earth Glow %", 8.0, 0.0, 100.0, 0.0, 50.0, 0),
-    slider("glow", "Glow %", 25.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("glow", "Glow %", 50.0, 0.0, 1000.0, 0.0, 200.0, 0),
     slider("glowSize", "Glow Size", 40.0, 1.0, 5000.0, 1.0, 300.0, 1),
-    slider("halo", "Halo %", 6.0, 0.0, 1000.0, 0.0, 100.0, 0),
-    slider("haloSize", "Halo Size %", 400.0, 100.0, 3000.0, 100.0, 1000.0, 0),
+    slider("halo", "Halo %", 0.0, 0.0, 1000.0, 0.0, 100.0, 0),
+    slider("haloSize", "Halo Size %", 150.0, 100.0, 3000.0, 100.0, 1000.0, 0),
     color("haloTint", "Halo Tint", [0.7, 0.8, 1.0, 1.0]),
-    slider("atmos", "Atmosphere %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
-    slider("atmosSize", "Atmosphere Size", 200.0, 5.0, 10_000.0, 20.0, 1000.0, 1),
-    slider("atmosSpeed", "Atmosphere Speed", 0.3, 0.0, 50.0, 0.0, 3.0, 2),
+    slider("atmos", "Atmosphere %", 30.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("atmosSize", "Atmosphere Size", 960.0, 5.0, 10_000.0, 20.0, 1000.0, 1),
+    slider("atmosSpeed", "Atmosphere Speed", 1.0, 0.0, 50.0, 0.0, 3.0, 2),
     slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
     popup("combine", "Combine", &["Over", "Add", "Screen", "Moon Only", "Lighten", "Clear Shadow"], 0),
     slider("bg", "Background %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
@@ -60,11 +61,19 @@ pub const PARAMS: &[ParamDef] = &[
     slider("month", "Month", 12.0, 1.0, 12.0, 1.0, 12.0, 0),
     slider("day", "Day", 25.0, 1.0, 31.0, 1.0, 31.0, 0),
     slider("hour", "Hour (UTC)", 12.0, 0.0, 24.0, 0.0, 24.0, 1),
-    slider("gamma", "Surface Gamma", 1.0, 0.1, 10.0, 0.3, 3.0, 2),
+    slider("gamma", "Surface Gamma", 1.6, 0.1, 10.0, 0.3, 3.0, 2),
     slider("softness", "Edge Softness %", 0.0, 0.0, 100.0, 0.0, 100.0, 1),
     color("skyColor", "Sky Color", [0.0, 0.0, 0.0, 1.0]),
-    slider("fringe", "Halo Color Fringe %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
-    slider("turbulence", "Atmosphere Turbulence %", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("fringe", "Halo Color Fringe %", 5.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("turbulence", "Atmosphere Turbulence %", 60.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("minute", "Minute", 0.0, -100_000.0, 100_000.0, 0.0, 59.0, 0),
+    slider("gmt", "GMT Offset (hours)", 0.0, -14.0, 14.0, -12.0, 12.0, 1),
+    color("earthColor", "Earth Glow Color", [1.0, 1.0, 1.0, 1.0]),
+    checkbox("haloRing", "Halo As Ring", false),
+    slider("haloInner", "Ring Inner Softness %", 15.0, 1.0, 100.0, 1.0, 100.0, 0),
+    slider("haloOuter", "Ring Outer Softness %", 30.0, 1.0, 500.0, 1.0, 200.0, 0),
+    slider("haloSat", "Halo Saturation %", 100.0, 0.0, 800.0, 0.0, 300.0, 0),
+    slider("affectAlpha", "Affect Alpha %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -111,8 +120,10 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (cx, cy) = (fin(c[0], w as f64 * 0.7) as f32, fin(c[1], h as f64 * 0.3) as f32);
     let rad = (fin(p.f("size"), 160.0).clamp(1.0, 10_000.0) * s) as f32;
     let degrees = if p.b("useDate") {
+        // Local time as hour and minute, the offset taken off to make it UTC.
+        let shift = fin(p.f("minute"), 0.0).clamp(-100_000.0, 100_000.0) / 60.0 - fin(p.f("gmt"), 0.0).clamp(-14.0, 14.0);
         let whole = |id: &str, fb: f64, lo: f64, hi: f64| fin(p.f(id), fb).clamp(lo, hi).round() as i32;
-        phase_of(whole("year", 2026.0, 1800.0, 2200.0), whole("month", 12.0, 1.0, 12.0), whole("day", 25.0, 1.0, 31.0), fin(p.f("hour"), 12.0).clamp(0.0, 24.0))
+        phase_of(whole("year", 2026.0, 1800.0, 2200.0), whole("month", 12.0, 1.0, 12.0), whole("day", 25.0, 1.0, 31.0), fin(p.f("hour"), 12.0).clamp(0.0, 24.0) + shift)
     } else {
         fin(p.f("phase"), 140.0)
     };
@@ -130,7 +141,22 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let glow_size = (fin(p.f("glowSize"), 40.0).max(1.0) * s) as f32;
     let halo = pct("halo", 6.0, 1000.0) * lit_frac;
     let halo_r = rad * pct("haloSize", 400.0, 3000.0).max(1.0);
+    let halo_sat = pct("haloSat", 100.0, 800.0);
     let tint = p.color("haloTint");
+    let grey = (tint[0] + tint[1] + tint[2]) / 3.0;
+    let tint = if halo_sat == 1.0 { [tint[0], tint[1], tint[2]] } else { [0, 1, 2].map(|c| fast::max(grey + (tint[c] - grey) * halo_sat, 0.0)) };
+    let ring = p.b("haloRing");
+    let inner = pct("haloInner", 15.0, 100.0).max(0.01);
+    let outer = pct("haloOuter", 30.0, 500.0).max(0.01);
+    // A ring around the moon, soft inside and out, peaking at the Halo Size.
+    let ring_at = |q: f32| {
+        let t = fast::clamp(if q < 1.0 { (q - 1.0 + inner) / inner } else { 1.0 - (q - 1.0) / outer }, 0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let affect = pct("affectAlpha", 100.0, 100.0);
+    // Earth Glow's colour relative to the moon's own, since the surface is one channel.
+    let earth_col = p.color("earthColor");
+    let tinted = earth_col[..3] != [1.0; 3];
     let atmos = pct("atmos", 0.0, 100.0);
     let atmos_size = (fin(p.f("atmosSize"), 200.0).max(5.0) * s) as f32;
     let z = (fin(time, 0.0) * fin(p.f("atmosSpeed"), 0.3)) as f32;
@@ -178,13 +204,15 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let n = [u - gx * k * zz, v - gy * k * zz, zz];
         let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
         let mu0 = (n[0] * light[0] + n[1] * light[1] + n[2] * light[2]) / nl;
-        let lit = reflect(mu0, zz) + earth * (1.0 - fast::clamp(mu0 * 8.0, 0.0, 1.0));
+        let night = earth * (1.0 - fast::clamp(mu0 * 8.0, 0.0, 1.0));
+        let lit = reflect(mu0, zz) + night;
         let mut shade = lit * albedo;
         if gamma != 1.0 {
             shade = fast::max(shade, 0.0).powf(gamma);
         }
         let l = shade * bright;
-        [l, 0.0, 0.0, 1.0]
+        // How much of it is earthshine, to give it its own colour.
+        [l, if lit > 0.0 { l * night / lit } else { 0.0 }, 0.0, 1.0]
     });
     let atm = (atmos > 0.0).then(|| {
         coarse_field(bw, bh, grid_step(atmos_size / 4.0), |bx, by| {
@@ -193,7 +221,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         })
     });
     let glow_reach = rad + glow_size * 8.0;
-    let halo_reach = halo_r * 2.8;
+    let halo_reach = halo_r * if ring { 1.0 + outer } else { 2.8 };
     // The pixel loop twice over, with and without the finer controls: the interpreter pays for
     // every branch a loop carries, used or not.
     macro_rules! lay {
@@ -204,7 +232,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
                 let d = (dx * dx + dy * dy).sqrt();
                 // The disc, antialiased over one pixel.
-                let (mut m, mut cov) = (0.0f32, 0.0f32);
+                let (mut m, mut cov, mut shine) = (0.0f32, 0.0f32, 0.0f32);
                 if x >= x0 && x < x1 && y >= y0 && y < y1 {
                     let j = (y - y0) * bw + (x - x0);
                     cov = fast::clamp(rad - d + 0.5, 0.0, 1.0);
@@ -212,8 +240,12 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         cov = fast::min(cov, fast::clamp((rad - d) / (rad * soft * 0.5) + 0.02, 0.0, 1.0));
                     }
                     m = moon.get(j).map_or(0.0, |q| q[0]);
+                    if $extra && tinted {
+                        shine = moon.get(j).map_or(0.0, |q| q[1]);
+                    }
                     if let Some(a) = atm.as_ref().and_then(|a| a.get(j)) {
                         m *= a[0];
+                        shine *= a[0];
                     }
                 }
                 // Light around it.
@@ -226,11 +258,12 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 }
                 if halo > 0.0 && d < halo_reach {
                     let q = d / halo_r;
-                    if $extra && fringe > 0.0 {
+                    if fringe > 0.0 || ($extra && ring) {
                         // Red reaches a little further than green, blue less.
                         for ch in 0..3 {
                             let q = q / (1.0 + fringe * (1.0 - ch as f32));
-                            g[ch] += halo * (-q * q).exp() * bright * tint[ch];
+                            let shape = if $extra && ring { ring_at(q) } else { (-q * q).exp() };
+                            g[ch] += halo * shape * bright * tint[ch];
                         }
                     } else {
                         let k = halo * (-q * q).exp() * bright;
@@ -239,7 +272,13 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         }
                     }
                 }
-                let moon_px = [m * col[0] * cov, m * col[1] * cov, m * col[2] * cov, cov];
+                let mut moon_px = [m * col[0] * cov, m * col[1] * cov, m * col[2] * cov, cov];
+                if $extra && tinted {
+                    for ch in 0..3 {
+                        moon_px[ch] += shine * (earth_col[ch] - 1.0) * col[ch] * cov;
+                        moon_px[ch] = fast::max(moon_px[ch], 0.0);
+                    }
+                }
                 let mut base = [px[0] * bg, px[1] * bg, px[2] * bg, px[3]];
                 if $extra && has_sky {
                     for ch in 0..3 {
@@ -273,12 +312,15 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     o[ch] = if combine == 1 { o[ch] + g[ch] } else { o[ch] + fast::clamp(g[ch], 0.0, 1.0) * fast::max(1.0 - o[ch], 0.0) };
                 }
                 o[3] = fast::max(o[3], fast::clamp(fast::max(fast::max(g[0], g[1]), g[2]), 0.0, 1.0));
+                if $extra && affect < 1.0 {
+                    o[3] = px[3] + (o[3] - px[3]) * affect;
+                }
                 *px = o;
             }
         });
         };
     }
-    if has_sky || soft > 0.0 || fringe > 0.0 || combine > 3 {
+    if has_sky || soft > 0.0 || combine > 3 || ring || tinted || affect < 1.0 {
         lay!(true);
     } else {
         lay!(false);

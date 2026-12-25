@@ -59,7 +59,7 @@ use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const PARAMS: &[ParamDef] = &[
     PROGRESS,
-    popup("edgeStyle", "Edge Style", &["None", "Glow", "Burn", "Line"], 1),
+    popup("edgeStyle", "Edge Style", &["None", "Glow", "Burn", "Line"], 0),
     // Layer pixels.
     slider("size", "Size", 150.0, 2.0, 5000.0, 10.0, 800.0, 1),
     slider("detail", "Detail", 4.0, 1.0, 8.0, 1.0, 8.0, 1),
@@ -70,7 +70,7 @@ pub const PARAMS: &[ParamDef] = &[
     slider(
         "biasAmount",
         "Direction Strength",
-        50.0,
+        0.0,
         0.0,
         100.0,
         0.0,
@@ -97,11 +97,14 @@ pub const PARAMS: &[ParamDef] = &[
     slider("speed", "Evolution Speed", 0.0, -20.0, 20.0, -2.0, 2.0, 2),
     slider("seed", "Seed", 1.0, 0.0, 100_000.0, 0.0, 1000.0, 0),
     popup("transition", "Transition", &["Reveal Off", "Reveal On"], 0),
-    slider("stretch", "Width %", 100.0, 10.0, 1000.0, 25.0, 400.0, 0),
+    slider("stretch", "Width %", 250.0, 10.0, 1000.0, 25.0, 400.0, 0),
     slider("driftX", "Drift X", 0.0, -100.0, 100.0, -10.0, 10.0, 2),
     slider("driftY", "Drift Y", 0.0, -100.0, 100.0, -10.0, 10.0, 2),
     // Percent of the reveal range.
     slider("edgeShift", "Edge Shift", 0.0, -50.0, 50.0, -20.0, 20.0, 1),
+    // 1.23.0: where the clouds start, in patch sizes.
+    slider("shiftX", "Shift X", 0.0, -1000.0, 1000.0, -10.0, 10.0, 2),
+    slider("shiftY", "Shift Y", 0.0, -1000.0, 1000.0, -10.0, 10.0, 2),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -211,9 +214,12 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         if v.is_finite() { v.clamp(lo, hi) } else { d }
     };
     let shift = if style == EdgeStyle::None { 0.0 } else { (fin("edgeShift", 0.0, -50.0, 50.0) / 100.0) as f32 };
-    let stretch = fin("stretch", 100.0, 10.0, 1000.0) / 100.0;
+    let stretch = fin("stretch", 250.0, 10.0, 1000.0) / 100.0;
     // Patches drift as the transition runs.
-    let drift = [fin("driftX", 0.0, -100.0, 100.0) * f64::from(prog), fin("driftY", 0.0, -100.0, 100.0) * f64::from(prog)];
+    let drift = [
+        fin("shiftX", 0.0, -1000.0, 1000.0) + fin("driftX", 0.0, -100.0, 100.0) * f64::from(prog),
+        fin("shiftY", 0.0, -1000.0, 1000.0) + fin("driftY", 0.0, -100.0, 100.0) * f64::from(prog),
+    ];
     let th = threshold(prog, 0.5 * soft + ew + shift.abs());
     let ec = p.color("edgeColor");
     let gain = p.f("edgeIntensity") as f32;

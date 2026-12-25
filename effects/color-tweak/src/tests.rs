@@ -27,7 +27,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_ColorTweak");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 17 + 4 + 20);
+    assert_eq!(flat_len(PARAMS), 17 + 4 + 20 + 17 + 4);
 }
 
 #[test]
@@ -114,4 +114,22 @@ fn keep_luma_invert_modes_posterize_and_solarize_extras() {
     assert!((grey(0.3, &[("solarize", &[50.0]), ("solarBright", &[200.0])]) - 0.6).abs() < 2e-3);
     let flat = with(PARAMS, [1.0, 1.0], &[("flickerWave", &[50.0]), ("flickerWaveFreq", &[1.0])]);
     assert!((flicker_gain(&Params::new(PARAMS, &flat), 0.25)[0] - 1.5).abs() < 1e-5);
+}
+
+#[test]
+fn alpha_from_gamma_and_per_color_settings() {
+    let img = Image { width: 2, height: 1, data: vec![[0.2, 0.3, 0.4, 0.5], [0.0; 4]] };
+    let inv = run(&img, &[("invertAlpha", &[1.0])]).data;
+    assert!((inv[0][3] - 0.5).abs() < 1e-6 && inv[1] == [0.0, 0.0, 0.0, 1.0], "{inv:?}");
+    let red = run(&img, &[("alphaFrom", &[1.0])]).data[0];
+    assert!((red[3] - 0.4).abs() < 1e-5 && (red[0] - 0.16).abs() < 1e-5, "{red:?}");
+    // From Gamma 2 squares-roots back: 0.5 with From Gamma 2 is 0.25.
+    assert!(close(one([0.5; 3], &[("fromGamma", &[2.0])]), [0.25; 3]));
+    let t = one([0.6; 3], &[("threshold", &[1.0]), ("softR", &[1000.0]), ("thresholdAdd", &[0.0, 0.0, 0.2, 1.0])]);
+    assert!(t[0] < t[1] && (t[2] - 1.2).abs() < 2e-3, "{t:?}");
+    let p = one([0.4; 3], &[("levels", &[2.0]), ("posterShiftR", &[30.0])]);
+    assert!(p[0] != p[1], "{p:?}");
+    let flat = with(PARAMS, [1.0, 1.0], &[("flickerWave", &[50.0]), ("flickerWaveFreq", &[1.0]), ("wavePhaseG", &[180.0]), ("flickerB", &[0.0])]);
+    let g = flicker_gain(&Params::new(PARAMS, &flat), 0.25);
+    assert!((g[0] - 1.5).abs() < 1e-5 && (g[1] - 0.5).abs() < 1e-5 && g[2] == 1.0, "{g:?}");
 }

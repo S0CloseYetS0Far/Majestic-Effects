@@ -51,7 +51,7 @@
 
 use majestic_core::color::mix;
 use majestic_core::params::{
-    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider,
+    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, point, popup, slider,
 };
 use majestic_core::color::luma;
 use majestic_core::sample::{Edge, Padded, Wrap};
@@ -89,6 +89,10 @@ pub const PARAMS: &[ParamDef] = &[
     slider("lumaWarp", "Brightness Warp", 0.0, -1000.0, 1000.0, -60.0, 60.0, 1),
     slider("warpSmooth", "Brightness Warp Smoothness", 12.0, 0.5, 500.0, 1.0, 60.0, 1),
     slider("steps", "Spectrum Steps", 1.0, 1.0, 32.0, 1.0, 16.0, 0),
+    // The colours of the two ends and the middle of the Spectrum Steps.
+    color("spectrumA", "Spectrum Color 1", [1.0, 0.0, 0.0, 1.0]),
+    color("spectrumB", "Spectrum Color 2", [0.0, 1.0, 0.0, 1.0]),
+    color("spectrumC", "Spectrum Color 3", [0.0, 0.0, 1.0, 1.0]),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -245,13 +249,15 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     });
     // The spectrum: where each step sits between the red, green and blue shifts, and how much
     // it counts in each colour.
+    let tints = ["spectrumA", "spectrumB", "spectrumC"].map(|id| p.color(id));
     let spectrum: Vec<(f32, [f32; 3])> = if steps < 3 {
         Vec::new()
     } else {
         let at = |i: usize| {
             let t = i as f32 / (steps - 1) as f32;
             let shift = if t < 0.5 { wt[0] + (wt[1] - wt[0]) * 2.0 * t } else { wt[1] + (wt[2] - wt[1]) * (2.0 * t - 1.0) };
-            (shift, [(1.0 - 2.0 * t).max(0.0), 1.0 - (2.0 * t - 1.0).abs(), (2.0 * t - 1.0).max(0.0)])
+            let share = [(1.0 - 2.0 * t).max(0.0), 1.0 - (2.0 * t - 1.0).abs(), (2.0 * t - 1.0).max(0.0)];
+            (shift, [0, 1, 2].map(|c| (0..3).map(|k| share[k] * tints[k][c].clamp(0.0, 100.0)).sum()))
         };
         let mut all: Vec<(f32, [f32; 3])> = (0..steps).map(at).collect();
         for c in 0..3 {
@@ -304,6 +310,20 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         Wrap::No => src.at(x, y),
         _ => src.at(wrap.fold(x, wf), wrap.fold(y, hf)),
     };
+    // More than 16 steps read the nearest pixel: they overlap so much that it does not show, and
+    // four reads a step would pass the host's render budget.
+    let near = if spectrum.len() > 16 { majestic_core::par::to_vec(frame.pixels) } else { Vec::new() };
+    // The pixel at (x, y) under the edge mode (a coordinate left of or above the frame truncates
+    // to the first pixel only after the range test).
+    let nearest = |x: f32, y: f32| -> [f32; 4] {
+        let (x, y) = match wrap {
+            Wrap::No if edges == 0 && !(0.0..wf).contains(&x) => return [0.0; 4],
+            Wrap::No if edges == 0 && !(0.0..hf).contains(&y) => return [0.0; 4],
+            Wrap::No => (x, y),
+            _ => (wrap.fold(x, wf), wrap.fold(y, hf)),
+        };
+        near.get((y as usize).min(h.saturating_sub(1)) * w + (x as usize).min(w - 1)).copied().unwrap_or([0.0; 4])
+    };
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (y, row) in band
             .chunks_exact_mut(w)
@@ -341,6 +361,14 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                         let s = sample(px - wt[ch] * sx, py - wt[ch] * sy);
                         out[ch] = s[ch];
                         out[3] = out[3].max(s[3]);
+                    }
+                } else if !near.is_empty() {
+                    for (k, share) in &spectrum {
+                        let s = nearest(px - k * sx, py - k * sy);
+                        out[0] += s[0] * share[0];
+                        out[1] += s[1] * share[1];
+                        out[2] += s[2] * share[2];
+                        out[3] = majestic_core::fast::max(out[3], s[3]);
                     }
                 } else {
                     for (k, share) in &spectrum {

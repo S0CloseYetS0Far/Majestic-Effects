@@ -45,7 +45,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["category"], "Majestic VFX");
     // 13 one-value parameters of 1.20.0 and before (one a point), then the adjustments and
     // the newer ones (three of them colours).
-    assert_eq!(flat_len(PARAMS), 14 + 10 + 10 + 3 * 4);
+    assert_eq!(flat_len(PARAMS), 14 + 10 + 10 + 3 * 4 + 6);
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn golden_images() {
     let got = vec![
         (
             "turbulent",
-            summary(&run(&card, &[("amount", &[6.0]), ("size", &[24.0])]), 1.0),
+            summary(&run(&card, &[("amount", &[6.0]), ("size", &[24.0]), ("complexity", &[4.0])]), 1.0),
         ),
         (
             "turbulent_rough_repeat",
@@ -287,7 +287,7 @@ fn golden_images() {
                         ("style", &[1.0]),
                         ("amount", &[5.0]),
                         ("size", &[30.0]),
-                        ("seed", &[42.0]),
+                        ("complexity", &[4.0]), ("seed", &[42.0]),
                     ],
                 ),
                 1.0,
@@ -387,4 +387,22 @@ fn color_smear_fringes_edges_and_keeps_the_middle() {
     assert!(split(40) < 0.1, "centre {}", split(40));
     assert!((60..78).map(split).fold(0.0, f32::max) > 0.3, "edges fringe");
     assert_eq!(run(&img, &[("style", &[3.0]), ("smearAmount", &[0.0])]).data[40 * w + 70][0], img.data[40 * w + 70][0]);
+}
+
+#[test]
+fn many_smear_steps_look_like_few_and_the_new_smear_controls_work() {
+    let card = test_card(false);
+    let smear = |set: &[(&str, &[f64])]| run(&card, &[&[("style", &[3.0][..])], set].concat());
+    // 60 steps are drawn at every other pixel; on average they match 20 at every pixel.
+    let (a, b) = (smear(&[("smearSteps", &[20.0])]), smear(&[("smearSteps", &[60.0])]));
+    let off: f32 = a.data.iter().zip(&b.data).map(|(p, q)| (p[1] - q[1]).abs()).sum::<f32>() / a.data.len() as f32;
+    assert!(off < 0.03, "{off}");
+    let plain = smear(&[]);
+    assert!(max_diff(&plain, &smear(&[("smearCenter", &[0.0, 0.0])])) > 0.1);
+    assert!(max_diff(&plain, &smear(&[("smearBrightness", &[50.0])])) > 0.1);
+    let uneven: &[(&str, &[f64])] = &[("color1", &[0.2, 0.0, 0.0, 1.0])];
+    assert!(max_diff(&smear(uneven), &smear(&[uneven, &[("whiteBalance", &[0.0])]].concat())) > 0.1);
+    let double = |set: &[(&str, &[f64])]| run(&card, &[&[("style", &[2.0][..]), ("size", &[24.0])], set].concat());
+    assert_ne!(double(&[]), double(&[("complexityB", &[4.0])]));
+    assert_ne!(double(&[]), double(&[("seedB", &[7.0])]));
 }

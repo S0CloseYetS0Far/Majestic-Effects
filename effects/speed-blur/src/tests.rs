@@ -51,7 +51,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_SpeedBlur");
     assert_eq!(v["category"], "Majestic VFX");
     // 8 one-value parameters and one point.
-    assert_eq!(flat_len(PARAMS), 35);
+    assert_eq!(flat_len(PARAMS), 36);
 }
 
 #[test]
@@ -614,4 +614,45 @@ fn shift_per_colour_length_and_shape() {
     assert_ne!(go(&[("shape", &[2.0])]), tri);
     // A shift works without any length.
     assert!((cx(&go(&[("length", &[0.0]), ("shift", &[5.0])]), 0) - cx(&img, 0) - 5.0).abs() < 0.5);
+}
+
+#[test]
+fn whole_turns_keep_the_shift() {
+    let img = dot(64, 64, 32, 32, 2);
+    let set: &[(&str, &[f64])] = &[("type", &[3.0]), ("fromDist", &[1.0]), ("toDist", &[1.0]), ("toRotate", &[360.0]), ("toX", &[16.0])];
+    let out = run(&img, 1.0, set);
+    let same = run(&img, 1.0, &set[..4]);
+    assert!(total(&out, 3) > 0.0 && max_diff(&out, &same) > 0.01);
+    assert!(centroid(&out, 3)[0] > centroid(&same, 3)[0] + 1.0);
+}
+
+#[test]
+fn black_and_white_output_has_no_colour() {
+    let out = run(&test_card(false), 1.0, &[("colour", &[1.0])]);
+    assert!(out.data.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
+}
+
+#[test]
+fn big_long_streaks_stay_sharp_where_nothing_moves() {
+    // 1.2 Mpx and a path over 400 px: made at reduced size, the still point redone in full.
+    let mut img = Image::new(1200, 1000);
+    for (i, p) in img.data.iter_mut().enumerate() {
+        let v = ((i % 1200 + i / 1200) % 2) as f32;
+        *p = [v, v, v, 1.0];
+    }
+    let out = run(&img, 1.0, &[("type", &[3.0]), ("toDist", &[3.0])]);
+    // Near the still point, against a dense average of the zoom (distance 1 to 1/3).
+    for (x, y) in [(600, 500), (602, 501), (605, 497)] {
+        let (dx, dy) = (x as f64 + 0.5 - 600.0, y as f64 + 0.5 - 500.0);
+        let want: f32 = (0..2000)
+            .map(|k| {
+                let r = 3f64.powf((f64::from(k) + 0.5) / 2000.0);
+                bilinear_edge(&img, 600.0 + r * dx, 500.0 + r * dy, Edge::Transparent)[0]
+            })
+            .sum::<f32>()
+            / 2000.0;
+        let got = out.data[y * 1200 + x][0];
+        assert!((got - want).abs() < 0.08, "({x}, {y}): {got} {want}");
+    }
+    assert!((out.data[420 * 1200 + 500][0] - 0.5).abs() < 0.1, "further out it is blurred");
 }

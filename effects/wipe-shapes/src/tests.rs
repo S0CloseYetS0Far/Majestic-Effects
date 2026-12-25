@@ -24,7 +24,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_WipeShapes");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 8 + 1 + 4 + 12 + 4);
+    assert_eq!(flat_len(PARAMS), 8 + 1 + 4 + 12 + 4 + 12);
 }
 
 #[test]
@@ -72,6 +72,15 @@ fn every_extra_setting_changes_the_wipe_and_keeps_the_ends() {
         (10.0, "edgeOpacity", 30.0),
         (10.0, "edgeShift", 8.0),
         (10.0, "glow", 100.0),
+        (10.0, "edgeHardness", 100.0),
+        (4.0, "shiftX", 7.0),
+        (4.0, "shiftY", 7.0),
+        (6.0, "octaves", 6.0),
+        (12.0, "octaves", 6.0),
+        (3.0, "ringBulge", 80.0),
+        (4.0, "radialGradient", 100.0),
+        (4.0, "radialGradient", -100.0),
+        (8.0, "moireSpread", 300.0),
     ];
     let go = |set: &[(&str, &[f64])]| {
         let img = white();
@@ -92,4 +101,9 @@ fn every_extra_setting_changes_the_wipe_and_keeps_the_ends() {
     let on: &[(&str, &[f64])] = &[("transition", &[1.0])];
     assert!(go(&[on, &[("progress", &[0.0])]].concat()).data.iter().all(|p| *p == [0.0; 4]));
     assert_eq!(go(&[on, &[("progress", &[100.0])]].concat()), white());
+    // Glow settings, on top of a glow.
+    let lit: &[(&str, &[f64])] = &[("pattern", &[10.0]), ("progress", &[50.0]), ("glow", &[100.0])];
+    for (id, v) in [("glowRed", 0.0), ("glowNoise", 100.0)] {
+        assert!(go(&[lit, &[(id, &[v])]].concat()) != go(lit), "{id}");
+    }
 }

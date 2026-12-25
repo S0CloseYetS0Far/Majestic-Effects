@@ -20,8 +20,9 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Textures");
     assert_eq!(v["category"], "Majestic VFX");
-    // 11 original parameters (18 values) and 22 newer ones (one of them a colour).
-    assert_eq!(flat_len(PARAMS), 18 + 22 + 3);
+    // 11 original parameters (18 values), 22 newer ones (one of them a colour), then two
+    // switches, two colours and two sliders.
+    assert_eq!(flat_len(PARAMS), 18 + 22 + 3 + 12);
 }
 
 #[test]
@@ -87,6 +88,9 @@ fn the_new_controls_work() {
         }
     }
     assert_ne!(base(11.0, &[("lightAngle", &[90.0])], 0.0), base(11.0, &[], 0.0));
+    assert_ne!(base(1.0, &[("moireX", &[1.0])], 0.0), base(1.0, &[], 0.0));
+    assert_ne!(base(9.0, &[("useMiddle2", &[1.0])], 0.0), base(9.0, &[], 0.0));
+    assert_ne!(base(9.0, &[("useMiddle3", &[1.0])], 0.0), base(9.0, &[], 0.0));
     for id in ["shiftX", "shiftY", "phaseSpeed"] {
         let still: &[(&str, &[f64])] = &[("speed", &[0.0])];
         let moving = [still, &[(id, &[1.0][..])]].concat();
@@ -116,4 +120,31 @@ fn hostile_values_and_tiny_frames() {
     }
     let one = Image { width: 1, height: 1, data: vec![[0.0; 4]] };
     run(&one, &[("glow", &[100.0])], 0.0);
+}
+
+/// Full detail is built row by row or octave by octave: the same noise as one point at a time,
+/// and safe on frames of any size.
+#[test]
+fn detailed_noise_matches_the_plain_formula() {
+    let o = run(&blank(), &[("kind", &[10.0]), ("complexity", &[8.0])], 0.0);
+    let g = Gradient::new(0);
+    // `value` asks the noise one point at a time, which rounds negative coordinates more
+    // coarsely: close, not equal.
+    let mut sum = 0.0;
+    let mut n = 0.0;
+    for i in (0..9600).step_by(37) {
+        let (u, v) = (((i % 120) as f32 + 0.5 - 60.0) / 120.0, ((i / 120) as f32 + 0.5 - 40.0) / 120.0);
+        let want = 0.04 + 0.96 * value(10, u, v, 0.0, 8.0, &g, 0);
+        assert!((o.data[i][0] - want).abs() < 0.05, "{i}: {} {want}", o.data[i][0]);
+        sum += (o.data[i][0] - want).abs();
+        n += 1.0;
+    }
+    assert!(sum / n < 0.008, "{}", sum / n);
+    for (w, h) in [(0, 0), (1, 1), (3, 2), (17, 9)] {
+        let img = Image { width: w, height: h, data: vec![[0.0; 4]; w * h] };
+        for kind in 0..KINDS.len() {
+            run(&img, &[("kind", &[kind as f64]), ("complexity", &[8.0]), ("rotate", &[20.0]), ("warp", &[200.0])], 1.0);
+            run(&img, &[("kind", &[kind as f64]), ("complexity", &[8.0])], 1.0);
+        }
+    }
 }

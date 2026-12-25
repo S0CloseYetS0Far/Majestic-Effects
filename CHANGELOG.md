@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.23.0 — 2026-12-25
+
+**No more crashes and hangs.** Every effect was run with about 3,500 random and extreme settings,
+frame sizes, times and pictures (278,000 renders), in a build that checks every calculation. That
+found and fixed:
+
+* **M_Glint** could do nothing at all in Standard mode, even at its defaults, on busy pictures or
+  small previews: it went over EffectCraft's time limit, and EffectCraft then drops the effect.
+* Seven more effects did the same at high settings: M_Blur, M_LightDissolve, M_NoiseWarp,
+  M_Sparkles, M_Sharpen, M_SpeedBlur and M_WarpTools. All 64 Standard effects now stay within the
+  time limit with any slider at its end.
+* M_EmulsionGrain and M_MuzzleFlash crashed with extreme sizes, M_EdgeBlur and M_PaintStyle could
+  hang, and very large angles, times and positions could give broken pixels in several effects.
+* Large blurs with repeated, tiled or mirrored edges need far less memory (M_Mosaic, M_Zebra,
+  M_Dissolve and M_SwishPan could run out of it on 4K frames in Standard mode).
+
+**Slow settings are much faster.** With one slider at a time at its end, in Fast mode at 1080p, 130
+settings took more than 90 ms (up to 456 ms); now it's about 40, and none takes more than 200 ms. Some examples: M_TrackedWhip
+127 → 34 ms at its defaults, M_SpeedBlur *From - To* 405 → 60 ms, M_Textures with full complexity
+456 → 150 ms, M_LensWarp *Puddle* 250 → 30 ms, M_Feedback 139 → 80 ms at its defaults.
+
+**Closer to the effects they stand in for.** About 425 new controls in 61 effects (the guide lists
+them under each effect), and newly added effects start with the documented default values: big
+seven-sided yellow M_BokehLights, a composited glass facet in M_PrismLens, curved and tapered
+M_Lightning, picture-coloured M_NeonEdges, a wider M_BloomGlow, eight-point M_Sparkles, hard-edged
+M_NoiseReveal, M_ShapeReveal and M_WipeShapes, a white-to-black M_ColorRamp, a turning M_Kaleido
+and others.
+
+**Projects you already have** keep their look, with small exceptions:
+
+* M_Textures and M_CloudsFX at full detail differ in the finest grain, and M_NoiseWarp *Color
+  Smear*, M_WarpTools *Echo Repeat* (both above 20 steps) and M_SpeedBlur *From - To* are slightly
+  softer.
+* M_MotionTransition: the colour fringe of Hyper Push, Hyper Pull and Swish 3D is added after the
+  blur.
+* M_SpeedBlur *From - To* now moves the picture when a shift is combined with whole turns.
+* Projects saved with 1.20 or older don't contain some later controls and take the new default
+  values for them: M_BokehLights, M_Sparkles, M_LightDissolve, M_Dust, M_PrismLens, M_MuzzleFlash,
+  M_Lightning, M_Luna, M_NightSky, M_GlowFX, M_Dissolve, M_TimeTools and others can look different.
+* The included presets keep the look they had.
+
+New for developers: the helper's `--stress` and `--worst`, and `--sweep` in `tools/bench`.
+
 ## 1.22.0 — 2026-12-25
 
 **The effects behave much more like the ones they stand in for.** 77 of the 78 effects have new

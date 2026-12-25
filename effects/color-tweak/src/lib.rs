@@ -21,7 +21,10 @@
 //! or only the colour; posterize steps can be shifted, softened and keep the colour; solarize
 //! has its own brightness; flicker has a steady wave.
 //!
-//! *Mix* blends with the original. Alpha is never changed.
+//! Alpha can be taken from another source, scaled, offset and inverted; *From Gamma* undoes a
+//! gamma first; threshold, posterize steps and flicker can differ per colour.
+//!
+//! *Mix* blends with the original. Alpha only changes through the Alpha controls.
 
 #![deny(
     clippy::unwrap_used,
@@ -35,7 +38,7 @@
 
 use majestic_core::finish::FILTER;
 use majestic_core::color::luma;
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, join, popup, slider};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, join, popup, slider};
 use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const CHANNELS: &[&str] = &["R G B", "R B G", "G R B", "G B R", "B R G", "B G R", "Red Only", "Green Only", "Blue Only"];
@@ -81,6 +84,24 @@ const OWN: &[ParamDef] = &[
     slider("solarBright", "Solarize Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
     slider("flickerWave", "Flicker Wave %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("flickerWaveFreq", "Flicker Wave Frequency (Hz)", 5.0, 0.0, 120.0, 0.0, 30.0, 2),
+    popup("alphaFrom", "Alpha From", SOURCES, 0),
+    slider("scaleA", "Alpha Scale %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("offsetA", "Alpha Offset %", 0.0, -800.0, 200.0, -50.0, 50.0, 1),
+    checkbox("invertAlpha", "Invert Alpha", false),
+    slider("fromGamma", "From Gamma", 1.0, 0.1, 10.0, 0.2, 5.0, 2),
+    color("thresholdAdd", "Threshold Add Color", [0.0, 0.0, 0.0, 1.0]),
+    slider("softR", "Threshold Red Softness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("softG", "Threshold Green Softness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("softB", "Threshold Blue Softness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("posterShiftR", "Posterize Red Shift %", 0.0, -100.0, 100.0, -50.0, 50.0, 0),
+    slider("posterShiftG", "Posterize Green Shift %", 0.0, -100.0, 100.0, -50.0, 50.0, 0),
+    slider("posterShiftB", "Posterize Blue Shift %", 0.0, -100.0, 100.0, -50.0, 50.0, 0),
+    slider("flickerR", "Flicker Red %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("flickerG", "Flicker Green %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("flickerB", "Flicker Blue %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    angle("wavePhaseR", "Flicker Wave Red Phase", 0.0),
+    angle("wavePhaseG", "Flicker Wave Green Phase", 0.0),
+    angle("wavePhaseB", "Flicker Wave Blue Phase", 0.0),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
 
@@ -163,7 +184,14 @@ pub struct Tweak {
     offset: [f32; 3],
     keep_luma: bool,
     invert_what: usize,
-    poster_shift: f32,
+    poster_shift: [f32; 3],
+    from_gamma: Option<Gamma>,
+    alpha_from: usize,
+    scale_a: f32,
+    offset_a: f32,
+    invert_a: bool,
+    thresh_add: [f32; 3],
+    thresh_soft: [(f32, f32); 3],
     poster_soft: f32,
     poster_keep: f32,
     solar_bright: f32,
@@ -197,7 +225,17 @@ impl Tweak {
             offset: each(["offsetR", "offsetG", "offsetB"], 0.0, -800.0, 200.0).map(|v| v / 100.0),
             keep_luma: p.b("keepLuma"),
             invert_what: p.e("invertWhat"),
-            poster_shift: f("posterShift", 0.0, -100.0, 100.0) / 100.0,
+            poster_shift: each(["posterShiftR", "posterShiftG", "posterShiftB"], 0.0, -100.0, 100.0).map(|v| (v + f("posterShift", 0.0, -100.0, 100.0)) / 100.0),
+            from_gamma: Some(f("fromGamma", 1.0, 0.1, 10.0)).filter(|g| *g != 1.0).map(|g| Gamma::new(1.0 / g)),
+            alpha_from: p.e("alphaFrom"),
+            scale_a: f("scaleA", 100.0, 0.0, 1000.0) / 100.0,
+            offset_a: f("offsetA", 0.0, -800.0, 200.0) / 100.0,
+            invert_a: p.b("invertAlpha"),
+            thresh_add: {
+                let c = p.color("thresholdAdd");
+                [c[0], c[1], c[2]].map(|v| if v.is_finite() { v.clamp(0.0, 4.0) } else { 0.0 })
+            },
+            thresh_soft: each(["softR", "softG", "softB"], 100.0, 0.0, 1000.0).map(|k| (level - soft * k / 100.0, level + soft * k / 100.0)),
             poster_soft: f("posterSoft", 0.0, 0.0, 100.0) / 100.0,
             poster_keep: f("posterKeep", 0.0, 0.0, 100.0) / 100.0,
             solar_bright: f("solarBright", 100.0, 0.0, 1000.0) / 100.0,
@@ -226,6 +264,26 @@ impl Tweak {
             && self.solar.is_none()
             && self.threshold.is_none()
             && !self.invert
+            && self.from_gamma.is_none()
+            && !self.changes_alpha()
+    }
+
+    fn changes_alpha(&self) -> bool {
+        self.alpha_from != 0 || self.scale_a != 1.0 || self.offset_a != 0.0 || self.invert_a
+    }
+
+    /// The new alpha of a pixel with straight colour `rgb`.
+    pub fn alpha(&self, rgb: [f32; 3], a: f32) -> f32 {
+        let v = match self.alpha_from {
+            1..=3 => rgb[self.alpha_from - 1],
+            5 => luma(rgb),
+            6 => 1.0,
+            7 => 0.0,
+            _ => a,
+        };
+        let v = v * self.scale_a + self.offset_a * (1.0 - v).max(0.0);
+        let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        if self.invert_a { 1.0 - v } else { v }
     }
 
     /// The adjusted straight colour of an opaque pixel.
@@ -246,6 +304,9 @@ impl Tweak {
                 7 => 0.0,
                 _ => before[i],
             });
+        }
+        if let Some(g) = &self.from_gamma {
+            c = c.map(|v| g.at(v));
         }
         let kept = self.keep_luma.then(|| luma(c));
         if let Some(m) = &self.hue {
@@ -270,8 +331,8 @@ impl Tweak {
         }
         if self.levels >= 2.0 {
             let n = self.levels - 1.0;
-            let step = |v: f32| {
-                let x = v.clamp(0.0, 1.0) * n + self.poster_shift;
+            let step = |v: f32, shift: f32| {
+                let x = v.clamp(0.0, 1.0) * n + shift;
                 let i = (x + 0.5).floor();
                 // Smoothness widens the jump between two steps into a ramp centred on it.
                 let d = x + 0.5 - i;
@@ -283,15 +344,18 @@ impl Tweak {
                 } else {
                     i
                 };
-                ((i - self.poster_shift) / n).clamp(0.0, 1.0)
+                ((i - shift) / n).clamp(0.0, 1.0)
             };
             if self.poster_keep > 0.0 {
                 // Step only the brightness and scale the colour to it.
                 let l = luma(c);
-                let k = if l > 1e-6 { step(l) / l } else { 0.0 };
-                c = c.map(|v| step(v) + (v * k - step(v)) * self.poster_keep);
+                let k = if l > 1e-6 { step(l, self.poster_shift[0]) / l } else { 0.0 };
+                c = [0, 1, 2].map(|i| {
+                    let own = step(c[i], self.poster_shift[i]);
+                    own + (c[i] * k - own) * self.poster_keep
+                });
             } else {
-                c = c.map(step);
+                c = [0, 1, 2].map(|i| step(c[i], self.poster_shift[i]));
             }
         }
         if let Some(t) = self.solar {
@@ -300,9 +364,9 @@ impl Tweak {
                 (if v <= t { v } else { t * (1.0 - v) / (1.0 - t) }) * self.solar_bright
             });
         }
-        if let Some((lo, hi)) = self.threshold {
-            let v = smoothstep(lo, hi, luma(c));
-            c = [v; 3];
+        if self.threshold.is_some() {
+            let l = luma(c);
+            c = [0, 1, 2].map(|i| smoothstep(self.thresh_soft[i].0, self.thresh_soft[i].1, l) + self.thresh_add[i]);
         }
         if self.invert {
             let c0 = c.map(|v| v.clamp(0.0, 1.0));
@@ -324,13 +388,17 @@ pub fn flicker_gain(p: &Params, t: f64) -> [f32; 3] {
     let amp = (fin(p.f("flicker"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
     let camp = (fin(p.f("colorFlicker"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
     let wave_amp = (fin(p.f("flickerWave"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
-    let wave = if wave_amp > 0.0 {
-        wave_amp * (fin(t, 0.0) * fin(p.f("flickerWaveFreq"), 5.0).clamp(0.0, 120.0) * std::f64::consts::TAU).sin() as f32
-    } else {
-        0.0
-    };
+    let own = ["flickerR", "flickerG", "flickerB"].map(|id| (fin(p.f(id), 100.0).clamp(0.0, 1000.0) / 100.0) as f32);
+    let wave = ["wavePhaseR", "wavePhaseG", "wavePhaseB"].map(|id| {
+        if wave_amp > 0.0 {
+            let turns = fin(t, 0.0) * fin(p.f("flickerWaveFreq"), 5.0).clamp(0.0, 120.0);
+            wave_amp * (turns * std::f64::consts::TAU - fin(p.f(id), 0.0).to_radians()).sin() as f32
+        } else {
+            0.0
+        }
+    });
     if amp <= 0.0 && camp <= 0.0 {
-        return [1.0 + wave; 3].map(|g| g.max(0.0));
+        return [0, 1, 2].map(|c| (1.0 + wave[c] * own[c]).max(0.0));
     }
     let rate = fin(p.f("flickerRate"), 12.0).clamp(0.1, 120.0);
     let smooth = (fin(p.f("flickerSmooth"), 50.0).clamp(0.0, 100.0) / 100.0) as f32;
@@ -342,8 +410,8 @@ pub fn flicker_gain(p: &Params, t: f64) -> [f32; 3] {
     let k = k * k * (3.0 - 2.0 * k);
     let at = |n: f64, ch: u32| majestic_core::noise::unit(majestic_core::noise::hash2(n as i64 as u32, ch, seed)) * 2.0 - 1.0;
     let v = |ch: u32| at(i, ch) + (at(i + 1.0, ch) - at(i, ch)) * k;
-    let base = v(0) * amp * 0.6 + wave;
-    [1.0 + base + v(1) * camp * 0.4, 1.0 + base + v(2) * camp * 0.4, 1.0 + base + v(3) * camp * 0.4].map(|g| g.max(0.0))
+    let base = v(0) * amp * 0.6;
+    [0, 1, 2].map(|c| (1.0 + (base + wave[c] + v(c as u32 + 1) * camp * 0.4) * own[c]).max(0.0))
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
@@ -363,21 +431,25 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     if t.is_identity() && fg == [1.0; 3] {
         return Ok(());
     }
+    let alpha = t.changes_alpha();
     majestic_core::par::rows(frame.pixels, frame.width, |_, band| {
         for px in band.iter_mut() {
             let a = px[3];
-            if a <= 1e-6 {
+            // A new alpha can also show a pixel that was clear (it has no colour: black).
+            if a <= 1e-6 && !alpha {
                 continue;
             }
-            let rgb = [px[0] / a, px[1] / a, px[2] / a];
+            let rgb = if a > 1e-6 { [px[0] / a, px[1] / a, px[2] / a] } else { [0.0; 3] };
+            let na = if alpha { a + (t.alpha(rgb, a) - a) * mix } else { a };
             let mut c = t.apply_at(rgb, a);
             for i in 0..3 {
                 c[i] *= fg[i];
             }
             for i in 0..3 {
                 let v = rgb[i] + (c[i] - rgb[i]) * mix;
-                px[i] = if v.is_finite() { v * a } else { 0.0 };
+                px[i] = if v.is_finite() { v * na } else { 0.0 };
             }
+            px[3] = na;
         }
     });
     Ok(())

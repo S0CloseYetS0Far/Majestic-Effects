@@ -31,48 +31,48 @@ ORANGE = [1.0, 0.55, 0.15, 1.0]
 # name: [(effect, {param: value}, {param: [(seconds, value), ...]})]
 PRESETS = {
     # ---- transitions out (0 -> 100 %) and in (100 -> 0 %)
-    'Burn Away': [('M_NoiseReveal', {'edgeStyle': 2, 'size': 120, 'edgeWidth': 8, 'edgeColor': ORANGE}, {'progress': [(0, 0), (1.5, 100)]})],
-    'Burn In': [('M_NoiseReveal', {'edgeStyle': 2, 'size': 120, 'edgeWidth': 8, 'edgeColor': ORANGE}, {'progress': [(0, 100), (1.5, 0)]})],
-    'Magic Dissolve Out': [('M_NoiseReveal', {'edgeStyle': 1, 'bias': 2, 'biasAmount': 40, 'edgeColor': [0.35, 0.75, 1.0, 1.0], 'edgeIntensity': 3, 'speed': 0.3}, {'progress': [(0, 0), (2, 100)]})],
-    'Magic Dissolve In': [('M_NoiseReveal', {'edgeStyle': 1, 'bias': 2, 'biasAmount': 40, 'edgeColor': [0.35, 0.75, 1.0, 1.0], 'edgeIntensity': 3, 'speed': 0.3}, {'progress': [(0, 100), (2, 0)]})],
-    'Soft Dissolve Out': [('M_NoiseReveal', {'edgeStyle': 0, 'bias': 0, 'size': 60, 'softness': 15}, {'progress': [(0, 0), (1, 100)]})],
-    'Star Iris Out': [('M_ShapeReveal', {'shape': 5, 'count': 5, 'feather': 4, 'edgeWidth': 4}, {'progress': [(0, 0), (1, 100)]})],
+    'Burn Away': [('M_NoiseReveal', {'stretch': 100, 'biasAmount': 50, 'edgeStyle': 2, 'size': 120, 'edgeWidth': 8, 'edgeColor': ORANGE}, {'progress': [(0, 0), (1.5, 100)]})],
+    'Burn In': [('M_NoiseReveal', {'stretch': 100, 'biasAmount': 50, 'edgeStyle': 2, 'size': 120, 'edgeWidth': 8, 'edgeColor': ORANGE}, {'progress': [(0, 100), (1.5, 0)]})],
+    'Magic Dissolve Out': [('M_NoiseReveal', {'stretch': 100, 'edgeStyle': 1, 'bias': 2, 'biasAmount': 40, 'edgeColor': [0.35, 0.75, 1.0, 1.0], 'edgeIntensity': 3, 'speed': 0.3}, {'progress': [(0, 0), (2, 100)]})],
+    'Magic Dissolve In': [('M_NoiseReveal', {'stretch': 100, 'edgeStyle': 1, 'bias': 2, 'biasAmount': 40, 'edgeColor': [0.35, 0.75, 1.0, 1.0], 'edgeIntensity': 3, 'speed': 0.3}, {'progress': [(0, 100), (2, 0)]})],
+    'Soft Dissolve Out': [('M_NoiseReveal', {'stretch': 100, 'edgeStyle': 0, 'bias': 0, 'size': 60, 'softness': 15}, {'progress': [(0, 0), (1, 100)]})],
+    'Star Iris Out': [('M_ShapeReveal', {'edgeColor': [1, 1, 1, 1], 'shape': 5, 'count': 5, 'feather': 4, 'edgeWidth': 4}, {'progress': [(0, 0), (1, 100)]})],
     'Iris Close': [('M_ShapeReveal', {'shape': 2, 'reverse': 1, 'feather': 30}, {'progress': [(0, 0), (1, 100)]})],
     'Iris Open In': [('M_ShapeReveal', {'shape': 2, 'feather': 30}, {'progress': [(0, 100), (1, 0)]})],
     'Clock Wipe Out': [('M_ShapeReveal', {'shape': 1, 'direction': 0, 'feather': 10}, {'progress': [(0, 0), (1, 100)]})],
     'Soft Wipe Right': [('M_ShapeReveal', {'shape': 0, 'direction': 90, 'feather': 200}, {'progress': [(0, 0), (1, 100)]})],
     'Blinds In': [('M_ShapeReveal', {'shape': 6, 'count': 10, 'feather': 6}, {'progress': [(0, 100), (0.8, 0)]})],
     'Checkerboard Out': [('M_ShapeReveal', {'shape': 7, 'count': 12, 'feather': 2}, {'progress': [(0, 0), (1, 100)]})],
-    'Tiles Fall Away': [('M_TileScatter', {'style': 2, 'columns': 16, 'order': 0, 'randomness': 40, 'rotation': 60}, {'progress': [(0, 0), (1.5, 100)]})],
-    'Tiles Flip In': [('M_TileScatter', {'style': 3, 'columns': 10, 'duration': 50}, {'progress': [(0, 100), (1.2, 0)]})],
-    'Tiles Shrink Out': [('M_TileScatter', {'style': 0, 'columns': 20, 'order': 1, 'rotation': 0}, {'progress': [(0, 0), (1, 100)]})],
-    'Shatter Out': [('M_TileScatter', {'style': 4, 'columns': 24, 'order': 2, 'randomness': 60, 'duration': 25, 'rotation': 180}, {'progress': [(0, 0), (1.2, 100)]})],
+    'Tiles Fall Away': [('M_TileScatter', {'slow': 0, 'style': 2, 'columns': 16, 'order': 0, 'randomness': 40, 'rotation': 60}, {'progress': [(0, 0), (1.5, 100)]})],
+    'Tiles Flip In': [('M_TileScatter', {'slow': 0, 'style': 3, 'columns': 10, 'duration': 50}, {'progress': [(0, 100), (1.2, 0)]})],
+    'Tiles Shrink Out': [('M_TileScatter', {'slow': 0, 'style': 0, 'columns': 20, 'order': 1, 'rotation': 0}, {'progress': [(0, 0), (1, 100)]})],
+    'Shatter Out': [('M_TileScatter', {'slow': 0, 'style': 4, 'columns': 24, 'order': 2, 'randomness': 60, 'duration': 25, 'rotation': 180}, {'progress': [(0, 0), (1.2, 100)]})],
     'Flash Out': [('M_BlowoutFade', {'style': 0}, {'progress': [(0, 0), (1, 100)]})],
     'Flash In': [('M_BlowoutFade', {'style': 0}, {'progress': [(0, 100), (1, 0)]})],
     'Defocus Out': [('M_BlowoutFade', {'style': 1, 'blurRadius': 80, 'fadeStart': 40}, {'progress': [(0, 0), (1, 100)]})],
     'Defocus In': [('M_BlowoutFade', {'style': 1, 'blurRadius': 80, 'fadeStart': 40}, {'progress': [(0, 100), (1, 0)]})],
     # ---- looks and animated treatments
-    'Glow Pulse': [('M_BloomGlow', {'threshold': 70}, {'intensity': [(0, 0.5), (0.5, 3), (1, 0.5)]})],
-    'Neon Title': [('M_NeonEdges', {'from': 1, 'width': 3, 'radius': 60, 'background': 0, 'color': [1.0, 0.2, 0.8, 1.0]}, {}), ('M_BloomGlow', {'threshold': 30, 'radius': 120}, {})],
+    'Glow Pulse': [('M_BloomGlow', {'radius': 80, 'threshold': 70}, {'intensity': [(0, 0.5), (0.5, 3), (1, 0.5)]})],
+    'Neon Title': [('M_NeonEdges', {'colorFrom': 0, 'glow': 1.5, 'blend': 0, 'from': 1, 'width': 3, 'radius': 60, 'background': 0, 'color': [1.0, 0.2, 0.8, 1.0]}, {}), ('M_BloomGlow', {'intensity': 1.5, 'threshold': 30, 'radius': 120}, {})],
     'Old Film': [('M_EmulsionGrain', {'amount': 45, 'size': 1.6}, {}), ('M_LensVignette', {'amount': 60, 'falloff': 1}, {}), ('M_ChromaSplit', {'fringe': 4, 'edges': 1}, {})],
     'Glitch Hit': [('M_ChromaSplit', {'offsetDistance': 0, 'fringe': 0, 'edges': 1}, {'offsetDistance': [(0, 0), (0.1, 40), (0.2, 0), (0.3, 25), (0.45, 0)]})],
     'Zoom Punch In': [('M_SpeedBlur', {'type': 1, 'smear': 0, 'edges': 1}, {'zoom': [(0, 60), (0.4, 0)]})],
-    'Heat Haze': [('M_NoiseWarp', {'amount': 6, 'size': 40, 'speed': 1.5, 'edges': 1}, {})],
-    'Dream Warp': [('M_NoiseWarp', {'style': 1, 'amount': 30, 'size': 200, 'speed': 0.2, 'edges': 1}, {}), ('M_BloomGlow', {'threshold': 50, 'radius': 150, 'intensity': 1}, {})],
+    'Heat Haze': [('M_NoiseWarp', {'complexity': 4, 'drift': 40, 'amount': 6, 'size': 40, 'speed': 1.5, 'edges': 1}, {})],
+    'Dream Warp': [('M_NoiseWarp', {'complexity': 4, 'drift': 40, 'style': 1, 'amount': 30, 'size': 200, 'speed': 0.2, 'edges': 1}, {}), ('M_BloomGlow', {'threshold': 50, 'radius': 150, 'intensity': 1}, {})],
     'Light Sweep': [('M_CameraFlare', {'brightness': 80}, {'source': [(0, [-200, 300]), (2, [2100, 300])]})],
-    'God Rays': [('M_LightRays', {'length': 70, 'intensity': 2.5, 'source': [960, 200]}, {})],
+    'God Rays': [('M_LightRays', {'color': [1, 0.86, 0.62, 1], 'length': 70, 'intensity': 2.5, 'source': [960, 200]}, {})],
     'Sunset Gradient': [('M_ColorRamp', {'startColor': [0.12, 0.05, 0.3, 1], 'endColor': [1.0, 0.55, 0.2, 1], 'useMiddle': 1, 'middleColor': [0.85, 0.25, 0.45, 1], 'start': [960, 0], 'end': [960, 1080]}, {})],
     'Smoke Background': [('M_PatternMaker', {'pattern': 0, 'size': 400, 'detail': 6, 'speed': 0.05, 'lowColor': [0, 0, 0, 1], 'highColor': [0.55, 0.6, 0.7, 1]}, {})],
     'Marble Background': [('M_PatternMaker', {'pattern': 3, 'size': 500, 'lowColor': [0.15, 0.15, 0.17, 1], 'highColor': [0.92, 0.9, 0.86, 1]}, {})],
     # 1.17.0
-    'Swish 3D Out': [('M_MotionTransition', {'style': 8}, {'progress': [(0, 0), (0.8, 100)]})],
-    'Swish 3D In': [('M_MotionTransition', {'style': 8}, {'progress': [(0, 100), (0.8, 0)]})],
-    'Full Moon': [('M_Luna', {'phase': 180, 'center': [1500, 260], 'size': 140, 'glow': 45, 'halo': 15}, {})],
-    'Prism Reflections': [('M_PrismLens', {'threshold': 55, 'copies': 4}, {})],
-    'Laser Shot': [('M_LaserBeam', {'length': 30}, {'position': [(0, -20), (0.5, 120)]})],
+    'Swish 3D Out': [('M_MotionTransition', {'wrap': 0, 'style': 8}, {'progress': [(0, 0), (0.8, 100)]})],
+    'Swish 3D In': [('M_MotionTransition', {'wrap': 0, 'style': 8}, {'progress': [(0, 100), (0.8, 0)]})],
+    'Full Moon': [('M_Luna', {'color': [1, 0.97, 0.9, 1], 'haloSize': 400, 'atmos': 0, 'atmosSize': 200, 'atmosSpeed': 0.3, 'gamma': 1, 'fringe': 0, 'turbulence': 50, 'phase': 180, 'center': [1500, 260], 'size': 140, 'glow': 45, 'halo': 15}, {})],
+    'Prism Reflections': [('M_PrismLens', {'mode': 1, 'sides': 6, 'size': 22, 'softness': 8, 'sizeFade': 12, 'opacityFade': 20, 'brightness': 150, 'source': [960, 540], 'zoom': 100, 'combine': 0, 'relWidth': 100, 'bothWays': 0, 'reflectionOpacity': 100, 'sourceRotate': 0, 'blurSource': 0, 'thresholdSoft': 10, 'wrap': 0, 'glow': 0, 'glowWidth': 5, 'gradient': 0, 'threshold': 55, 'copies': 4}, {})],
+    'Laser Shot': [('M_LaserBeam', {'core': [1, 1, 0.85, 1], 'edge': [1, 0.15, 0.05, 1], 'fadeBack': 30, 'breakup': 0, 'length': 30}, {'position': [(0, -20), (0.5, 120)]})],
     'Soft Focus Glow': [('M_Blur', {'mode': 3, 'size': 40, 'softAmount': 45}, {})],
-    'Diffuse Out': [('M_Dissolve', {'style': 16, 'amount': 120}, {'progress': [(0, 0), (1, 100)]})],
-    'Starry Night': [('M_NightSky', {'combine': 2, 'altitude': 30, 'azimuth': 120}, {})],
+    'Diffuse Out': [('M_Dissolve', {'slowIn': 0, 'slowOut': 0, 'style': 16, 'amount': 120}, {'progress': [(0, 0), (1, 100)]})],
+    'Starry Night': [('M_NightSky', {'streakCount': 4, 'streakMag': 0, 'combine': 2, 'altitude': 30, 'azimuth': 120}, {})],
     'Burnt Film': [('M_FilmDamage', {'flashes': 120, 'fade': 40, 'grain': 30, 'stains': 30, 'vignette': 40}, {})],
     'Iris Defocus Out': [('M_BlowoutFade', {'style': 3, 'blades': 6, 'blurRadius': 60}, {'progress': [(0, 0), (1, 100)]})],
     'Edge Spill Glow': [('M_GlowFX', {'mode': 5, 'threshold': 50, 'radius': 120}, {})],
@@ -90,7 +90,7 @@ HELPER_PRESETS = {
     'Glitch Burst': [('M_GlitchJitter', {'rate': 10}, {'amount': [(0, 0), (0.2, 100), (0.8, 100), (1, 0)]})],
     'Glitch Slide RGB': [('M_GlitchJitter', {'blur': 0, 'color': 0, 'light': 0, 'scale': 0, 'distance': 220, 'split': 100, 'rate': 6}, {})],
     'Glitch Punch': [('M_GlitchJitter', {'blur': 0, 'color': 0, 'slide': 0, 'scaleAmount': 30, 'lightMode': 1, 'exposure': 1, 'rate': 3}, {})],
-    'Datamosh': [('M_TimeTools', {'mode': 7, 'moshEvery': 48}, {})],
+    'Datamosh': [('M_TimeTools', {'moshBlock': 16, 'moshVary': 0, 'mode': 7, 'moshEvery': 48}, {})],
     'Glitch Time Skip': [('M_GlitchJitter', {'blur': 0, 'color': 0, 'light': 0, 'scale': 0, 'slide': 0, 'time': 1, 'timeMax': 8, 'rate': 4}, {})],
 }
 # M_Looks looks (helper only). Their files are named after the look itself ("M_Desert Gold"),
@@ -237,10 +237,13 @@ def run(first, presets, env=None):
 
 def main():
     os.makedirs(OUT, exist_ok=True)
-    run({'command': 'effect.plugins.load', 'params': {'folder': DIST}}, PRESETS)
-    # The helper is found through EFFECTCRAFT_HELPER_PATH for this run only (nothing installed).
-    env = dict(os.environ, EFFECTCRAFT_HELPER_PATH=HELPER)
-    run({'command': 'effect.helpers.scan', 'params': {}}, {**HELPER_PRESETS, **LOOK_PRESETS}, env)
+    # An empty settings folder, so that an installed (older) pack isn't used instead of dist.
+    with tempfile.TemporaryDirectory(prefix='majestic-presets-', ignore_cleanup_errors=True) as config:
+        env = dict(os.environ, EFFECTCRAFT_CONFIG_DIR=config)
+        run({'command': 'effect.plugins.load', 'params': {'folder': DIST}}, PRESETS, env)
+        # The helper is found through EFFECTCRAFT_HELPER_PATH for this run only (nothing installed).
+        env['EFFECTCRAFT_HELPER_PATH'] = HELPER
+        run({'command': 'effect.helpers.scan', 'params': {}}, {**HELPER_PRESETS, **LOOK_PRESETS}, env)
     print(f'{len(ALL)} presets in {OUT}')
 
 

@@ -27,7 +27,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_Glint");
     assert_eq!(v["category"], "Majestic VFX");
     assert_eq!(PARAMS.len(), OWN.len() + LIGHT.len());
-    assert_eq!(OWN.len(), 25);
+    assert_eq!(OWN.len(), 32);
 }
 
 #[test]
@@ -176,4 +176,16 @@ fn odd_sizes_and_wild_values_do_not_panic() {
             run(&img, &[("length", &[v]), ("sizeX", &[v]), ("sizeRed", &[v]), ("brightY", &[v]), ("thresholdBlur", &[v]), ("glintBlur", &[v])]);
         }
     }
+}
+
+#[test]
+fn colour_shifts_and_glare_rays() {
+    // Red moved out: gone next to the light, present further along.
+    assert!(arm(&[("shiftRed", &[60.0])], 0, -8, 0) < 0.01 && arm(&[("shiftRed", &[60.0])], 0, -30, 0) > 0.05);
+    let rainbow: &[(&str, &[f64])] = &[("rainbow", &[1.0])];
+    let moved = [rainbow, &[("shiftOut", &[60.0])]].concat();
+    assert!(arm(&moved, 0, -25, 0) > arm(rainbow, 0, -25, 0));
+    // Rays light up the space between the spikes.
+    let total = |set: &[(&str, &[f64])]| (-30..30).step_by(5).map(|x| arm(set, x, -20, 1)).sum::<f32>();
+    assert!(total(&[("spikes", &[1.0]), ("glareRays", &[40.0])]) > total(&[("spikes", &[1.0])]) + 0.05);
 }

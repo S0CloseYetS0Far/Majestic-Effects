@@ -38,7 +38,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_BlowoutFade");
     assert_eq!(v["category"], "Majestic VFX");
     // 12 one-value parameters and a colour; then 10 more and a second colour.
-    assert_eq!(flat_len(PARAMS), 12 + 4 + 10 + 4);
+    assert_eq!(flat_len(PARAMS), 12 + 4 + 10 + 4 + 2);
 }
 
 #[test]
@@ -398,4 +398,12 @@ fn each_later_control_changes_the_transition() {
     for (w, h) in [(0, 0), (1, 1), (1, 9)] {
         run(&Image::new(w, h), &[("progress", &[60.0]), ("style", &[2.0]), ("widthX", &[0.0]), ("blurHeight", &[1000.0])]);
     }
+}
+
+#[test]
+fn lens_noise_dirties_only_the_defocus() {
+    let card = test_card(false);
+    let go = |style: f64, noise: f64| run_s(&card, 1.0, &[("progress", &[40.0]), ("style", &[style]), ("lensNoise", &[noise])]);
+    assert_ne!(go(1.0, 100.0), go(1.0, 0.0));
+    assert_eq!(go(0.0, 100.0), go(0.0, 0.0));
 }

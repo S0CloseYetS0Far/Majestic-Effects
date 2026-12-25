@@ -25,8 +25,12 @@
 //!    Saturation* pushes its colour away from (or towards) grey: `g' = L + (g − L) · s`, with
 //!    `L` the glow's luminance.
 //! 4. **Composite.** The glow is laid over the original with Screen or Add
-//!    ([`majestic_core::color::blend`]), or output alone (*Glow Only*), with the coverage
+//!    ([`majestic_core::color::blend`]), or output alone (*Glow Only*; *Bright Areas Only* shows
+//!    just what glows), with the coverage
 //!    [`majestic_core::color::light_alpha`] so it can also spill onto transparent pixels.
+//!
+//! *Edges* set to Reflect mirrors the picture past the frame, so the glow doesn't thin out
+//! at the borders.
 //!
 //! ## Bounds
 //!
@@ -62,7 +66,7 @@ use majestic_core::{Error, Frame, Image, MAX_PIXELS};
 const OWN: &[ParamDef] = &[
     // Percent of full brightness; up to 400 % so a 32 bpc project can bloom only its over-range
     // highlights.
-    slider("threshold", "Threshold", 60.0, 0.0, 400.0, 0.0, 100.0, 1),
+    slider("threshold", "Threshold", 50.0, 0.0, 400.0, 0.0, 100.0, 1),
     slider("softKnee", "Soft Knee", 30.0, 0.0, 100.0, 0.0, 100.0, 1),
     popup(
         "brightness",
@@ -71,7 +75,7 @@ const OWN: &[ParamDef] = &[
         0,
     ),
     // Layer pixels; the widest blur layer reaches this far (3σ).
-    slider("radius", "Radius", 80.0, 0.0, 1000.0, 0.0, 300.0, 1),
+    slider("radius", "Radius", 200.0, 0.0, 1000.0, 0.0, 300.0, 1),
     slider("layers", "Blur Layers", 4.0, 1.0, 6.0, 1.0, 6.0, 0),
     slider(
         "haloStrength",
@@ -83,7 +87,7 @@ const OWN: &[ParamDef] = &[
         150.0,
         1,
     ),
-    slider("intensity", "Intensity", 1.5, 0.0, 20.0, 0.0, 4.0, 2),
+    slider("intensity", "Intensity", 2.0, 0.0, 20.0, 0.0, 4.0, 2),
     color("tint", "Tint", [1.0, 1.0, 1.0, 1.0]),
     slider(
         "saturation",
@@ -96,7 +100,8 @@ const OWN: &[ParamDef] = &[
         0,
     ),
     popup("blend", "Blend Mode", SCREEN_FIRST, 0),
-    popup("output", "Output", &["Composite", "Glow Only"], 0),
+    popup("output", "Output", &["Composite", "Glow Only", "Bright Areas Only"], 0),
+    popup("edgeMode", "Edges", &["Fade Out", "Reflect"], 0),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + WIDTHS.len() + LIGHT.len() }>(&[OWN, WIDTHS, LIGHT]);
 
@@ -144,7 +149,30 @@ pub fn bright_pass(
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    if p.e("output") == 2 {
+        return draw(frame, p, time); // a view of what glows, not light to combine
+    }
     majestic_core::finish::light(frame, p, time, PARAMS, draw)
+}
+
+/// `img` with a margin of `mx` / `my` pixels all round, the picture mirrored into it.
+pub fn mirrored(img: &Image, mx: usize, my: usize) -> Image {
+    let (w, h) = (img.width, img.height);
+    let mut out = Image::new(w + 2 * mx, h + 2 * my);
+    if w == 0 || h == 0 {
+        return out;
+    }
+    let fold = |i: usize, m: usize, n: usize| {
+        let u = (i as isize - m as isize).rem_euclid(2 * n as isize) as usize;
+        if u >= n { 2 * n - 1 - u } else { u }
+    };
+    let ow = out.width;
+    majestic_core::par::rows(&mut out.data, ow, |y0, band| {
+        for (j, o) in band.iter_mut().enumerate() {
+            *o = img.data[fold(y0 + j / ow, my, h) * w + fold(j % ow, mx, w)];
+        }
+    });
+    out
 }
 
 fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
@@ -153,6 +181,7 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         return Err(Error::TooLarge);
     }
     let intensity = p.f("intensity") as f32;
+    let view = p.e("output") == 2;
     if intensity <= 0.0 && p.e("output") == 0 {
         return Ok(()); // nothing to add
     }
@@ -167,19 +196,48 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let sigmas = layer_sigmas(p.f("radius") * frame.scale, layers);
     let weights = layer_weights(layers, p.f("haloStrength") / 100.0);
 
+    if view {
+        let bright = bright_pass(frame.pixels, w, h, thr, knee, from);
+        majestic_core::par::copy(frame.pixels, &bright.data);
+        return Ok(());
+    }
+
     // 1. Bright pass. When every blur layer sits on the half-resolution level or deeper, it
     //    is computed inside the 2 × 2 averaging that makes that level: one pass over the
     //    full-resolution pixels, and no full-resolution image of it.
-    let plan = Plan::with_widths(&sigmas, &weights, p, w, h);
-    let base_level = plan.base_level();
+    //    With reflected edges, the bright pass gets a mirrored margin as wide as the glow reaches
+    //    (at most half the frame).
+    let widest = sigmas.iter().copied().fold(0.0, f64::max) * 3.0;
+    let margin = |axis: &str, len: usize| {
+        if p.e("edgeMode") == 1 {
+            let reach = (widest * p.f(axis) / 100.0 * p.f("widthGreen").max(p.f("widthBlue")) / 100.0).clamp(0.0, 1e6);
+            (reach.ceil() as usize).min(len / 2)
+        } else {
+            0
+        }
+    };
+    let (mx, my) = (margin("widthX", w), margin("widthY", h));
+    let padded = mx > 0 || my > 0;
+    let plan = Plan::with_widths(&sigmas, &weights, p, w + 2 * mx, h + 2 * my);
+    let base_level = if padded { 0 } else { plan.base_level() };
     let base = if base_level == 1 {
         majestic_core::pyramid::down2_map(frame.pixels, w, h, |px| bright_px(px, thr, knee, from))
     } else {
-        bright_pass(frame.pixels, w, h, thr, knee, from)
+        let b = bright_pass(frame.pixels, w, h, thr, knee, from);
+        if padded { mirrored(&b, mx, my) } else { b }
     };
 
     // 2. Every blur layer, summed with its weight (see `glow`).
-    let glow = plan.glow(base, base_level);
+    let mut glow = plan.glow(base, base_level);
+    if padded {
+        let mut cut = Image::new(w, h);
+        majestic_core::par::rows(&mut cut.data, w.max(1), |y0, band| {
+            for (j, o) in band.iter_mut().enumerate() {
+                *o = glow.data[(my + y0 + j / w) * glow.width + mx + j % w];
+            }
+        });
+        glow = cut;
+    }
 
     // 3. Tint, intensity, saturation; 4. composite. Row by row, upsampling the glow on the way
     //    when it was made at half resolution.

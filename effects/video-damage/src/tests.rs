@@ -16,7 +16,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_VideoDamage");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 19 + 4 + 24);
+    assert_eq!(flat_len(PARAMS), 19 + 4 + 24 + 23 + 2 * 4);
 }
 
 #[test]
@@ -198,4 +198,41 @@ fn scan_line_jpeg_and_digital_extras() {
     };
     assert_eq!(dig(&[("damageOften", &[0.0])]), majestic_core::testing::test_card(false));
     assert_ne!(dig(&[("damageWide", &[8.0])]), dig(&[]));
+}
+
+#[test]
+fn the_later_controls_each_change_their_mode() {
+    let card = test_card(false);
+    let check = |mode: f64, base: &[(&'static str, &[f64])], id: &'static str, v: &[f64]| {
+        let m = [mode];
+        let mut set: Vec<(&str, &[f64])> = vec![("mode", &m)];
+        set.extend_from_slice(base);
+        let a = run(&card, &set, 0.5);
+        set.push((id, v));
+        let b = run(&card, &set, 0.5);
+        assert!(b != a && b.data.iter().all(|p| p.iter().all(|v| v.is_finite() && *v >= 0.0)), "mode {mode} {id}");
+    };
+    let hit: &[(&'static str, &[f64])] = &[("damageSize", &[8.0])];
+    for (id, v) in [("dShiftAmount", 300.0), ("dShiftShare", 400.0), ("dNoiseShare", 0.0), ("dChroma", 0.0), ("dDarken", 90.0), ("dBrights", 1.0), ("dFlowAmount", 20.0)] {
+        check(4.0, hit, id, &[v]);
+    }
+    let grey = Image { width: 64, height: 256, data: vec![[0.5, 0.5, 0.5, 1.0]; 64 * 256] };
+    let streaked = |id: &str, v: f64| run(&grey, &[("streaks", &[100.0]), (id, &[v])], 0.5);
+    assert_ne!(streaked("blackStreaks", 100.0), streaked("blackStreaks", 0.0));
+    assert_ne!(streaked("streakOpacity", 20.0), streaked("streakOpacity", 100.0));
+    for mode in [0.0, 1.0] {
+        check(mode, &[], "noiseSize", &[4.0]);
+        check(mode, &[], "tint", &[80.0]);
+        check(mode, &[], "vignette", &[100.0]);
+    }
+    check(1.0, &[], "ghostNegative", &[100.0]);
+    for (id, v) in [("lineNoise", 50.0), ("lineBright", 150.0), ("lineGamma", 2.0)] {
+        check(2.0, &[], id, &[v]);
+    }
+    check(2.0, &[], "lineColor", &[0.5, 0.0, 0.0, 1.0]);
+    check(2.0, &[], "gapColor", &[0.5, 1.0, 1.0, 1.0]);
+    check(3.0, &[], "jpegLuma", &[0.0]);
+    check(3.0, &[], "jpegChroma", &[0.0]);
+    let broken: &[(&'static str, &[f64])] = &[("jpegErrors", &[30.0])];
+    check(3.0, broken, "jpegHold", &[5.0]);
 }

@@ -68,6 +68,9 @@ pub const PARAMS: &[ParamDef] = &[
     slider("scaleChroma", "Scale Chroma %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
     slider("scaleLuma", "Scale Luma %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
     slider("mixSource", "Mix With Source %", 0.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("phaseRed", "Red Phase", 0.0, -1000.0, 1000.0, 0.0, 1.0, 2),
+    slider("phaseGreen", "Green Phase", 0.0, -1000.0, 1000.0, 0.0, 1.0, 2),
+    slider("phaseBlue", "Blue Phase", 0.0, -1000.0, 1000.0, 0.0, 1.0, 2),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -133,6 +136,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let freq = fin(p.f("frequency"), 4.0).clamp(0.01, 200.0) as f32;
     let each = ["freqRed", "freqGreen", "freqBlue"].map(|id| freq * fin(p.f(id), 1.0).clamp(0.0, 20.0) as f32);
     let drift = ((fin(p.f("phase"), 0.0) + fin(time, 0.0) * fin(p.f("phaseSpeed"), 0.0)).rem_euclid(1.0)) as f32;
+    let phases = ["phaseRed", "phaseGreen", "phaseBlue"].map(|id| fin(p.f(id), 0.0).rem_euclid(1.0) as f32);
     let (bright, offset, by_source) = (pct("brightness", 100.0), pct("offset", 0.0), pct("scaleSource", 0.0).clamp(0.0, 1.0));
     // The plain zebra and hotspots.
     if mode <= 2 && fin(p.f("sourceBlur"), 0.0) <= 0.0 && mix == 0.0 {
@@ -224,7 +228,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     let l = luma(seen);
                     let v = [0, 1, 2].map(|k| {
                         let x = if m == 6 { seen[k] * each[k] } else { l * freq };
-                        let wave = 0.5 - 0.5 * sin_turns(x + drift + 0.25);
+                        let own = if m == 6 { phases[k] } else { 0.0 };
+                        let wave = 0.5 - 0.5 * sin_turns(x + drift + own + 0.25);
                         wave * (1.0 + (if m == 6 { seen[k] } else { l } - 1.0) * by_source)
                     });
                     [0, 1, 2].map(|k| (v[k] * col[k] * bright + offset * (1.0 - v[k])).max(0.0))

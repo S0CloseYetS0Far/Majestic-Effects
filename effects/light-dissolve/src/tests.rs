@@ -16,7 +16,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_LightDissolve");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), (5 + 34) + 2 + 5 * 4);
+    assert_eq!(flat_len(PARAMS), (5 + 52) + 3 * 2 + 5 * 4);
 }
 
 #[test]
@@ -58,8 +58,27 @@ fn lit(style: usize, set: &[(&str, &[f64])]) -> Image {
 
 #[test]
 fn each_later_control_changes_its_style() {
-    let sets: [(usize, &str, &[f64]); 30] = [
-        (0, "dissolveSpeed", &[8.0]),
+    let sets: [(usize, &str, &[f64]); 49] = [
+        (0, "slowIn", &[100.0]),
+        (0, "slowOut", &[100.0]),
+        (0, "glowFalloff", &[100.0]),
+        (0, "combine", &[2.0]),
+        (1, "lengthRed", &[20.0]),
+        (1, "widthX", &[20.0]),
+        (4, "reverseRays", &[100.0]),
+        (4, "raysFade", &[100.0]),
+        (8, "flashGamma", &[3.0]),
+        (8, "flashSizeVary", &[100.0]),
+        (8, "afterglow", &[80.0]),
+        (9, "boltEnds", &[1.0]),
+        (9, "boltWidth", &[9.0]),
+        (9, "zapGlow", &[300.0]),
+        (7, "leakFlicker", &[100.0]),
+        (6, "hotspot", &[30.0]),
+        (6, "flareRays", &[200.0]),
+        (6, "rings", &[300.0]),
+        (6, "ringSize", &[200.0]),
+        (0, "dissolveSpeed", &[1.0]),
         (0, "threshold", &[70.0]),
         (0, "thresholdAdd", &[0.5, 0.0, 0.0, 1.0]),
         (0, "fromAlpha", &[100.0]),
@@ -77,14 +96,14 @@ fn each_later_control_changes_its_style() {
         (2, "spikeRotation", &[20.0]),
         (4, "lengthRed", &[20.0]),
         (4, "shimmer", &[100.0]),
-        (9, "bolts", &[30.0]),
-        (9, "branching", &[200.0]),
+        (9, "bolts", &[3.0]),
+        (9, "branching", &[0.0]),
         (9, "boltColor", &[1.0, 0.0, 0.0, 1.0]),
         (9, "boltGlow", &[1.0, 0.0, 0.0, 1.0]),
-        (8, "flashes", &[30.0]),
+        (8, "flashes", &[3.0]),
         (8, "flashHeight", &[30.0]),
         (8, "flashVary", &[0.0]),
-        (7, "leakSizing", &[2.0]),
+        (7, "leakSizing", &[0.0]),
         (10, "burnColor", &[0.0, 0.0, 1.0, 1.0]),
         (10, "burnWidth", &[300.0]),
         (8, "seed", &[5.0]),
@@ -123,4 +142,30 @@ fn extreme_values_and_tiny_frames_are_fine() {
             run(&Image::new(w, h), &v);
         }
     }
+}
+
+#[test]
+fn the_shifted_streaks_equal_bilinear_samples() {
+    let img = test_card(false);
+    let taps = [([3.3f32, -2.7f32], [0.5f32, 1.0, 0.25]), ([-500.0, 0.2], [1.0; 3]), ([0.0, 0.0], [0.1; 3])];
+    let out = streaks(&img, &taps);
+    let src = Padded::new(&img, Edge::Transparent);
+    for y in 0..img.height {
+        for x in 0..img.width {
+            for c in 0..3 {
+                let want: f32 = taps.iter().map(|(d, k)| src.at(x as f32 + 0.5 + d[0], y as f32 + 0.5 + d[1])[c] * k[c]).sum();
+                assert!((out.data[y * img.width + x][c] - want).abs() < 1e-4, "{x} {y} {c}");
+            }
+        }
+    }
+}
+
+#[test]
+fn slow_in_and_out_keep_the_ends_and_the_order() {
+    assert!((ease(0.3, 0.0, 0.0) - 0.3).abs() < 1e-6);
+    for (a, b) in [(1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        assert!(ease(0.0, a, b).abs() < 1e-6 && (ease(1.0, a, b) - 1.0).abs() < 1e-6);
+        assert!((0..100).all(|i| ease(i as f32 / 100.0, a, b) <= ease((i + 1) as f32 / 100.0, a, b) + 1e-6));
+    }
+    assert!(ease(0.1, 1.0, 0.0) < 0.1 && ease(0.9, 0.0, 1.0) > 0.9);
 }

@@ -69,6 +69,7 @@ const OWN: &[ParamDef] = &[
     slider("blueShiftX", "Blue Shift X", 0.0, -100.0, 100.0, -1.0, 1.0, 2),
     slider("blueShiftY", "Blue Shift Y", 0.0, -100.0, 100.0, -1.0, 1.0, 2),
     slider("ringPhase", "Ring Phase", 0.0, -1000.0, 1000.0, 0.0, 1.0, 2),
+    slider("ringCount", "Ring Count (0 = all)", 0.0, 0.0, 10_000.0, 0.0, 50.0, 0),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
 
@@ -99,6 +100,8 @@ pub struct Screen {
     pub shift: [f32; 2],
     /// Ring phase (in rings).
     pub phase: f32,
+    /// How many rings there are (0 = no end).
+    pub count: f32,
 }
 
 impl Screen {
@@ -114,6 +117,7 @@ impl Screen {
             wide: 1.0,
             shift: [0.0; 2],
             phase: 0.0,
+            count: 0.0,
         }
     }
 
@@ -127,6 +131,10 @@ impl Screen {
             let d = [p[0] - self.center[0], p[1] - self.center[1]];
             let r = (d[0] * d[0] + d[1] * d[1]).sqrt();
             let ring = (r / s - self.phase).floor() + 0.5 + self.phase;
+            // Past the last ring there is no mark.
+            if self.count > 0.0 && ring > self.count {
+                return (back_to(p), f32::INFINITY);
+            }
             let k = if r > 1e-4 { ring * s / r } else { 0.0 };
             return (back_to([self.center[0] + d[0] * k, self.center[1] + d[1] * k]), (r - ring * s).abs());
         }
@@ -152,7 +160,7 @@ impl Screen {
         } else {
             k * self.size / 2.0
         };
-        if k <= 0.0 {
+        if k <= 0.0 || dist == f32::INFINITY {
             return 0.0;
         }
         if k >= 1.0 {
@@ -203,6 +211,7 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     for (screen, ids) in screens.iter_mut().zip(own) {
         screen.wide = wide;
         screen.phase = num("ringPhase", 0.0).rem_euclid(1.0);
+        screen.count = num("ringCount", 0.0).max(0.0);
         screen.shift = [0, 1].map(|k| moved[k] + if ink_mode == 1 || ink_mode == 3 { num(ids[k], 0.0).clamp(-100.0, 100.0) * size } else { 0.0 });
     }
     let lighten = num("lighten", 0.0).clamp(-100.0, 100.0) / 100.0;

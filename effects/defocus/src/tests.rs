@@ -26,7 +26,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Defocus");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 19 + 11 + 4);
+    assert_eq!(flat_len(PARAMS), 19 + 11 + 4 + 1);
 }
 
 #[test]
@@ -151,4 +151,13 @@ fn fringe_chroma_cats_eye_and_edges() {
             run(&img, &[("radius", &[v]), ("rim", &[v]), ("catsEye", &[v]), ("chromaDistort", &[v]), ("soften", &[v]), ("edges", &[2.0])]);
         }
     }
+}
+
+#[test]
+fn black_and_white_output_has_no_colour() {
+    let mut img = test_card(false);
+    let flat = with(PARAMS, [img.width as f64, img.height as f64], &[("output", &[1.0])]);
+    let (width, height) = (img.width, img.height);
+    render(&mut Frame { width, height, pixels: &mut img.data, scale: 1.0 }, &Params::new(PARAMS, &flat), 0.0).unwrap();
+    assert!(img.data.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
 }

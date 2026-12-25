@@ -21,7 +21,8 @@
 //! *Slow In* / *Slow Out* slow the ends further, on top of the easing. *Edges* = Tile or Reflect
 //! fills what the pan uncovers with the picture again (fading out over the second half), *Center*
 //! is what Rotate and Scale turn about, *Blur Angle* turns the streak away from the direction of
-//! travel and *Brightness* lifts or dims the picture as it passes.
+//! travel and *Brightness* lifts or dims the picture as it passes. *Red / Green / Blue Blur*
+//! give each colour its own streak length and *Offset Darks* lifts the darks mid-pan.
 
 #![deny(
     clippy::unwrap_used,
@@ -37,11 +38,11 @@ use majestic_core::par;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider};
 use majestic_core::sample::{Edge, Padded, WRAPS, Wrap};
 use majestic_core::transition::{PROGRESS, progress};
-use majestic_core::{Error, Frame, MAX_PIXELS};
+use majestic_core::{Error, Frame, MAX_PIXELS, Px};
 
 pub const PARAMS: &[ParamDef] = &[
     PROGRESS,
-    angle("direction", "Direction", 90.0),
+    angle("direction", "Direction", -90.0),
     slider("distance", "Distance %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
     slider("blur", "Blur %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
     popup("easing", "Easing", &["Whip", "Accelerate", "Linear", "Bounce", "Snap"], 0),
@@ -56,6 +57,11 @@ pub const PARAMS: &[ParamDef] = &[
     point("center", "Center", [0.5, 0.5]),
     angle("blurAngle", "Blur Angle", 0.0),
     slider("brightness", "Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    // 1.23.0
+    slider("redBlur", "Red Blur %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("greenBlur", "Green Blur %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("blueBlur", "Blue Blur %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("offsetDarks", "Offset Darks %", 0.0, -800.0, 200.0, -100.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -156,29 +162,89 @@ impl Turn {
     }
 }
 
-/// The layer moved, then streaked along another way than it travels, or repeated past its
-/// edges: it is moved (and turned) by sampling into a buffer with a margin as wide as the
-/// streak, which is then streaked and cut back to the frame.
-#[allow(clippy::too_many_arguments)]
-fn pan_wide(pixels: &mut [[f32; 4]], w: usize, h: usize, dir: [f32; 2], off: f32, along: [f32; 2], blur: f32, wrap: Wrap, turn: &Turn) {
-    let margin = |d: f32, n: usize| ((d.abs() * blur / 2.0).ceil() as usize).saturating_add(2).min(n);
-    let (mx, my) = (margin(along[0], w), margin(along[1], h));
-    let (ew, eh) = (w + 2 * mx, h + 2 * my);
-    if ew.saturating_mul(eh) > MAX_PIXELS {
+/// `out(p)` = the mean of `src(p − along·t)` for `|t| ≤ blur/2`: an exact-length box streak at
+/// any angle from running sums, the same cost for any length. The picture is read along parallel
+/// lines one pixel apart (their major axis is the one `along` is closer to), each line is
+/// box-averaged, and every output pixel takes the two lines around it. `src` may wrap or turn:
+/// it is asked for any point, inside the frame or not.
+fn streak(out: &mut [Px], w: usize, h: usize, along: [f32; 2], blur: f32, src: impl Fn(f32, f32) -> Px + Sync) {
+    let tall = along[1].abs() > along[0].abs();
+    let (major, minor) = if tall { (along[1], along[0]) } else { (along[0], along[1]) };
+    // Box length measured along the major axis; far past the frame it no longer changes much.
+    let len = (blur * major.abs()).min(3.0 * (w + h) as f32);
+    if len.is_nan() || len <= 1.0 {
+        par::rows(out, w, |y0, band| {
+            for (i, o) in band.iter_mut().enumerate() {
+                *o = src((i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
+            }
+        });
         return;
     }
-    let src = Padded::of(w, h, pixels, if wrap == Wrap::No { Edge::Transparent } else { Edge::Repeat });
-    let mut wide = vec![[0.0f32; 4]; ew * eh];
-    par::rows(&mut wide, ew, |y0, band| {
-        for (i, px) in band.iter_mut().enumerate() {
-            let x = (i % ew) as f32 + 0.5 - mx as f32 - dir[0] * off;
-            let y = (y0 + i / ew) as f32 + 0.5 - my as f32 - dir[1] * off;
-            let (x, y) = turn.back(x, y);
-            *px = src.at(wrap.fold(x, w as f32), wrap.fold(y, h as f32));
+    let (mw, mh) = if tall { (h, w) } else { (w, h) };
+    let k = minor / major;
+    let lean = k * (mw as f32 - 0.5);
+    let v0 = (0.5 - (k * 0.5).max(lean)).floor() - 1.0;
+    let lines = (mh as f32 - 0.5 - (k * 0.5).min(lean) - v0).ceil() as usize + 2;
+    let pad = (len / 2.0).ceil() as usize + 1;
+    // Only the part of each line inside the frame is kept (about one frame in all), so the lines
+    // are made a few at a time: (first column, values) of each.
+    const GROUP: usize = 16;
+    let boxed: Vec<Vec<(usize, Vec<Px>)>> = par::jobs(lines.div_ceil(GROUP), |g| {
+        let mut line = vec![[0.0f32; 4]; mw + 2 * pad];
+        let mut sum = vec![[0.0f64; 4]; mw + 2 * pad + 1];
+        (g * GROUP..lines.min((g + 1) * GROUP))
+            .map(|r| {
+                let v = v0 + r as f32;
+                // The columns where this line passes within a pixel of the frame.
+                let (xa, xb) = if k == 0.0 {
+                    (0, mw)
+                } else {
+                    let (a, b) = ((-1.5 - v) / k - 0.5, (mh as f32 + 1.5 - v) / k - 0.5);
+                    (a.min(b).floor().clamp(0.0, mw as f32) as usize, (a.max(b).ceil() + 1.0).clamp(0.0, mw as f32) as usize)
+                };
+                if xa >= xb {
+                    return (0, Vec::new());
+                }
+                // Samples at whole columns from `xa − pad`.
+                let n = xb - xa + 2 * pad;
+                let first = xa as f32 - pad as f32 + 0.5;
+                for (i, s) in line.iter_mut().take(n).enumerate() {
+                    let m = first + i as f32;
+                    let c = v + k * m;
+                    *s = if tall { src(c, m) } else { src(m, c) };
+                }
+                let mut out = vec![[0.0f32; 4]; xb - xa];
+                box_line(&line[..n], &mut out, &mut sum, -len / 2.0 - pad as f32, len / 2.0 - pad as f32);
+                (xa, out)
+            })
+            .collect()
+    });
+    let at = |r: usize, m: usize| -> Px {
+        let found = boxed.get(r / GROUP).and_then(|g| g.get(r % GROUP));
+        found.and_then(|(xa, v)| v.get(m.checked_sub(*xa)?)).copied().unwrap_or([0.0; 4])
+    };
+    par::rows(out, w, |y0, band| {
+        for (i, o) in band.iter_mut().enumerate() {
+            let (x, y) = (i % w, y0 + i / w);
+            let (m, n) = if tall { (y, x) } else { (x, y) };
+            let r = (n as f32 + 0.5 - k * (m as f32 + 0.5) - v0).max(0.0);
+            let j = (r as usize).min(lines.saturating_sub(2));
+            let f = (r - j as f32).clamp(0.0, 1.0);
+            let (a, b) = (at(j, m), at(j + 1, m));
+            *o = [0, 1, 2, 3].map(|c| a[c] + (b[c] - a[c]) * f);
         }
     });
-    whip(&mut wide, ew, eh, along, 0.0, blur);
-    par::each(pixels, |i, px| *px = wide.get((i / w + my) * ew + i % w + mx).copied().unwrap_or([0.0; 4]));
+}
+
+/// The layer moved (and turned) by sampling, repeated past its edges as `wrap` says, and
+/// streaked along another way than it travels if asked.
+#[allow(clippy::too_many_arguments)]
+fn pan_wide(pixels: &mut [Px], w: usize, h: usize, dir: [f32; 2], off: f32, along: [f32; 2], blur: f32, wrap: Wrap, turn: &Turn) {
+    let src = Padded::of(w, h, pixels, if wrap == Wrap::No { Edge::Transparent } else { Edge::Repeat });
+    streak(pixels, w, h, along, blur, |x, y| {
+        let (x, y) = turn.back(x - dir[0] * off, y - dir[1] * off);
+        src.at(wrap.fold(x, w as f32), wrap.fold(y, h as f32))
+    });
 }
 
 pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
@@ -200,7 +266,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         return Ok(());
     }
     let (pr, slope) = timing(raw, num("slowIn", 0.0, 0.0, 100.0) / 100.0, num("slowOut", 0.0, 0.0, 100.0) / 100.0);
-    let a = fin(p.f("direction"), 90.0).to_radians();
+    let a = fin(p.f("direction"), -90.0).to_radians();
     let dir = [a.sin() as f32, -a.cos() as f32];
     let (wf, hf) = (w as f32, h as f32);
     // How far the layer has to go along the direction to leave the frame.
@@ -245,27 +311,36 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         }
     };
     let split = num("rgbSplit", 0.0, 0.0, 100.0) / 100.0;
-    if split > 0.0 {
+    let per = ["redBlur", "greenBlur", "blueBlur"].map(|id| num(id, 100.0, 0.0, 1000.0) / 100.0);
+    if split > 0.0 || per != [per[1]; 3] {
         let src = par::to_vec(frame.pixels);
-        let mut chans = Vec::with_capacity(3);
-        for k in [1.0 + split, 1.0, 1.0 - split] {
+        // One colour at a time, gathered into the frame: no more than one copy each way.
+        frame.pixels.fill([0.0; 4]);
+        for (c, (k, own)) in [1.0 + split, 1.0, 1.0 - split].into_iter().zip(per).enumerate() {
             let mut px = par::to_vec(&src);
-            pan(&mut px, off * k, blur * k.max(0.2));
-            chans.push(px);
+            pan(&mut px, off * k, blur * k.max(0.2) * own);
+            par::each(frame.pixels, |i, o| {
+                o[c] = px[i][c];
+                o[3] += px[i][3] / 3.0;
+            });
         }
-        par::each(frame.pixels, |i, o| {
-            *o = [chans[0][i][0], chans[1][i][1], chans[2][i][2], (chans[0][i][3] + chans[1][i][3] + chans[2][i][3]) / 3.0];
-        });
     } else {
-        pan(frame.pixels, off, blur);
+        pan(frame.pixels, off, blur * per[1]);
     }
     // Brightness changes while passing; a repeated picture never leaves, so it fades out.
     let gain = 1.0 + (num("brightness", 100.0, 0.0, 1000.0) / 100.0 - 1.0) * (raw * std::f32::consts::PI).sin().max(0.0);
     let t = ((raw - 0.5) / 0.5).clamp(0.0, 1.0);
     let fade = if wrap == Wrap::No { 1.0 } else { 1.0 - t * t * (3.0 - 2.0 * t) };
-    if gain != 1.0 || fade != 1.0 {
-        let k = [gain * fade, gain * fade, gain * fade, fade];
-        par::each(frame.pixels, |_, px| *px = [px[0] * k[0], px[1] * k[1], px[2] * k[2], px[3] * k[3]]);
+    // Lifts (or crushes) the darks while passing.
+    let lift = num("offsetDarks", 0.0, -800.0, 200.0) / 100.0 * (raw * std::f32::consts::PI).sin().max(0.0);
+    if gain != 1.0 || fade != 1.0 || lift != 0.0 {
+        let k = gain * fade;
+        let lift = lift * fade;
+        par::each(frame.pixels, |_, px| {
+            let a = px[3];
+            let c = |v: f32| if lift == 0.0 { v * k } else { (v * k + lift * a).max(0.0) };
+            *px = [c(px[0]), c(px[1]), c(px[2]), a * fade];
+        });
     }
     Ok(())
 }
@@ -304,60 +379,9 @@ pub fn whip(pixels: &mut [[f32; 4]], w: usize, h: usize, dir: [f32; 2], off: f32
         }
         return;
     }
-    // Any other angle: two passes of up to 6 samples, a coarse and a fine comb, which together
-    // give 36 evenly spaced samples over the streak for the price of 12.
-    let n1 = ((blur / 3.0).sqrt().ceil() as usize).clamp(1, 6);
-    let n2 = n1;
-    let coarse = blur / n1 as f32;
-    let fine = coarse / n2 as f32;
-    let pass = |src: &[[f32; 4]], spacing: f32, n: usize, shift: f32| -> Vec<[f32; 4]> {
-        let offsets: Vec<[f32; 2]> = (0..n)
-            .map(|k| {
-                let o = shift + spacing * (k as f32 - (n as f32 - 1.0) / 2.0);
-                [-dir[0] * o, -dir[1] * o]
-            })
-            .collect();
-        shifted_mean(src, w, h, &offsets)
-    };
-    let first = pass(pixels, coarse, n1, off);
-    let second = pass(&first, fine, n2, 0.0);
-    par::copy(pixels, &second);
-}
-
-/// The mean of copies of `src` read at `offsets` px from each pixel (bilinear, transparent
-/// outside). An offset is the same for every pixel, so its four weights are too: whole rows are
-/// shifted and added, instead of looking up every sample.
-fn shifted_mean(src: &[[f32; 4]], w: usize, h: usize, offsets: &[[f32; 2]]) -> Vec<[f32; 4]> {
-    // (columns, rows, weight) of every source pixel an output pixel reads.
-    let mut taps: Vec<(i64, i64, f32)> = Vec::with_capacity(offsets.len() * 4);
-    for &[ox, oy] in offsets {
-        let (fx, fy) = (ox - ox.floor(), oy - oy.floor());
-        for (j, wy) in [(0, 1.0 - fy), (1, fy)] {
-            for (i, wx) in [(0, 1.0 - fx), (1, fx)] {
-                taps.push((ox.floor() as i64 + i, oy.floor() as i64 + j, wx * wy / offsets.len() as f32));
-            }
-        }
-    }
-    let mut out = vec![[0.0f32; 4]; w * h];
-    par::rows(&mut out, w, |y0, band| {
-        for (y, row) in band.chunks_exact_mut(w).enumerate() {
-            for &(dx, dy, k) in &taps {
-                let sy = (y0 + y) as i64 + dy;
-                // The output columns whose source column lies in the frame.
-                let (a, b) = ((-dx).clamp(0, w as i64), (w as i64 - dx).clamp(0, w as i64));
-                if k == 0.0 || a >= b || !(0..h as i64).contains(&sy) {
-                    continue;
-                }
-                let from = sy as usize * w + (a + dx) as usize;
-                for (o, q) in row[a as usize..b as usize].iter_mut().zip(&src[from..]) {
-                    for c in 0..4 {
-                        o[c] += q[c] * k;
-                    }
-                }
-            }
-        }
-    });
-    out
+    // Any other angle.
+    let src = Padded::of(w, h, pixels, Edge::Transparent);
+    streak(pixels, w, h, dir, blur, |x, y| src.at(x - dir[0] * off, y - dir[1] * off));
 }
 
 /// `out[i]` = the mean of `line` over the source span `[i + ½ − hi, i + ½ − lo]` (each pixel a

@@ -21,7 +21,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_MuzzleFlash");
     assert_eq!(v["category"], "Majestic VFX");
     // 9 + 17 own values, a point, 1 + 2 colours; the blend popup and the light controls.
-    assert_eq!(flat_len(PARAMS), (7 + 18 + 1 + 11) + 2 + 4 * 4);
+    assert_eq!(flat_len(PARAMS), (7 + 22 + 1 + 11) + 2 + 4 * 5);
 }
 
 #[test]
@@ -45,7 +45,9 @@ fn each_later_control_changes_the_flash() {
         run(&dark(), &v, t)
     };
     let base = go(&[], 0.0);
-    let sets: [(&str, &[f64]); 16] = [
+    let sets: [(&str, &[f64]); 18] = [
+        ("blur", &[10.0]),
+        ("midAmount", &[100.0]),
         ("elevation", &[70.0]),
         ("shiftOut", &[30.0]),
         ("coreColor", &[0.0, 0.0, 1.0, 1.0]),
@@ -75,4 +77,11 @@ fn each_later_control_changes_the_flash() {
     for (w, h) in [(0, 0), (1, 1), (1, 9)] {
         run(&Image::new(w, h), &[("elevation", &[89.0]), ("mainPuff", &[400.0]), ("sideLength", &[0.0])], 0.0);
     }
+}
+
+#[test]
+fn the_same_flash_shape_can_repeat() {
+    let go = |shapes: f64, t: f64| run(&dark(), &[("position", &[40.0, 50.0]), ("size", &[80.0]), ("shapes", &[shapes])], t);
+    assert_ne!(go(0.0, 0.0), go(0.0, 2.0 / 24.0));
+    assert_eq!(go(1.0, 0.0), go(1.0, 2.0 / 24.0 + 1e-6));
 }

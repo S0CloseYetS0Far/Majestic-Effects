@@ -46,12 +46,12 @@ pub const PARAMS: &[ParamDef] = &[
     popup("mode", "Kaleidoscope", MODES, 0),
     point("center", "Center", [0.5, 0.5]),
     point("source", "Source", [0.5, 0.5]),
-    slider("segments", "Segments (Radial)", 6.0, 2.0, 64.0, 2.0, 24.0, 0),
+    slider("segments", "Segments (Radial)", 6.0, 1.0, 64.0, 1.0, 24.0, 0),
     slider("size", "Cell Size", 200.0, 2.0, 20_000.0, 10.0, 1000.0, 1),
     angle("rotation", "Rotation", 0.0),
     popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels", "Tile", "Reflect"], 3),
     angle("mirrorRotation", "Rotate Mirrors", 0.0),
-    slider("spin", "Inside Spin (degrees/s)", 0.0, -3600.0, 3600.0, -180.0, 180.0, 1),
+    slider("spin", "Inside Spin (degrees/s)", 30.0, -3600.0, 3600.0, -180.0, 180.0, 1),
     slider("zoom", "Picture Zoom %", 100.0, 1.0, 10_000.0, 25.0, 400.0, 1),
     slider("shiftX", "Inside Shift X", 0.0, -100_000.0, 100_000.0, -1000.0, 1000.0, 1),
     slider("shiftY", "Inside Shift Y", 0.0, -100_000.0, 100_000.0, -1000.0, 1000.0, 1),
@@ -134,7 +134,7 @@ pub fn folded(mode: usize, d: [f32; 2], size: f32, segments: f32) -> [f32; 2] {
         }
         _ => {
             let r = (u[0] * u[0] + u[1] * u[1]).sqrt();
-            let seg = 1.0 / segments.max(2.0);
+            let seg = 1.0 / segments.max(1.0);
             let ang = atan2_turns(u[1], u[0]).rem_euclid(1.0);
             let i = (ang / seg).floor();
             let mut a = ang - i * seg;
@@ -157,12 +157,12 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale } else { 1.0 };
     let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
     let size = (fin(p.f("size"), 200.0).max(2.0) * s) as f32;
-    let segments = fin(p.f("segments"), 6.0).clamp(2.0, 64.0).round() as f32;
+    let segments = fin(p.f("segments"), 6.0).clamp(1.0, 64.0).round() as f32;
     let mode = p.e("mode");
     let c = p.point("center", [w as f64, h as f64]);
     let src_pt = p.point("source", [w as f64, h as f64]);
     let t = fin(time, 0.0);
-    let spin = fin(p.f("spin"), 0.0).clamp(-3600.0, 3600.0) * t;
+    let spin = fin(p.f("spin"), 30.0).clamp(-3600.0, 3600.0) * t;
     let rot = ((fin(p.f("rotation"), 0.0) + spin) / 360.0).rem_euclid(1.0) as f32;
     let (sn, cs) = (sin_turns(rot), sin_turns(rot + 0.25));
     let (cx, cy, mut sx, mut sy) = (c[0] as f32, c[1] as f32, src_pt[0] as f32, src_pt[1] as f32);

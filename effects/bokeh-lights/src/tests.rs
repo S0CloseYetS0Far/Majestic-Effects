@@ -21,7 +21,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_BokehLights");
     assert_eq!(v["category"], "Majestic VFX");
     // 9 + 25 own values, the blend popup and 11 light values; 3 + 1 colours.
-    assert_eq!(flat_len(PARAMS), (9 + 25 + 1 + 11) + 4 * 4);
+    assert_eq!(flat_len(PARAMS), (9 + 25 + 6 + 1 + 11) + 4 * 4);
 }
 
 #[test]
@@ -47,16 +47,19 @@ fn bokeh_drifts_and_flashes_pop() {
 fn each_later_control_changes_the_lights() {
     let card = majestic_core::testing::test_card(false);
     let go = |set: &[(&str, &[f64])]| {
-        let mut v: Vec<(&str, &[f64])> = vec![("size", &[20.0]), ("output", &[1.0]), ("blades", &[5.0])];
+        let mut v: Vec<(&str, &[f64])> = vec![("size", &[20.0]), ("output", &[1.0]), ("blades", &[5.0]), ("lensNoise", &[50.0])];
         v.extend_from_slice(set);
         run(&card, &v, 1.7)
     };
     let base = go(&[]);
-    let sets: [(&str, &[f64]); 20] = [
+    let sets: [(&str, &[f64]); 23] = [
         ("varySize", &[0.0]),
+        ("noiseWidth", &[300.0]),
+        ("startX", &[40.0]),
+        ("startY", &[40.0]),
         ("varyHue", &[100.0]),
         ("varySat", &[100.0]),
-        ("varyBright", &[100.0]),
+        ("varyBright", &[0.0]),
         ("relHeight", &[40.0]),
         ("softness", &[80.0]),
         ("rim", &[-100.0]),
@@ -77,7 +80,7 @@ fn each_later_control_changes_the_lights() {
     for (id, v) in sets {
         assert_ne!(go(&[(id, v)]), base, "{id} did nothing");
     }
-    let flash: [(&str, &[f64]); 4] = [("flashColor", &[0.0, 0.0, 1.0, 1.0]), ("flashDecay", &[2.0]), ("hold", &[8.0]), ("varyBright", &[100.0])];
+    let flash: [(&str, &[f64]); 6] = [("flashGamma", &[2.5]), ("flashRandom", &[0.0]), ("flashColor", &[0.0, 0.0, 1.0, 1.0]), ("flashDecay", &[2.0]), ("hold", &[8.0]), ("varyBright", &[0.0])];
     let changed = |id: &str, v: &[f64]| (0..40).any(|i| {
         let t = i as f64 / 24.0;
         run(&black(), &[("mode", &[1.0]), ("size", &[10.0]), (id, v)], t) != run(&black(), &[("mode", &[1.0]), ("size", &[10.0])], t)
@@ -87,5 +90,38 @@ fn each_later_control_changes_the_lights() {
     }
     for (w, h) in [(0, 0), (1, 1), (1, 9)] {
         run(&Image::new(w, h), &[("sourceColor", &[100.0]), ("relHeight", &[1.0]), ("fringe", &[50.0])], 1.0);
+    }
+}
+
+#[test]
+fn flat_middles_and_the_smaller_copy_match_the_plain_disc() {
+    let img = Image { width: 320, height: 180, data: vec![[0.0, 0.0, 0.0, 1.0]; 320 * 180] };
+    let set: [(&str, &[f64]); 6] = [("count", &[1.0]), ("size", &[60.0]), ("lensNoise", &[0.0]), ("sourceColor", &[0.0]), ("fringe", &[0.0]), ("output", &[1.0])];
+    let mean = |size: f64| {
+        let mut v = set;
+        v[1].1 = if size > 500.0 { &[900.0] } else { &[60.0] };
+        run(&img, &v, 0.0).data.iter().map(|p| p[0]).fold(0.0, f32::max)
+    };
+    // The run-filled middle is level and as bright from the small copy as from the full one.
+    assert!((mean(60.0) - mean(900.0)).abs() < 0.02);
+    // Thousands of huge discs finish quickly.
+    run(&img, &[("count", &[2000.0]), ("size", &[2000.0])], 1.0);
+}
+
+#[test]
+fn a_disc_drawn_in_parts_equals_the_formula_everywhere() {
+    let (w, h) = (120usize, 80usize);
+    let look = Look { flashes: false, blades: 6, soft: 0.05, round: -0.5, rim: 0.35, radii: [1.05, 1.0, 0.95], height: 0.7, squash: 1.0 / 0.7, gamma: 1.0 };
+    let mut band = vec![[0.0f32; 4]; w * h];
+    let mut runs = vec![[0.0f32; 3]; (w + 1) * h];
+    draw_one(&mut band, &mut runs, w, 0, (61.3, 38.9, 37.0, [1.0; 3], 0.4), &look);
+    for (y, run) in runs.chunks_exact(w + 1).enumerate() {
+        let mut sum = 0.0;
+        for x in 0..w {
+            sum += run[x][1];
+            let (dx, dy) = (x as f32 + 0.5 - 61.3, (y as f32 + 0.5 - 38.9) / 0.7);
+            let want = shaped((dx * dx + dy * dy).sqrt() / 37.0, dy.atan2(dx) - 0.4, 6, 0.05, -0.5, 0.35);
+            assert!((band[y * w + x][1] + sum - want).abs() < 1e-3, "{x} {y}");
+        }
     }
 }

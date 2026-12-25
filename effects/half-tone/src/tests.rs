@@ -25,7 +25,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_HalfTone");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 7 + 2 * 4 + 1 + 13 + 4);
+    assert_eq!(flat_len(PARAMS), 7 + 2 * 4 + 1 + 14 + 4);
 }
 
 #[test]
@@ -93,4 +93,11 @@ fn marks_width_lighten_shift_and_rgb() {
     let red = Image { width: 30, height: 30, data: vec![[1.0, 0.0, 0.0, 1.0]; 900] };
     let o = run(&red, &[("ink", &[3.0])]);
     assert!(o.data.iter().all(|p| (p[0] - 1.0).abs() < 1e-5 && p[1] < 1e-5));
+}
+
+#[test]
+fn ring_count_ends_the_rings() {
+    let out = run(&flat(0.2), &[("pattern", &[2.0]), ("size", &[6.0]), ("ringCount", &[1.0])]);
+    let all = run(&flat(0.2), &[("pattern", &[2.0]), ("size", &[6.0])]);
+    assert!(mean(&out, 0) > mean(&all, 0));
 }

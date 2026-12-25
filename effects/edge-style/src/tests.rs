@@ -29,7 +29,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_EdgeStyle");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 50);
+    assert_eq!(flat_len(PARAMS), 54);
 }
 
 #[test]
@@ -162,4 +162,12 @@ fn light_color_distort_dispersion_wrap_and_seed() {
         assert_ne!(o, plain, "{extra:?}");
     }
     assert_ne!(run(&card, &[("mode", &[9.0])]), run(&card, &[("mode", &[9.0]), ("seed", &[5.0])]));
+}
+
+#[test]
+fn colour_weights_tint_the_edges() {
+    let out = run(&step(), &[("redWeight", &[0.0])]);
+    assert!(out.data.iter().all(|p| p[0] == 0.0) && out.data.iter().any(|p| p[1] > 0.1));
+    let grey = run(&step(), &[("redWeight", &[0.0]), ("saturation", &[0.0])]);
+    assert!(grey.data.iter().all(|p| (p[0] - p[1]).abs() < 1e-6));
 }

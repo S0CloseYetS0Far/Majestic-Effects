@@ -31,19 +31,19 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, layer, point, popup, slider};
-use majestic_core::sample::{Edge, Padded, WRAPS, Wrap};
+use majestic_core::sample::{WRAPS, Wrap};
 use majestic_core::time::TimeHost;
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px, par};
 
 pub const PARAMS: &[ParamDef] = &[
     slider("echoes", "Echoes", 8.0, 1.0, 24.0, 1.0, 16.0, 0),
     slider("step", "Echo Step (frames)", 1.0, 0.0, 30.0, 0.0, 10.0, 0),
-    slider("zoom", "Zoom % (per echo)", 92.0, 10.0, 300.0, 50.0, 150.0, 1),
+    slider("zoom", "Zoom % (per echo)", 105.0, 10.0, 300.0, 50.0, 150.0, 1),
     angle("rotation", "Rotation (per echo)", 3.0),
     point("center", "Center", [0.5, 0.5]),
-    slider("decay", "Decay %", 75.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("decay", "Decay %", 40.0, 0.0, 100.0, 0.0, 100.0, 0),
     angle("hue", "Hue Shift (per echo)", 0.0),
-    popup("blend", "Blend", &["Behind", "Add", "Screen", "Average", "Maximum", "In Front", "Minimum"], 0),
+    popup("blend", "Blend", &["Behind", "Add", "Screen", "Average", "Maximum", "In Front", "Minimum"], 3),
     // 1.20.0: warps per echo.
     slider("bubble", "Bubble (per echo)", 0.0, 0.0, 500.0, 0.0, 40.0, 1),
     slider("bubbleSize", "Bubble Size", 80.0, 4.0, 5000.0, 10.0, 400.0, 1),
@@ -68,6 +68,7 @@ pub const PARAMS: &[ParamDef] = &[
     slider("bubbleSizeX", "Bubble Size X %", 100.0, 5.0, 2000.0, 25.0, 400.0, 0),
     slider("bubbleOctaves", "Bubble Octaves", 3.0, 1.0, 8.0, 1.0, 8.0, 0),
     slider("bubbleSeed", "Bubble Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
+    angle("distortRotate", "Rotate Distort", 0.0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -87,6 +88,124 @@ fn hue_matrix(theta: f32) -> [[f32; 3]; 3] {
     [[c + k, k - q, k + q], [k + q, c + k, k - q], [k - q, k + q, c + k]]
 }
 
+/// Echoes added in one pass over the sums.
+const BATCH: usize = 4;
+
+/// One earlier frame, ready to be added.
+struct Echo {
+    img: Image,
+    /// Its size against the frame's (wide blurs are done on a smaller copy).
+    small: f32,
+    k: f32,
+    rot: (f32, f32),
+    inv: f32,
+    apart: Option<[f32; 2]>,
+    hue: Option<[[f32; 3]; 3]>,
+    gain: [f32; 4],
+}
+
+/// What every echo shares.
+struct Ctx<'a> {
+    w: usize,
+    h: usize,
+    c: [f32; 2],
+    shift: [f32; 2],
+    wrap: Wrap,
+    blend: usize,
+    warp: Option<&'a [[f32; 2]]>,
+    scatter: [f32; 2],
+}
+
+/// The picture at `(x, y)`, read straight from the frame (no padded copy): transparent outside,
+/// or with the edge pixels repeated.
+#[inline(always)]
+fn sample(img: &Image, x: f32, y: f32, repeat: bool) -> Px {
+    let (w, h) = (img.width, img.height);
+    let (mut u, mut v) = (x - 0.5, y - 0.5);
+    if repeat {
+        u = majestic_core::fast::clamp(u, 0.0, (w - 1) as f32);
+        v = majestic_core::fast::clamp(v, 0.0, (h - 1) as f32);
+    }
+    if u >= 0.0 && v >= 0.0 && u < (w - 1) as f32 && v < (h - 1) as f32 {
+        let (x0, y0) = (u as usize, v as usize);
+        let (tx, ty) = (u - x0 as f32, v - y0 as f32);
+        let i = y0 * w + x0;
+        if let (Some([a, b]), Some([c, d])) = (img.data.get(i..i + 2), img.data.get(i + w..i + w + 2)) {
+            return [0, 1, 2, 3].map(|j| {
+                let top = a[j] + (b[j] - a[j]) * tx;
+                top + (c[j] + (d[j] - c[j]) * tx - top) * ty
+            });
+        }
+    }
+    majestic_core::sample::bilinear(img, f64::from(u) + 0.5, f64::from(v) + 0.5)
+}
+
+impl Ctx<'_> {
+    /// Adds `echoes` to the sums, row by row and echo by echo so the reads run along each echo.
+    fn add(&self, acc: &mut [Px], echoes: &[Echo]) {
+        if echoes.is_empty() {
+            return;
+        }
+        let (w, [cx, cy], wrap) = (self.w, self.c, self.wrap);
+        let (wf, hf) = (w as f32, self.h as f32);
+        par::rows(acc, w, |y0, band| {
+            for (row, out) in band.chunks_exact_mut(w).enumerate() {
+                let y = y0 + row;
+                for e in echoes {
+                    let k = e.k;
+                    let (sn, cs) = e.rot;
+                    let dy = y as f32 + 0.5 - cy - self.shift[1] * k;
+                    let scatter = [self.scatter[0] * k, self.scatter[1] * k];
+                    let diffused = scatter != [0.0, 0.0];
+                    for (x, o) in out.iter_mut().enumerate() {
+                        let dx = x as f32 + 0.5 - cx - self.shift[0] * k;
+                        // Output point back to the echo: unturn, unscale.
+                        let (rx, ry) = ((dx * cs + dy * sn) * e.inv, (-dx * sn + dy * cs) * e.inv);
+                        let (mut wx, mut wy) = self.warp.and_then(|f| f.get(y * w + x)).map_or((0.0, 0.0), |d| (d[0] * k, d[1] * k));
+                        if diffused {
+                            let hh = majestic_core::noise::hash2((y * w + x) as u32, k as u32, 0xd1f);
+                            wx += (majestic_core::noise::unit(hh) - 0.5) * 2.0 * scatter[0];
+                            wy += (majestic_core::noise::unit(majestic_core::noise::hash32(hh)) - 0.5) * 2.0 * scatter[1];
+                        }
+                        let read = |a: f32| {
+                            let (mut qx, mut qy) = (cx + rx * a + wx, cy + ry * a + wy);
+                            if wrap != Wrap::No {
+                                (qx, qy) = (wrap.fold(qx, wf), wrap.fold(qy, hf));
+                            }
+                            sample(&e.img, qx * e.small, qy * e.small, wrap != Wrap::No)
+                        };
+                        let mut q = read(1.0);
+                        if let Some(apart) = e.apart {
+                            let (r, b) = (read(apart[0]), read(apart[1]));
+                            q = [r[0], q[1], b[2], (r[3] + q[3] + b[3]) / 3.0];
+                        }
+                        if let Some(m) = &e.hue {
+                            let c = [0, 1, 2].map(|j| m[j][0] * q[0] + m[j][1] * q[1] + m[j][2] * q[2]);
+                            q = [c[0], c[1], c[2], q[3]];
+                        }
+                        let v = [q[0].max(0.0) * e.gain[0], q[1].max(0.0) * e.gain[1], q[2].max(0.0) * e.gain[2], q[3] * e.gain[3]];
+                        match self.blend {
+                            // Maximum and Minimum keep one echo's value; In Front stacks nearest first.
+                            4 => *o = [0, 1, 2, 3].map(|j| o[j].max(v[j])),
+                            6 => *o = [0, 1, 2, 3].map(|j| o[j].min(v[j])),
+                            5 => {
+                                let under = (1.0 - o[3]).max(0.0);
+                                *o = [0, 1, 2, 3].map(|j| o[j] + v[j] * under);
+                            }
+                            blend => {
+                                for j in 0..3 {
+                                    o[j] += v[j];
+                                }
+                                o[3] = if blend == 3 { o[3] + v[3] } else { o[3].max(v[3]) };
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
 pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
@@ -94,13 +213,13 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     }
     let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
     let echoes = fin(p.f("echoes"), 8.0).clamp(1.0, 24.0) as usize;
-    let keep = (fin(p.f("decay"), 75.0).clamp(0.0, 100.0) / 100.0) as f32;
+    let keep = (fin(p.f("decay"), 40.0).clamp(0.0, 100.0) / 100.0) as f32;
     if w == 0 || h == 0 || keep <= 0.0 || !time.is_finite() {
         return Ok(());
     }
     let fps = fin(host.frame_rate(), 30.0).clamp(1.0, 1000.0);
     let step = fin(p.f("step"), 1.0).clamp(0.0, 30.0).round();
-    let zoom = (fin(p.f("zoom"), 92.0).clamp(10.0, 300.0) / 100.0) as f32;
+    let zoom = (fin(p.f("zoom"), 105.0).clamp(10.0, 300.0) / 100.0) as f32;
     let rot = (fin(p.f("rotation"), 3.0) as f32).to_radians();
     let hue = (fin(p.f("hue"), 0.0) as f32).to_radians();
     let c = p.point("center", [w as f64, h as f64]);
@@ -125,8 +244,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         });
         warp = Some(par::map(f.len(), |i| [f[i][0], f[i][1]]));
     }
-    if p.layer("distortLayer").is_some() {
-        if let Some(lens) = host.layer_at("distortLayer", time).filter(|v| v.len() == n) {
+    if p.layer("distortLayer").is_some()
+        && let Some(lens) = host.layer_at("distortLayer", time).filter(|v| v.len() == n) {
             let amt = (fin(p.f("distort"), 10.0).clamp(-500.0, 500.0) * sc) as f32;
             let sm = fin(p.f("distortSmooth"), 6.0).clamp(0.5, 200.0) * sc;
             let mut l = Image::new(w, h);
@@ -138,15 +257,15 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             majestic_core::blur::gaussian(&mut l, sm, sm);
             let gain = (sm * 2.5) as f32 * amt;
             let wf = warp.get_or_insert_with(|| vec![[0.0; 2]; n]);
+            let (rs, rc) = (fin(p.f("distortRotate"), 0.0) as f32).to_radians().sin_cos();
             par::each(wf, |i, o| {
                 let (x, y) = ((i % w) as isize, (i / w) as isize);
                 let gx = (l.get(x + 1, y)[0] - l.get(x - 1, y)[0]) * 0.5;
                 let gy = (l.get(x, y + 1)[0] - l.get(x, y - 1)[0]) * 0.5;
-                o[0] += gx * gain;
-                o[1] += gy * gain;
+                o[0] += (gx * rc - gy * rs) * gain;
+                o[1] += (gx * rs + gy * rc) * gain;
             });
         }
-    }
     let num = |id: &str, fb: f64, lo: f64, hi: f64| fin(p.f(id), fb).clamp(lo, hi);
     let shift = [num("shiftX", 0.0, -10_000.0, 10_000.0) as f32 * sc as f32, num("shiftY", 0.0, -10_000.0, 10_000.0) as f32 * sc as f32];
     let spread = (num("colorZoom", 0.0, -50.0, 50.0) / 100.0) as f32;
@@ -157,12 +276,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     let blur = num("blur", 0.0, 0.0, 500.0) * sc;
     let diffuse = (num("diffuse", 0.0, 0.0, 500.0) * sc) as f32;
     let wrap = Wrap::from_index(p.e("wrap"));
-    let (wf, hf) = (w as f32, h as f32);
     let blend = p.e("blend");
     let mut acc = vec![if blend == 6 { [f32::MAX; 4] } else { [0.0f32; 4] }; n];
     let mut wt = 1.0f32;
     let mut total = 0.0f32;
     let mut got = false;
+    // A few echoes at a time: one pass over the sums, and never many frames held.
+    let mut batch: Vec<Echo> = Vec::with_capacity(BATCH);
+    let ctx = Ctx { w, h, c: [cx, cy], shift, wrap, blend, warp: warp.as_deref(), scatter: [diffuse * xy[0] as f32, diffuse * xy[1] as f32] };
     for k in 1..=echoes {
         wt *= keep;
         if wt < 1e-3 {
@@ -172,62 +293,38 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         let Some(src_px) = src_px else { continue };
         got = true;
         total += wt;
-        let mut echo = Image { width: w, height: h, data: src_px };
+        let mut img = Image { width: w, height: h, data: src_px };
+        let mut small = 1.0f32;
         if blur > 0.0 && (xy[0] > 0.0 || xy[1] > 0.0) {
-            majestic_core::blur::gaussian(&mut echo, blur * k as f64 * xy[0], blur * k as f64 * xy[1]);
-        }
-        let src = Padded::new(&echo, if wrap == Wrap::No { Edge::Transparent } else { Edge::Repeat });
-        let s = zoom.powi(k as i32);
-        let (sn, cs) = ((rot * k as f32).sin(), (rot * k as f32).cos());
-        let m = hue_matrix(hue * k as f32);
-        let inv = 1.0 / s.max(1e-4);
-        // Red and blue zoomed apart, green as it is.
-        let apart = [(1.0 + spread).powi(k as i32), 1.0, (1.0 - spread).powi(k as i32)].map(|v| 1.0 / v.max(1e-4));
-        let col = [0, 1, 2].map(|j| tint[j].max(0.0).powi(k as i32));
-        let scatter = [diffuse * k as f32 * xy[0] as f32, diffuse * k as f32 * xy[1] as f32];
-        par::rows(&mut acc, w, |y0, band| {
-            for (i, o) in band.iter_mut().enumerate() {
-                let (dx, dy) = ((i % w) as f32 + 0.5 - cx - shift[0] * k as f32, (y0 + i / w) as f32 + 0.5 - cy - shift[1] * k as f32);
-                // Output point back to the echo: unturn, unscale.
-                let (rx, ry) = ((dx * cs + dy * sn) * inv, (-dx * sn + dy * cs) * inv);
-                let (mut wx, mut wy) = warp.as_ref().and_then(|f| f.get(y0 * w + i)).map_or((0.0, 0.0), |d| (d[0] * k as f32, d[1] * k as f32));
-                if diffuse > 0.0 {
-                    let hh = majestic_core::noise::hash2((y0 * w + i) as u32, k as u32, 0xd1f);
-                    wx += (majestic_core::noise::unit(hh) - 0.5) * 2.0 * scatter[0];
-                    wy += (majestic_core::noise::unit(majestic_core::noise::hash32(hh)) - 0.5) * 2.0 * scatter[1];
-                }
-                let read = |a: f32| {
-                    let (mut qx, mut qy) = (cx + rx * a + wx, cy + ry * a + wy);
-                    if wrap != Wrap::No {
-                        (qx, qy) = (wrap.fold(qx, wf), wrap.fold(qy, hf));
-                    }
-                    src.at(qx, qy)
-                };
-                let mut q = read(1.0);
-                if spread != 0.0 {
-                    let (r, b) = (read(apart[0]), read(apart[2]));
-                    q = [r[0], q[1], b[2], (r[3] + q[3] + b[3]) / 3.0];
-                }
-                let rgb = [0, 1, 2].map(|j| (m[j][0] * q[0] + m[j][1] * q[1] + m[j][2] * q[2]).max(0.0) * col[j] * wt);
-                let e = [rgb[0], rgb[1], rgb[2], q[3] * wt];
-                match blend {
-                    // Maximum and Minimum keep one echo's value; In Front stacks nearest first.
-                    4 => *o = [0, 1, 2, 3].map(|j| o[j].max(e[j])),
-                    6 => *o = [0, 1, 2, 3].map(|j| o[j].min(e[j])),
-                    5 => {
-                        let under = (1.0 - o[3]).max(0.0);
-                        *o = [0, 1, 2, 3].map(|j| o[j] + e[j] * under);
-                    }
-                    _ => {
-                        for j in 0..3 {
-                            o[j] += e[j];
-                        }
-                        o[3] = if blend == 3 { o[3] + e[3] } else { o[3].max(e[3]) };
-                    }
-                }
+            let (mut sx, mut sy) = (blur * k as f64 * xy[0], blur * k as f64 * xy[1]);
+            // A wide blur is smooth: do it, and read it, on a smaller copy.
+            let level = ((sx.min(sy) / 3.0).max(1.0).log2() as u32).min(3);
+            if level > 0 && w.min(h) >> level > 1 {
+                img = majestic_core::pyramid::down_levels(&img, level);
+                small = 1.0 / (1u32 << level) as f32;
+                (sx, sy) = (sx * f64::from(small), sy * f64::from(small));
             }
+            majestic_core::blur::gaussian(&mut img, sx, sy);
+        }
+        let s = zoom.powi(k as i32);
+        let col = [0, 1, 2].map(|j| tint[j].max(0.0).powi(k as i32) * wt);
+        batch.push(Echo {
+            img,
+            small,
+            k: k as f32,
+            rot: (rot * k as f32).sin_cos(),
+            inv: 1.0 / s.max(1e-4),
+            // Red and blue zoomed apart, green as it is.
+            apart: (spread != 0.0).then(|| [(1.0 + spread).powi(k as i32), (1.0 - spread).powi(k as i32)].map(|v| 1.0 / v.max(1e-4))),
+            hue: (hue != 0.0).then(|| hue_matrix(hue * k as f32)),
+            gain: [col[0], col[1], col[2], wt],
         });
+        if batch.len() == BATCH {
+            ctx.add(&mut acc, &batch);
+            batch.clear();
+        }
     }
+    ctx.add(&mut acc, &batch);
     if !got {
         return Ok(());
     }

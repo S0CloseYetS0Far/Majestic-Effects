@@ -213,10 +213,12 @@ if ($Package) {
     $presets = Join-Path $PSScriptRoot 'dist\MajesticVFX-Presets'
     $want = Get-PresetNames
     $file = { param($n) if ($n -like 'M_*') { "$n.ecpreset" } else { "Majestic VFX - $n.ecpreset" } }
-    $missing = @($want | Where-Object { -not (Test-Path -LiteralPath (Join-Path $presets (& $file $_))) })
+    # Missing, or older than the script that makes them.
+    $script = (Get-Item (Join-Path $PSScriptRoot 'tools\make_presets.py')).LastWriteTime
+    $missing = @($want | Where-Object { $f = Join-Path $presets (& $file $_); -not (Test-Path -LiteralPath $f) -or (Get-Item -LiteralPath $f).LastWriteTime -lt $script })
     if ($missing.Count) {
         # The presets are made with the installed EffectCraft (see tools\make_presets.py).
-        Write-Host "Making the presets ($($missing.Count) missing: $($missing -join ', '))"
+        Write-Host "Making the presets ($($missing.Count) missing or out of date: $($missing -join ', '))"
         python (Join-Path $PSScriptRoot 'tools\make_presets.py')
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }

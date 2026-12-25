@@ -24,10 +24,10 @@ use majestic_core::{Error, Frame, MAX_PIXELS, par};
 
 pub const PARAMS: &[ParamDef] = &[
     color("color", "Color", [0.0, 0.0, 0.0, 1.0]),
-    slider("opacity", "Opacity %", 60.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("opacity", "Opacity %", 100.0, 0.0, 1000.0, 0.0, 100.0, 0),
     angle("direction", "Direction", 135.0),
-    slider("distance", "Distance", 15.0, 0.0, 2000.0, 0.0, 200.0, 1),
-    slider("softness", "Softness", 12.0, 0.0, 1000.0, 0.0, 100.0, 1),
+    slider("distance", "Distance", 110.0, 0.0, 2000.0, 0.0, 200.0, 1),
+    slider("softness", "Softness", 60.0, 0.0, 1000.0, 0.0, 100.0, 1),
     slider("spread", "Spread %", 0.0, 0.0, 1000.0, 0.0, 300.0, 0),
     checkbox("only", "Shadow Only", false),
     slider("layerOpacity", "Layer Opacity %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
@@ -52,7 +52,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     }
     let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
     let c = p.color("color");
-    let opacity = (fin(p.f("opacity"), 60.0).clamp(0.0, 100.0) / 100.0) as f32 * c[3];
+    let opacity = (fin(p.f("opacity"), 100.0).clamp(0.0, 1000.0) / 100.0) as f32 * c[3];
     let only = p.b("only");
     let layer = (fin(p.f("layerOpacity"), 100.0).clamp(0.0, 100.0) / 100.0) as f32;
     if w == 0 || h == 0 || (opacity <= 0.0 && !only && layer >= 1.0) {
@@ -60,9 +60,9 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     }
     let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale } else { 1.0 };
     let a = fin(p.f("direction"), 135.0).to_radians();
-    let dist = fin(p.f("distance"), 15.0).max(0.0) * s;
+    let dist = fin(p.f("distance"), 110.0).max(0.0) * s;
     let (ox, oy) = ((a.sin() * dist) as f32, (-a.cos() * dist) as f32);
-    let sigma = fin(p.f("softness"), 12.0).max(0.0) * s / 2.0;
+    let sigma = fin(p.f("softness"), 60.0).max(0.0) * s / 2.0;
     let grow = 1.0 + (fin(p.f("spread"), 0.0).clamp(0.0, 1000.0) / 100.0) as f32;
     // The alpha, blurred, then read moved by the offset (blurring and moving commute): one
     // channel, so the single-channel blur.
@@ -81,7 +81,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         let top = at(x0, y0) * (1.0 - tx) + at(x0 + 1, y0) * tx;
         let bottom = at(x0, y0 + 1) * (1.0 - tx) + at(x0 + 1, y0 + 1) * tx;
         let sh = top * (1.0 - ty) + bottom * ty;
-        let sa = (sh * grow).clamp(0.0, 1.0) * opacity;
+        let sa = if opacity <= 1.0 { (sh * grow).clamp(0.0, 1.0) * opacity } else { (sh * grow * opacity).clamp(0.0, 1.0) };
         let shadow_px = [c[0] * sa, c[1] * sa, c[2] * sa, sa];
         if only {
             *px = shadow_px;

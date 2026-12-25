@@ -95,13 +95,13 @@ pub const PARAMS: &[ParamDef] = &[
     angle("direction", "Direction", 90.0),
     point("center", "Center", [0.5, 0.5]),
     // Layer pixels.
-    slider("feather", "Feather", 20.0, 0.0, 2000.0, 0.0, 300.0, 1),
+    slider("feather", "Feather", 0.0, 0.0, 2000.0, 0.0, 300.0, 1),
     // Blinds and checkerboard squares across the frame; star points.
     slider("count", "Count", 8.0, 1.0, 200.0, 1.0, 50.0, 0),
     checkbox("reverse", "Reverse", false),
     // Layer pixels.
     slider("edgeWidth", "Edge Width", 0.0, 0.0, 1000.0, 0.0, 100.0, 1),
-    color("edgeColor", "Edge Color", [1.0, 1.0, 1.0, 1.0]),
+    color("edgeColor", "Edge Color", [0.75, 0.0, 0.0, 1.0]),
     // 1.20.0: Layer pixels.
     slider("diffuse", "Diffuse", 0.0, 0.0, 1000.0, 0.0, 100.0, 1),
     popup("transition", "Transition", &["Wipe Off", "Wipe On"], 0),
@@ -119,6 +119,14 @@ pub const PARAMS: &[ParamDef] = &[
     slider("glow", "Edge Glow %", 0.0, 0.0, 1000.0, 0.0, 300.0, 0),
     slider("glowWidth", "Glow Width", 40.0, 1.0, 2000.0, 1.0, 300.0, 1),
     color("glowColor", "Glow Color", [1.0, 1.0, 1.0, 1.0]),
+    // 1.23.0
+    slider("glowRed", "Glow Width Red %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("glowGreen", "Glow Width Green %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("glowBlue", "Glow Width Blue %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("glowNoise", "Glow Noise %", 0.0, 0.0, 400.0, 0.0, 100.0, 0),
+    slider("glowNoiseSpeed", "Glow Noise Speed", 2.0, 0.0, 100.0, 0.0, 10.0, 2),
+    angle("rectAngle", "Rectangle Angle", 0.0),
+    popup("checkerStyle", "Checker Style", &["Wipe Across", "Grow Squares"], 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -187,6 +195,10 @@ pub struct Wipe {
     reverse: bool,
     /// How much wider the irises are across their direction.
     stretch: f32,
+    /// Cosine and sine of the rectangle's turn.
+    pub rect_turn: [f32; 2],
+    /// Checkerboard squares grow from their centres instead of wiping across.
+    pub grow: bool,
 }
 
 impl Wipe {
@@ -236,6 +248,8 @@ impl Wipe {
             star_normal: [1.0, 0.0],
             reverse,
             stretch,
+            rect_turn: [1.0, 0.0],
+            grow: false,
         };
         if shape == Shape::Star {
             let rho = inner;
@@ -268,6 +282,26 @@ impl Wipe {
         wipe
     }
 
+    /// Turns the rectangle by `degrees` clockwise. Call before rendering.
+    pub fn turn_rectangle(&mut self, degrees: f64, w: usize, h: usize) {
+        let a = (degrees % 360.0).to_radians();
+        if self.shape != Shape::Rectangle || a == 0.0 || !a.is_finite() {
+            return;
+        }
+        self.rect_turn = [a.cos() as f32, a.sin() as f32];
+        // It has to grow until the corners of the frame are inside.
+        let corners = [[0.0, 0.0], [w as f64, 0.0], [0.0, h as f64], [w as f64, h as f64]];
+        let m = corners.iter().map(|p| self.iris([(p[0] - self.center[0]) as f32, (p[1] - self.center[1]) as f32])).fold(1e-6, fast::max);
+        self.inv_norm = 1.0 / (m * 1.002);
+    }
+
+    /// Offset `d` in the turned rectangle's frame.
+    #[inline(always)]
+    fn turned(&self, d: [f32; 2]) -> [f32; 2] {
+        let [c, s] = self.rect_turn;
+        [d[0] * c + d[1] * s, d[1] * c - d[0] * s]
+    }
+
     /// The raw iris value of offset `d` (before normalising).
     #[inline(always)]
     fn iris(&self, d: [f32; 2]) -> f32 {
@@ -275,7 +309,10 @@ impl Wipe {
         let v = (d[0] * self.across[0] + d[1] * self.across[1]) / self.stretch;
         match self.shape {
             Shape::Diamond => u.abs() + v.abs(),
-            Shape::Rectangle => fast::max(d[0].abs() / (self.half[0] * self.stretch), d[1].abs() / self.half[1]),
+            Shape::Rectangle => {
+                let d = self.turned(d);
+                fast::max(d[0].abs() / (self.half[0] * self.stretch), d[1].abs() / self.half[1])
+            }
             Shape::Star => {
                 let r = (u * u + v * v).sqrt();
                 // Position within the point's sector (0 at a tip, ½ at a valley), folded to
@@ -311,7 +348,12 @@ impl Wipe {
                 let (cu, cv) = ((u - self.u_min) * cell, v * cell);
                 let (fu, fv) = (cu.floor(), cv.floor());
                 let parity = ((fu as i64 + fv as i64) & 1) as f32;
-                ((parity + fast::clamp(cu - fu, 0.0, 1.0)) * 0.5, 0.5 * cell)
+                if self.grow {
+                    let from_centre = 2.0 * fast::max((cu - fu - 0.5).abs(), (cv - fv - 0.5).abs());
+                    ((parity + fast::clamp(from_centre, 0.0, 1.0)) * 0.5, cell)
+                } else {
+                    ((parity + fast::clamp(cu - fu, 0.0, 1.0)) * 0.5, 0.5 * cell)
+                }
             }
             Shape::Clock => {
                 let a = fast::atan2_turns(d[1], d[0]) - self.start_turns;
@@ -323,6 +365,7 @@ impl Wipe {
             }
             Shape::Rectangle => {
                 // max(|dx|/W, |dy|/H) changes by 1/W or 1/H per pixel, whichever term wins.
+                let d = self.turned(d);
                 let (rx, ry) = (d[0].abs() / (self.half[0] * self.stretch), d[1].abs() / self.half[1]);
                 let (v, per_px) = if rx >= ry {
                     (rx, 1.0 / (self.half[0] * self.stretch))
@@ -367,7 +410,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     } else {
         [w as f64 / 2.0, h as f64 / 2.0]
     };
-    let wipe = Wipe::new(
+    let mut wipe = Wipe::new(
         Shape::from_index(p.e("shape")),
         w,
         h,
@@ -378,6 +421,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         num("aspect", 100.0, 10.0, 1000.0) / 100.0,
         fin(p.f("starInner"), 50.0).clamp(5.0, 100.0) / 100.0,
     );
+    wipe.turn_rectangle(p.f("rectAngle"), w, h);
+    wipe.grow = p.e("checkerStyle") == 1;
     let feather = (p.f("feather") * frame.scale) as f32;
     let diffuse = {
         let v = p.f("diffuse") * frame.scale;
@@ -392,6 +437,18 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let glow = num("glow", 0.0, 0.0, 1000.0) / 100.0;
     let glow_w = px("glowWidth", 40.0, 1.0, 8000.0);
     let gc = p.color("glowColor").map(|v| if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 });
+    let widths = ["glowRed", "glowGreen", "glowBlue"].map(|id| num(id, 100.0, 0.0, 1000.0) / 100.0);
+    let widest = widths.into_iter().fold(0.0, fast::max);
+    // Flicker along the glow: moving noise, on a coarse grid.
+    let glow_noise = num("glowNoise", 0.0, 0.0, 400.0) / 100.0;
+    let sparkle = (glow > 0.0 && glow_noise > 0.0).then(|| {
+        let size = fast::max(glow_w * 0.5, 4.0);
+        let z = (fin(time, 0.0) * f64::from(num("glowNoiseSpeed", 2.0, 0.0, 100.0))) % 4096.0;
+        let noise = Gradient::new(0x910f);
+        majestic_core::fill::coarse_field(w, h, majestic_core::fill::grid_step(size / 4.0), |x, y| {
+            [(noise.fbm(x / size, y / size, z as f32, 2.0, 0.5) * 2.0).clamp(-1.0, 1.0), 0.0, 0.0, 0.0]
+        })
+    });
     let gradient = num("gradient", 0.0, 0.0, 1000.0) / 100.0;
     let ramp = (fin(p.f("gradientAngle"), 90.0) % 360.0).to_radians();
     let ramp = [ramp.sin() as f32, -ramp.cos() as f32];
@@ -447,7 +504,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                             (0.0, 0.0)
                         };
                         let shifted = if $extra { fast::clamp(shift * rate, -MAX_SOFT, MAX_SOFT) } else { 0.0 };
-                        let halo = if $extra && glow > 0.0 { fast::min(glow_w * rate, MAX_SOFT) } else { 0.0 };
+                        let halo = if $extra && glow > 0.0 { fast::min(glow_w * widest * rate, MAX_SOFT) } else { 0.0 };
                         let rag = if $extra { fast::min(grunge * rate, MAX_SOFT) } else { 0.0 };
                         if let (true, Some(f)) = ($extra, &rough) {
                             s += rag * f.get(y * w + x).map_or(0.0, |v| v[0]);
@@ -473,9 +530,13 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                             }
                         }
                         if $extra && halo > 0.0 {
-                            let g = bump((d - shifted) / halo) * glow * o[3];
-                            if g > 0.0 {
-                                let l = [gc[0] * g, gc[1] * g, gc[2] * g];
+                            let mut g = glow * o[3];
+                            if let Some(f) = &sparkle {
+                                g *= fast::max(1.0 + glow_noise * f.get(y * w + x).map_or(0.0, |v| v[0]), 0.0);
+                            }
+                            // Each colour reaches its own share of the widest.
+                            let l = [0, 1, 2].map(|c| if widths[c] > 0.0 { gc[c] * g * bump((d - shifted) * widest / (halo * widths[c])) } else { 0.0 });
+                            if l[0] + l[1] + l[2] > 0.0 {
                                 out = blend(out, [l[0], l[1], l[2], light_alpha(l)], Blend::Add);
                             }
                         }

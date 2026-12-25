@@ -22,6 +22,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast;
 use majestic_core::noise::Gradient;
 use majestic_core::finish::{LIGHT, SCREEN_FIRST};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, point, popup, slider, join};
@@ -51,6 +52,17 @@ const OWN: &[ParamDef] = &[
     point("lightPos", "Light Position", [0.35, 0.25]),
     slider("lightBright", "Light Brightness %", 0.0, 0.0, 1000.0, 0.0, 300.0, 0),
     slider("lightRadius", "Light Radius %", 30.0, 1.0, 500.0, 5.0, 150.0, 1),
+    // Two points to bend the line with, the swirl's shape and drift, and the light's look.
+    point("bend1", "Bend Point 1", [0.333, 0.5]),
+    point("bend2", "Bend Point 2", [0.667, 0.5]),
+    slider("swirlDetail", "Swirl Complexity", 2.0, 1.0, 6.0, 1.0, 6.0, 1),
+    slider("swirlY", "Swirl Height %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("swirlSizeY", "Swirl Size Down %", 100.0, 5.0, 1000.0, 10.0, 500.0, 0),
+    slider("swirlDriftX", "Swirl Drift X", 0.0, -20.0, 20.0, -2.0, 2.0, 2),
+    slider("swirlDriftY", "Swirl Drift Y", 0.0, -20.0, 20.0, -2.0, 2.0, 2),
+    color("lightColor", "Light Color", [1.0, 1.0, 1.0, 1.0]),
+    slider("lightSoft", "Light Softness %", 100.0, 10.0, 1000.0, 25.0, 400.0, 0),
+    slider("ambient", "Ambient Light %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + LIGHT.len() }>(&[OWN, LIGHT]);
 
@@ -107,14 +119,33 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let bend = (swirl > 0.0).then(|| {
         let cell = ((fin(p.f("swirlSize"), 20.0).clamp(1.0, 200.0) / 100.0) as f32 * hf).max(2.0);
         let ts = (fin(time, 0.0) * fin(p.f("swirlSpeed"), 0.1)) as f32;
-        majestic_core::fill::coarse_field(w, h, majestic_core::fill::grid_step(cell), |x, y| {
-            let (u, v) = (x / cell, y / cell);
-            [g.fbm(u, v, ts + 31.7, 2.0, 0.5) * swirl * 1.6, g.fbm(u + 5.2, v + 1.3, ts + 47.1, 2.0, 0.5) * swirl * 1.6, 0.0, 0.0]
+        let tall = (cell * (fin(p.f("swirlSizeY"), 100.0).clamp(5.0, 1000.0) / 100.0) as f32).max(2.0);
+        let up = (fin(p.f("swirlY"), 100.0).clamp(0.0, 1000.0) / 100.0) as f32;
+        let detail = fin(p.f("swirlDetail"), 2.0).clamp(1.0, 6.0) as f32;
+        let drift = ["swirlDriftX", "swirlDriftY"].map(|id| (fin(time, 0.0) * fin(p.f(id), 0.0)) as f32);
+        let finest = cell.min(tall) / (detail.ceil() - 1.0).exp2() * 2.0;
+        majestic_core::fill::coarse_field(w, h, majestic_core::fill::grid_step(finest), |x, y| {
+            let (u, v) = (x / cell - drift[0], y / tall - drift[1]);
+            [g.fbm(u, v, ts + 31.7, detail, 0.5) * swirl * 1.6, g.fbm(u + 5.2, v + 1.3, ts + 47.1, detail, 0.5) * swirl * 1.6 * up, 0.0, 0.0]
         })
     });
     let spot = at("lightPos");
     let spot_k = (fin(p.f("lightBright"), 0.0).clamp(0.0, 1000.0) / 100.0) as f32;
     let spot_r = ((fin(p.f("lightRadius"), 30.0).clamp(1.0, 500.0) / 100.0) as f32 * hf).max(1.0);
+    // How far each bend point pulls the line from straight (at the middle height: not at all).
+    let pull = |id: &str| at(id)[1] - 0.5 * hf;
+    let knots = [0.0, pull("bend1"), pull("bend2"), 0.0];
+    // A smooth curve through the four heights (Catmull-Rom), `u` 0–1 along the line.
+    let bent = |u: f32| {
+        let v = fast::clamp(u * 3.0, 0.0, 3.0);
+        let i = (v as usize).min(2);
+        let t = v - i as f32;
+        let (p0, p1, p2, p3) = (knots[i.saturating_sub(1)], knots[i], knots[i + 1], knots[(i + 2).min(3)]);
+        0.5 * (2.0 * p1 + (p2 - p0) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t * t * t)
+    };
+    let light_color = p.color("lightColor");
+    let soft_power = (100.0 / fin(p.f("lightSoft"), 100.0).clamp(10.0, 1000.0)) as f32;
+    let ambient = (fin(p.f("ambient"), 100.0).clamp(0.0, 1000.0) / 100.0) as f32;
     // Per column and curtain: the lower edge and the ray brightness.
     let cols: Vec<Vec<(f32, f32)>> = (0..curtains)
         .map(|c| {
@@ -129,7 +160,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     let body = (0.6 + 0.4 * g.fbm(u * 3.0 - t, z + 7.7, 0.5, 2.0, 0.5) * 1.6).clamp(0.0, 1.0);
                     let xc = x as f32 + 0.5;
                     let along = if b[0] - a[0] > 1.0 { ((xc - a[0]) / (b[0] - a[0])).clamp(0.0, 1.0) } else { 0.5 };
-                    let edge = edge + a[1] + (b[1] - a[1]) * along - 0.5 * hf;
+                    let edge = edge + a[1] + (b[1] - a[1]) * along - 0.5 * hf + bent(along);
                     let past = (a[0] - xc).max(xc - b[0]).max(0.0) / soft_end;
                     let ends = (1.0 - past).clamp(0.0, 1.0);
                     (edge, r * body * ends / (1.0 + c as f32 * 0.4))
@@ -147,20 +178,23 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 y += d[1];
             }
             let mut light = [0.0f32; 3];
-            let patch = if spot_k > 0.0 {
+            // The light patch: this much of each colour on top of the ambient light.
+            let lit = if spot_k > 0.0 {
                 let (dx, dy) = (px_x - spot[0], px_y - spot[1]);
-                1.0 + spot_k * (-(dx * dx + dy * dy) / (spot_r * spot_r)).exp()
+                let q = (dx * dx + dy * dy) / (spot_r * spot_r);
+                let q = if soft_power == 1.0 { q } else { q.powf(soft_power) };
+                spot_k * (-q).exp()
             } else {
-                1.0
+                0.0
             };
-            let gain = intensity * patch;
+            let gain: [f32; 3] = std::array::from_fn(|j| intensity * (ambient + lit * light_color[j]));
             for col in &cols {
                 let Some(&(edge, ray)) = col.get(x) else { continue };
                 let d = edge - y;
                 let f = if d >= 0.0 { (-d / height).exp() } else { (-(d / below).powi(2)).exp() };
                 let k = (d / height + shift_color).clamp(0.0, 1.0);
                 for j in 0..3 {
-                    light[j] += f * ray * (lo[j] + (hi[j] - lo[j]) * k) * gain;
+                    light[j] += f * ray * (lo[j] + (hi[j] - lo[j]) * k) * gain[j];
                 }
             }
             let a = light[0].max(light[1]).max(light[2]).clamp(0.0, 1.0);

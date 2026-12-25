@@ -126,3 +126,18 @@ fn inside_mirrors_amount_and_wrap_controls() {
     assert!(run(&card, &far[..1]).data.iter().any(|p| p[3] > 0.5));
     run(&Image::new(1, 1), &[("zoom", &[f64::NAN]), ("stretchY", &[1e300])]);
 }
+
+#[test]
+fn one_segment_folds_nothing_and_the_inside_spins_by_default() {
+    let card = test_card(false);
+    let flat = |set: &[(&str, &[f64])], t: f64| {
+        let flat = with(PARAMS, [card.width as f64, card.height as f64], set);
+        let mut out = card.clone();
+        render(&mut Frame { width: out.width, height: out.height, pixels: &mut out.data, scale: 1.0 }, &Params::new(PARAMS, &flat), t).unwrap();
+        out
+    };
+    let one = flat(&[("segments", &[1.0])], 0.0);
+    let off: f32 = one.data.iter().zip(&card.data).map(|(a, b)| (a[0] - b[0]).abs()).sum::<f32>() / card.data.len() as f32;
+    assert!(off < 0.01, "{off}");
+    assert_ne!(flat(&[], 0.0), flat(&[], 1.0));
+}

@@ -64,7 +64,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_FlowMotionBlur");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 11);
+    assert_eq!(flat_len(PARAMS), 14);
     assert_eq!(v["api"], 2, "a layer parameter needs plug-in API 2");
     assert_eq!(v["params"][7]["type"], "layer");
     assert_eq!(v["params"][8]["id"], "paths");
@@ -414,4 +414,11 @@ fn shutter_offset_and_mix_with_source() {
     assert_eq!(go(&[("mixSource", &[100.0])]), cur);
     let half = sides(&go(&[("mixSource", &[50.0])]));
     assert!(half.0 > 0.0 && half.0 < l0);
+}
+
+#[test]
+fn picture_controls_apply() {
+    let card = test_card(false);
+    let out = run(&card, Some(&card), Some(&card), &[("scaleLights", &[0.0])]);
+    assert!(out.data.iter().all(|p| p[0] == 0.0));
 }

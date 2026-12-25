@@ -78,15 +78,16 @@
 //! (no next frame) it reads the previous one instead.
 
 use majestic_core::flow::{self, Flow, Settings};
+use majestic_core::finish::FILTER;
 use majestic_core::flowcache;
 use majestic_core::params::{
-    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, layer, popup, slider,
+    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, join, layer, popup, slider,
 };
 use majestic_core::sample::Edge;
 use majestic_core::time::{Neighbours, Side, TimeHost, neighbour_times};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px};
 
-pub const PARAMS: &[ParamDef] = &[
+const OWN: &[ParamDef] = &[
     slider(
         "shutter",
         "Shutter Angle",
@@ -123,6 +124,8 @@ pub const PARAMS: &[ParamDef] = &[
     slider("offset", "Shutter Offset %", 0.0, -100.0, 100.0, -100.0, 100.0, 0),
     slider("mixSource", "Mix With Source %", 0.0, 0.0, 100.0, 0.0, 100.0, 1),
 ];
+/// The shared picture controls but *Mix With Source*, which is above.
+pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + 3 }>(&[OWN, &[FILTER[0], FILTER[1], FILTER[2]]]);
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.flowmotionblur",
@@ -246,6 +249,16 @@ pub fn render(
 /// `vectors_from` (the Motion Source's current frame, on the same grid) to the neighbours, or
 /// from the frame itself when it is `None`.
 pub fn blur(
+    frame: &mut Frame,
+    p: &Params,
+    time: f64,
+    n: &Neighbours,
+    vectors_from: Option<&[Px]>,
+) -> Result<(), Error> {
+    majestic_core::finish::filter(frame, p, time, |frame, p, time| smear(frame, p, time, n, vectors_from))
+}
+
+fn smear(
     frame: &mut Frame,
     p: &Params,
     time: f64,

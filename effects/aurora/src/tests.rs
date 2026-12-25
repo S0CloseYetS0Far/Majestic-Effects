@@ -20,7 +20,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Aurora");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!((OWN.len(), flat_len(PARAMS)), (22, flat_len(OWN) + flat_len(LIGHT)));
+    assert_eq!((OWN.len(), flat_len(PARAMS)), (32, flat_len(OWN) + flat_len(LIGHT)));
 }
 
 #[test]
@@ -72,4 +72,21 @@ fn ends_swirl_softness_colour_shift_and_light_patch() {
         run(&img, &[("swirl", &[f64::NAN]), ("start", &[f64::NAN, 1e30])], 0.0);
         run(&img, &[("swirl", &[50.0]), ("lightBright", &[1e30])], 0.0);
     }
+}
+
+#[test]
+fn bends_swirl_shape_and_light_look() {
+    let plain = run(&night(), &[], 1.0);
+    let bent = run(&night(), &[("bend1", &[66.0, 80.0])], 1.0);
+    assert!(bent != plain);
+    let swirl: &[(&str, &[f64])] = &[("swirl", &[80.0])];
+    for (id, v) in [("swirlDetail", 5.0), ("swirlY", 0.0), ("swirlSizeY", 500.0), ("swirlDriftX", 1.0), ("swirlDriftY", 1.0)] {
+        assert!(run(&night(), &[swirl, &[(id, &[v])]].concat(), 1.0) != run(&night(), swirl, 1.0), "{id}");
+    }
+    let lamp: &[(&str, &[f64])] = &[("lightBright", &[200.0]), ("lightPos", &[50.0, 60.0])];
+    let lit = run(&night(), lamp, 1.0);
+    for set in [("lightColor", &[1.0, 0.0, 0.0, 1.0][..]), ("lightSoft", &[400.0]), ("ambient", &[20.0])] {
+        assert!(run(&night(), &[lamp, &[set]].concat(), 1.0) != lit, "{}", set.0);
+    }
+    run(&Image::new(1, 1), &[("bend1", &[f64::NAN, 1e30]), ("lightSoft", &[0.0]), ("swirl", &[10.0]), ("swirlSizeY", &[f64::NAN])], 1.0);
 }

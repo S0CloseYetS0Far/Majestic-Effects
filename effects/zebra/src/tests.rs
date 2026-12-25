@@ -28,7 +28,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Zebra");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 6 + 4 + 17 + 4);
+    assert_eq!(flat_len(PARAMS), 6 + 4 + 17 + 4 + 3);
 }
 
 #[test]
@@ -81,4 +81,13 @@ fn contour_stripes_limits_scales_and_mix() {
     let hard = run(&grey, &[("mode", &[2.0]), ("level", &[74.0])]);
     let soft = run(&grey, &[("mode", &[2.0]), ("level", &[60.0]), ("sourceBlur", &[20.0])]);
     assert_ne!(hard, soft);
+}
+
+#[test]
+fn per_colour_phase_shifts_one_colour_only() {
+    let card = halves();
+    let a = run(&card, &[("mode", &[6.0])]);
+    let b = run(&card, &[("mode", &[6.0]), ("phaseRed", &[0.5])]);
+    assert!(a.data.iter().zip(&b.data).any(|(a, b)| (a[0] - b[0]).abs() > 0.1));
+    assert!(a.data.iter().zip(&b.data).all(|(a, b)| a[1] == b[1] && a[2] == b[2]));
 }

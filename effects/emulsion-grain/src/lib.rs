@@ -73,6 +73,9 @@ pub const PARAMS: &[ParamDef] = &[
     slider("octaves", "Octaves", 1.0, 1.0, 6.0, 1.0, 4.0, 0),
     color("tint", "Grain Tint", [1.0, 1.0, 1.0, 1.0]),
     slider("hold", "Hold Frames", 1.0, 1.0, 1000.0, 1.0, 12.0, 0),
+    // The black-and-white grain's own size and octaves.
+    slider("monoSize", "Mono Size %", 100.0, 10.0, 1000.0, 25.0, 400.0, 0),
+    slider("monoOctaves", "Mono Octaves (0 = same)", 0.0, 0.0, 6.0, 0.0, 4.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -181,10 +184,42 @@ pub fn frame_seed(seed: f64, time: f64, animate: bool) -> u32 {
 /// The noise image: per pixel `[chan_r, chan_g, chan_b, mono]`, each with spread ~1 after
 /// the grain-size blur.
 ///
+/// Grains of 8 px and more are made on a smaller copy (4 to 8 of its pixels a grain) and
+/// enlarged, which costs far less and keeps the blur's margin small.
+pub fn grain(w: usize, h: usize, size: f64, seed: u32) -> Image {
+    // NaN gives 1.
+    let f = ((size / 4.0).floor() as usize).clamp(1, 1 << 20);
+    if f < 2 || w == 0 || h == 0 {
+        return grain_direct(w, h, size, seed);
+    }
+    let small = grain_direct(w.div_ceil(f) + 2, h.div_ceil(f) + 2, size / f as f64, seed);
+    // Interpolating between neighbours (correlation rho) lowers the spread; give it back.
+    let s = blur_sigma(size / f as f64);
+    let rho = (-1.0 / (4.0 * s * s)).exp() as f32;
+    let gain = 1.0 / (2.0 / 3.0 + rho / 3.0);
+    let step = 1.0 / f as f32;
+    let mut out = Image::new(w, h);
+    majestic_core::par::rows(&mut out.data, w, |y0, band| {
+        for (i, o) in band.iter_mut().enumerate() {
+            let u = ((i % w) as f32 + 0.5) * step + 0.5;
+            let v = ((y0 + i / w) as f32 + 0.5) * step + 0.5;
+            let (ix, iy) = (u as usize, v as usize);
+            let (tx, ty) = (u - ix as f32, v - iy as f32);
+            let at = |x: usize, y: usize| small.data.get(y * small.width + x).copied().unwrap_or([0.0; 4]);
+            let (a, b, c, d) = (at(ix, iy), at(ix + 1, iy), at(ix, iy + 1), at(ix + 1, iy + 1));
+            *o = [0, 1, 2, 3].map(|k| {
+                let top = a[k] + (b[k] - a[k]) * tx;
+                (top + (c[k] + (d[k] - c[k]) * tx - top) * ty) * gain
+            });
+        }
+    });
+    out
+}
+
 /// The noise is made a little larger than the frame and cropped after blurring, so the
 /// blur's edges (where it would average in nothing) fall outside: the grain is as strong at
 /// the frame's borders as in its middle.
-pub fn grain(w: usize, h: usize, size: f64, seed: u32) -> Image {
+fn grain_direct(w: usize, h: usize, size: f64, seed: u32) -> Image {
     let blurred = size >= 1.0;
     let s = blur_sigma(size);
     let m = if blurred {
@@ -234,6 +269,11 @@ pub fn grain(w: usize, h: usize, size: f64, seed: u32) -> Image {
     out
 }
 
+/// A percentage of up to 1000 as a factor; 1 if not a number.
+fn pc_wide(v: f64) -> f32 {
+    if v.is_finite() { (v.clamp(10.0, 1000.0) / 100.0) as f32 } else { 1.0 }
+}
+
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
@@ -262,6 +302,13 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         .enumerate()
         .map(|(c, k)| ((k - 1.0).abs() > 1e-3).then(|| octave_grain(w, h, p.f("size") * frame.scale * f64::from(k.max(0.1)), seed ^ (0x51 + c as u32), octaves)))
         .collect();
+    let mono_size = pc_wide(p.f("monoSize"));
+    let mono_octaves = match p.f("monoOctaves").round().clamp(0.0, 6.0) as usize {
+        0 => octaves,
+        n => n,
+    };
+    let mono = ((mono_size - 1.0).abs() > 1e-3 || mono_octaves != octaves)
+        .then(|| octave_grain(w, h, p.f("size") * frame.scale * f64::from(mono_size), seed, mono_octaves));
     let k = (p.f("color") / 100.0) as f32;
     let norm = 1.0 / ((1.0 - k) * (1.0 - k) + k * k).sqrt();
     let (wm, wc) = ((1.0 - k) * norm, k * norm);
@@ -275,7 +322,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let same = pos[0] == pos[1] && pos[1] == pos[2];
     let tint = p.color("tint");
     let amt = [0, 1, 2].map(|c| amt[c] * tint[c].clamp(0.0, 100.0));
-    let n = Noise { main: &noise, own: &own, amt, wm, wc };
+    let n = Noise { main: &noise, own: &own, mono: mono.as_ref(), amt, wm, wc };
     if same && mids == 1.0 && pos[0] == 0.5 {
         apply(frame, &n, |l| [sigma * response(l, sh, hi); 3]);
     } else {
@@ -288,6 +335,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
 struct Noise<'a> {
     main: &'a Image,
     own: &'a [Option<Image>],
+    mono: Option<&'a Image>,
     amt: [f32; 3],
     wm: f32,
     wc: f32,
@@ -295,7 +343,7 @@ struct Noise<'a> {
 
 /// Adds the grain, `strength` of it per channel at each brightness.
 fn apply(frame: &mut Frame, grain: &Noise, strength: impl Fn(f32) -> [f32; 3] + Sync) {
-    let Noise { main: noise, own, amt, wm, wc } = *grain;
+    let Noise { main: noise, own, mono: other, amt, wm, wc } = *grain;
     let w = frame.width;
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         let noise_rows = noise.data.get(y0 * w..).unwrap_or_default();
@@ -306,6 +354,9 @@ fn apply(frame: &mut Frame, grain: &Noise, strength: impl Fn(f32) -> [f32; 3] + 
                 if let Some(img) = &own[c] {
                     n[c] = img.data.get(i).map_or(n[c], |q| q[c]);
                 }
+            }
+            if let Some(img) = other {
+                n[3] = img.data.get(i).map_or(n[3], |q| q[3]);
             }
             let a = o[3];
             if a <= 0.0 {

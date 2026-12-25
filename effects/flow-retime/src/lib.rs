@@ -80,6 +80,7 @@
 //! | `startFrame` | Start Frame | 0 | source frame that Speed and Stretch start from |
 //! | `duration` | Duration % | 200 | Stretch: the new length against the old |
 //! | `length` | Output Length | 300 | Fit: frames the whole source is spread over |
+//! | `emphasize` | Emphasize Edges % | 0 | outlines count for more when the motion is measured |
 
 use majestic_core::flow::{self, Flow, Settings};
 use majestic_core::flowcache;
@@ -137,6 +138,7 @@ pub const PARAMS: &[ParamDef] = &[
     slider("startFrame", "Start Frame (source)", 0.0, -1_000_000.0, 1_000_000.0, 0.0, 300.0, 2),
     slider("duration", "Duration % (Stretch)", 200.0, 1.0, 100_000.0, 25.0, 800.0, 1),
     slider("length", "Output Length in frames (Fit)", 300.0, 2.0, 1_000_000.0, 2.0, 1000.0, 0),
+    slider("emphasize", "Emphasize Edges %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -308,11 +310,24 @@ pub fn position(p: &Params, time: f64, host: &mut dyn TimeHost) -> Position {
 
 /// The frame `w` of the way from `a` to `b` by optical flow (see the module notes), and the
 /// motion it has per source frame.
-pub fn flow_between(a: &Image, b: &Image, w: f32, s: &Settings) -> (Vec<Px>, Flow) {
+/// `edges` (0–1) sharpens the copies the motion is measured on, so that outlines count for more.
+pub fn flow_between(a: &Image, b: &Image, w: f32, s: &Settings, edges: f32) -> (Vec<Px>, Flow) {
     let (wd, ht) = (a.width, a.height);
     // Both pyramids and both flows come from the cache when this pair was worked out for an
     // earlier output frame (at 50 % speed every other frame, at 25 % three in four).
-    let (pa, pb) = (flowcache::pyramid(&a.data, wd, ht), flowcache::pyramid(&b.data, wd, ht));
+    let measured = |i: &Image| {
+        if edges <= 0.0 {
+            return flowcache::pyramid(&i.data, wd, ht);
+        }
+        let mut soft = i.clone();
+        majestic_core::blur::gaussian(&mut soft, 2.0, 2.0);
+        majestic_core::par::each(&mut soft.data, |k, o| {
+            let q = i.data[k];
+            *o = [0, 1, 2, 3].map(|c| if c < 3 { q[c] + (q[c] - o[c]) * 3.0 * edges } else { q[c] });
+        });
+        flowcache::pyramid(&soft.data, wd, ht)
+    };
+    let (pa, pb) = (measured(a), measured(b));
     let (f01, f10) = (flowcache::flow(&pa, &pb, s), flowcache::flow(&pb, &pa, s));
     let (f01, f10): (&Flow, &Flow) = (&f01, &f10);
     let (sa, sb) = (Padded::new(a, Edge::Repeat), Padded::new(b, Edge::Repeat));
@@ -465,22 +480,15 @@ pub fn render(
     };
     let (pixels, motion) = match (&b, method) {
         (Some(b), Method::Flow) if wt > 0.0 => {
-            let (px, m) = flow_between(&a, b, wt, &s);
+            let edges = (finite_or(p.f("emphasize"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
+            let (px, m) = flow_between(&a, b, wt, &s, edges);
             (px, Some(m))
         }
         (Some(b), Method::Blend) if wt > 0.0 => {
-            let px = a
-                .data
-                .iter()
-                .zip(&b.data)
-                .map(|(p, q)| {
-                    let mut o = [0.0f32; 4];
-                    for c in 0..4 {
-                        o[c] = p[c] + (q[c] - p[c]) * wt;
-                    }
-                    o
-                })
-                .collect();
+            let px = majestic_core::par::map(a.data.len().min(b.data.len()), |i| {
+                let (p, q) = (a.data[i], b.data[i]);
+                [0, 1, 2, 3].map(|c| p[c] + (q[c] - p[c]) * wt)
+            });
             (px, None)
         }
         // A whole source frame: the frame itself (copied only if the motion blur below still

@@ -22,7 +22,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_WarpTools");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 26 + 21 + 2);
+    assert_eq!(flat_len(PARAMS), 26 + 21 + 2 + 3 + 5);
 }
 
 #[test]
@@ -105,4 +105,27 @@ fn picture_transform_wrap_and_new_controls_change_the_warps() {
     }
     run(&Image::new(1, 1), &[("mode", &[7.0]), ("fromZoom", &[f64::NAN]), ("steps", &[1e300])], 0.0);
     run(&Image::new(0, 0), &[("mode", &[5.0]), ("twist", &[1e300])], 0.0);
+}
+
+#[test]
+fn many_echo_steps_render_and_the_echo_center_and_amount_count() {
+    let card = test_card(false);
+    let go = |set: &[(&str, &[f64])]| run(&card, &[&[("mode", &[7.0][..])], set].concat(), 0.0);
+    let (a, b) = (go(&[("steps", &[20.0])]), go(&[("steps", &[100.0])]));
+    let off: f32 = a.data.iter().zip(&b.data).map(|(p, q)| (p[1] - q[1]).abs()).sum::<f32>() / a.data.len() as f32;
+    assert!(off < 0.05, "{off}");
+    assert_ne!(go(&[]), go(&[("echoCenter", &[0.0, 0.0])]));
+    assert_eq!(go(&[("echoAmount", &[0.0])]), go(&[("fromZoom", &[100.0])]));
+}
+
+#[test]
+fn tilt_spiral_zoom_and_smooth_change_their_modes() {
+    let card = test_card(false);
+    let go = |mode: f64, set: &[(&str, &[f64])]| run(&card, &[&[("mode", &[mode][..])], set].concat(), 0.0);
+    for (mode, id, v) in [(2.0, "tilt", 30.0), (2.0, "swivel", 30.0), (5.0, "spiral", 2.0), (5.0, "infZoom", 130.0), (4.0, "stretchSmooth", 100.0)] {
+        assert_ne!(go(mode, &[]), go(mode, &[(id, &[v])]), "{id}");
+    }
+    // Zooming by one whole level is the same picture.
+    let off = go(5.0, &[]).data.iter().zip(&go(5.0, &[("infZoom", &[200.0])]).data).map(|(a, b)| (a[0] - b[0]).abs()).fold(0.0f32, f32::max);
+    assert!(off < 0.01, "{off}");
 }

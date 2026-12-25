@@ -4,7 +4,8 @@
 //! is the LUT's full look, in between a blend). A path left empty is skipped. The colours are
 //! converted from the *Footage* space into the space the LUTs expect (*LUT Input*), through the
 //! LUTs, and back. Spaces are transfer curves only (no change of primaries): sRGB, linear,
-//! gamma 2.4 (Rec.709 / BT.1886), gamma 2.2, S-Log3 and LogC3. *Clamp* keeps the input inside the LUT's
+//! gamma 2.4 (Rec.709 / BT.1886), gamma 2.2, S-Log3, LogC3, the Rec.709 / 2020 camera curve,
+//! S-Log1 and S-Log2. *Clamp* keeps the input inside the LUT's
 //! range. Native helper only: it reads files. The LUT reader and its cache are M_Looks'.
 
 #![deny(
@@ -22,7 +23,7 @@ use majestic_core::{Error, Frame, MAX_PIXELS, par};
 use majestic_looks::cm::{decode, encode};
 use majestic_looks::cube;
 
-const SPACES: &[&str] = &["Display (sRGB)", "Linear", "Rec.709 (Gamma 2.4)", "Gamma 2.2", "S-Log3", "ARRI LogC3"];
+const SPACES: &[&str] = &["Display (sRGB)", "Linear", "Rec.709 (Gamma 2.4)", "Gamma 2.2", "S-Log3", "ARRI LogC3", "Rec.709 / 2020 (Camera)", "S-Log1", "S-Log2"];
 
 /// A value of space `i` as linear light, and back (published curves).
 fn to_linear(i: usize, v: f32) -> f32 {
@@ -44,9 +45,26 @@ fn to_linear(i: usize, v: f32) -> f32 {
                 (v - 0.092_809) / 5.367_655
             }
         }
+        6 => {
+            if v.abs() < 0.081 { v / 4.5 } else { ((v.abs() + 0.099) / 1.099).powf(1.0 / 0.45).copysign(v) }
+        }
+        7 | 8 => {
+            // Sony S-Log1 / S-Log2 as published: legal-range code values, reflection over 0.9.
+            let y = (v * 1023.0 - 64.0) / 876.0;
+            let x = if y >= SLOG_BLACK {
+                let x = 10f32.powf((y - 0.616_596 - 0.03) / 0.432_699) - 0.037_584;
+                if i == 8 { x * 219.0 / 155.0 } else { x }
+            } else {
+                (y - SLOG_BLACK) / if i == 8 { 3.538_812_8 } else { 5.0 }
+            };
+            x * 0.9
+        }
         _ => v,
     }
 }
+
+/// Where S-Log1 / S-Log2 put zero light.
+const SLOG_BLACK: f32 = 0.030_001_223;
 
 fn from_linear(i: usize, l: f32) -> f32 {
     match i {
@@ -62,6 +80,19 @@ fn from_linear(i: usize, l: f32) -> f32 {
         }
         5 => {
             if l > 0.010_591 { 0.247_19 * (5.555_556 * l + 0.052_272).log10() + 0.385_537 } else { 5.367_655 * l + 0.092_809 }
+        }
+        6 => {
+            if l.abs() < 0.018 { l * 4.5 } else { (1.099 * l.abs().powf(0.45) - 0.099).copysign(l) }
+        }
+        7 | 8 => {
+            let x = l / 0.9;
+            let y = if x >= 0.0 {
+                let x = if i == 8 { x * 155.0 / 219.0 } else { x };
+                0.432_699 * (x + 0.037_584).log10() + 0.616_596 + 0.03
+            } else {
+                x * if i == 8 { 3.538_812_8 } else { 5.0 } + SLOG_BLACK
+            };
+            (y * 876.0 + 64.0) / 1023.0
         }
         _ => l,
     }
@@ -168,6 +199,8 @@ mod tests {
                 assert!((to_linear(i, from_linear(i, l)) - l).abs() < 1e-4, "{i} {l}");
             }
         }
+        // 18 % grey in the published curves (legal-range code values).
+        assert!((from_linear(7, 0.18) - 0.385).abs() < 0.01 && (from_linear(8, 0.18) - 0.339).abs() < 0.01, "{} {}", from_linear(7, 0.18), from_linear(8, 0.18));
         let inv = invert_lut("b");
         let texts = [inv, String::new(), String::new()];
         let plain = run(&texts, &[]).unwrap();

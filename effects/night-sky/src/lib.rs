@@ -22,6 +22,9 @@
 //!   δ +27.13°), brightest towards the galactic centre and mottled with noise.
 //! * *Time Lapse*: sky seconds per layer second (3600 turns the sky an hour every second).
 //!   *Combine*: Screen or Add over the layer, or the stars alone on black.
+//! * *Location* picks a city in place of Latitude, Longitude and GMT Offset. *Glare Height*
+//!   squashes the halos, *Streak Symmetry* shortens some rays, *Twinkling Stars* sets how many
+//!   twinkle and *Flicker* adds sudden dips.
 
 #![deny(
     clippy::unwrap_used,
@@ -69,13 +72,32 @@ const MORE: &[ParamDef] = &[
     slider("starSat", "Star Saturation %", 100.0, 0.0, 800.0, 0.0, 300.0, 0),
     slider("glareSize", "Glare Size %", 100.0, 5.0, 2000.0, 10.0, 400.0, 0),
     color("glareColor", "Glare Color", [1.0, 1.0, 1.0, 1.0]),
-    slider("streakCount", "Streak Count", 4.0, 0.0, 8.0, 0.0, 8.0, 0),
+    slider("streakCount", "Streak Count", 8.0, 0.0, 8.0, 0.0, 8.0, 0),
     slider("streakLength", "Streak Length %", 100.0, 0.0, 2000.0, 0.0, 400.0, 0),
     angle("streakTurn", "Streak Rotation", 0.0),
-    slider("streakMag", "Streak Magnitude Shift", 0.0, -8.0, 8.0, -3.0, 3.0, 2),
+    slider("streakMag", "Streak Magnitude Shift", 1.5, -8.0, 8.0, -3.0, 3.0, 2),
     slider("twinkleSpeed", "Twinkle Speed %", 100.0, 0.0, 2000.0, 0.0, 400.0, 0),
+    popup("location", "Location", CITY_NAMES, 0),
+    slider("glareHeight", "Glare Height %", 100.0, 5.0, 1000.0, 10.0, 300.0, 0),
+    slider("symmetry", "Streak Symmetry %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("twinklers", "Twinkling Stars %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("flicker", "Flicker %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("flickerSpeed", "Flicker Speed %", 100.0, 0.0, 2000.0, 0.0, 400.0, 0),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + LIGHT.len() + MORE.len() }>(&[OWN, LIGHT, MORE]);
+
+/// The cities of *Location* (the first entry keeps Latitude, Longitude and GMT Offset).
+pub const CITY_NAMES: &[&str] = &[
+    "Custom", "Anchorage", "Astana", "Beijing", "Boston", "Cairo", "Caracas", "Chicago", "Hong Kong", "Istanbul", "Johannesburg", "Lagos", "Lima", "London",
+    "Los Angeles", "Madrid", "Mexico City", "Moscow", "Mumbai", "Nairobi", "New York City", "Nuuk", "Perth", "Punta Arenas", "Rio de Janeiro", "Sydney", "Tokyo",
+];
+/// Latitude, longitude and standard-time GMT offset of each city after "Custom".
+const CITIES: &[[f64; 3]] = &[
+    [61.22, -149.9, -9.0], [51.17, 71.45, 5.0], [39.9, 116.41, 8.0], [42.36, -71.06, -5.0], [30.04, 31.24, 2.0], [10.48, -66.9, -4.0], [41.88, -87.63, -6.0],
+    [22.32, 114.17, 8.0], [41.01, 28.98, 3.0], [-26.2, 28.05, 2.0], [6.52, 3.38, 1.0], [-12.05, -77.04, -5.0], [51.51, -0.13, 0.0], [34.05, -118.24, -8.0],
+    [40.42, -3.7, 1.0], [19.43, -99.13, -6.0], [55.76, 37.62, 3.0], [19.08, 72.88, 5.5], [-1.29, 36.82, 3.0], [40.71, -74.01, -5.0], [64.18, -51.72, -2.0],
+    [-31.95, 115.86, 8.0], [-53.16, -70.92, -3.0], [-22.91, -43.17, -3.0], [-33.87, 151.21, 10.0], [35.68, 139.69, 9.0],
+];
 
 pub const DEF: EffectDef = EffectDef {
     id: "com.majestic.nightsky",
@@ -217,12 +239,13 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     }
     let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
     let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale } else { 1.0 };
-    let lat = fin(p.f("latitude"), 42.3).clamp(-90.0, 90.0).to_radians();
-    let lon = fin(p.f("longitude"), -71.1).clamp(-180.0, 180.0);
+    let city = p.e("location").checked_sub(1).and_then(|i| CITIES.get(i));
+    let lat = city.map_or_else(|| fin(p.f("latitude"), 42.3), |c| c[0]).clamp(-90.0, 90.0).to_radians();
+    let lon = city.map_or_else(|| fin(p.f("longitude"), -71.1), |c| c[1]).clamp(-180.0, 180.0);
     let minutes = fin(p.f("hour"), 21.0).clamp(0.0, 23.0) * 60.0
         + fin(p.f("minute"), 0.0)
         + fin(p.f("timeLapse"), 0.0) * fin(time, 0.0) / 60.0;
-    let ut = minutes / 60.0 - fin(p.f("gmt"), -5.0).clamp(-14.0, 14.0);
+    let ut = minutes / 60.0 - city.map_or_else(|| fin(p.f("gmt"), -5.0), |c| c[2]).clamp(-14.0, 14.0);
     let jd = julian(fin(p.f("year"), 2026.0).round() as i32, fin(p.f("month"), 12.0).clamp(1.0, 12.0).round() as i32, fin(p.f("day"), 15.0).clamp(1.0, 31.0).round(), ut);
     let m = to_local(sidereal(jd, lon), lat);
     let local = |c: [f64; 3]| [dot(m[0], c), dot(m[1], c), dot(m[2], c)];
@@ -252,12 +275,17 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let turn = fin(p.f("streakTurn"), 0.0).rem_euclid(360.0) as f32 / 360.0;
     let streak_mag = glare_mag + fin(p.f("streakMag"), 0.0).clamp(-8.0, 8.0) as f32;
     let rate = pct("twinkleSpeed", 100.0, 2000.0);
-    // Four upright streaks have a short cut; any other star of streaks is worked out ray by ray.
-    let upright = count == 4 && turn == 0.0;
-    let rays: Vec<[f32; 2]> = (0..count)
+    let tall = pct("glareHeight", 100.0, 1000.0).max(0.05);
+    let symmetry = pct("symmetry", 100.0, 100.0);
+    let twinklers = pct("twinklers", 100.0, 100.0);
+    let flicker = pct("flicker", 0.0, 100.0);
+    let flicker_rate = pct("flickerSpeed", 100.0, 2000.0);
+    // Direction and length of each ray (below 100 % symmetry, some are shorter).
+    let rays: Vec<[f32; 3]> = (0..count)
         .map(|k| {
             let t = turn + k as f32 / count as f32;
-            [majestic_core::fast::sin_turns(t), -majestic_core::fast::sin_turns(t + 0.25)]
+            let reach = 1.0 - (1.0 - symmetry) * unit(hash2(k as u32, 0x5e7, seed));
+            [majestic_core::fast::sin_turns(t), -majestic_core::fast::sin_turns(t + 0.25), reach.max(0.02)]
         })
         .collect();
     // Scale of the frame, so glare and streaks keep their look at any size.
@@ -323,12 +351,17 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         // Brightness compressed from the true 10^(−0.4 m) (a camera's tone curve), so the faint
         // stars still show: magnitude 2 → 1, 4 → 0.4, 6 → 0.16.
         let mut b = 10f32.powf(-0.2 * (mag - 2.0)) * bright * ext;
-        if twinkle > 0.0 {
+        if twinkle > 0.0 && (twinklers >= 1.0 || unit(hash2(idx, 0x7e3, seed)) < twinklers) {
             let ph = unit(hash2(idx, 0x7e1, seed));
             let fq = 6.0 + 10.0 * unit(hash2(idx, 0x7e2, seed));
             let fq = fq * rate;
             let n = majestic_core::fast::sin_turns(t * fq + ph) * 0.5 + majestic_core::fast::sin_turns(t * fq * 1.7 + ph * 3.0) * 0.5;
             b *= 1.0 + twinkle * 0.45 * n;
+        }
+        if flicker > 0.0 {
+            // Sudden dips, a new draw thirty times a second.
+            let beat = (f64::from(t) * 30.0 * f64::from(flicker_rate)).floor() as i64 as u32;
+            b *= 1.0 - flicker * unit(hash2(idx ^ 0x5f1c, beat, seed));
         }
         if b < 0.002 {
             continue;
@@ -358,43 +391,137 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             splats.push((px, py, len, colour, Shape::Streaks { g }));
         }
     }
+    // A very wide halo is smooth: it is drawn on a smaller copy of the frame and added back.
+    let shrink_of = |shape: &Shape| match shape {
+        Shape::Halo { gr, .. } if *gr >= 48.0 => (((*gr / 24.0) as usize).max(1)).next_power_of_two().min(32),
+        _ => 1,
+    };
+    for shrink in [2usize, 4, 8, 16, 32] {
+        if !splats.iter().any(|q| shrink_of(&q.4) == shrink) {
+            continue;
+        }
+        let (sw, sh) = (w.div_ceil(shrink), h.div_ceil(shrink));
+        let mut small = vec![[0.0f32; 3]; sw * sh];
+        let k = shrink as f32;
+        par::rows(&mut small, sw, |by, band| {
+            let end = by + band.len() / sw;
+            for &(px, py, radius, colour, shape) in &splats {
+                let Shape::Halo { g, gr } = shape else { continue };
+                if shrink_of(&shape) != shrink {
+                    continue;
+                }
+                let (x0, x1) = (((px - radius) / k).floor().max(0.0) as usize, (((px + radius) / k).ceil().max(0.0) as usize + 1).min(sw));
+                let (y0, y1) = (((py - radius * tall) / k).floor().max(0.0) as usize, (((py + radius * tall) / k).ceil().max(0.0) as usize + 1).min(sh));
+                for y in y0.max(by)..y1.min(end) {
+                    for x in x0..x1 {
+                        let (dx, dy) = ((x as f32 + 0.5) * k - px, ((y as f32 + 0.5) * k - py) / tall);
+                        let d = (dx * dx + dy * dy).sqrt();
+                        let win = (1.0 - d / radius).max(0.0);
+                        if win <= 0.0 {
+                            continue;
+                        }
+                        let v = glare * g * 0.3 * (-d / gr).exp() * win * win;
+                        if let Some(o) = band.get_mut((y - by) * sw + x) {
+                            for c in 0..3 {
+                                o[c] += v * colour[c];
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        par::each(&mut light, |i, o| {
+            let fx = (((i % w) as f32 + 0.5) / k - 0.5).max(0.0);
+            let fy = (((i / w) as f32 + 0.5) / k - 0.5).max(0.0);
+            let (x0, y0) = ((fx as usize).min(sw - 1), (fy as usize).min(sh - 1));
+            let (x1, y1) = ((x0 + 1).min(sw - 1), (y0 + 1).min(sh - 1));
+            let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+            for c in 0..3 {
+                let top = small[y0 * sw + x0][c] * (1.0 - tx) + small[y0 * sw + x1][c] * tx;
+                let low = small[y1 * sw + x0][c] * (1.0 - tx) + small[y1 * sw + x1][c] * tx;
+                o[c] += top * (1.0 - ty) + low * ty;
+            }
+        });
+    }
     par::rows(&mut light, w, |by, band| {
         let end = by + band.len() / w;
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         for &(px, py, radius, colour, shape) in &splats {
+            if shrink_of(&shape) > 1 {
+                continue;
+            }
+            let up = match shape {
+                Shape::Halo { .. } => radius * tall,
+                _ => radius,
+            };
             let (x0, x1) = ((px - radius).floor().max(0.0) as usize, ((px + radius).ceil().max(0.0) as usize).min(w));
-            let (y0, y1) = ((py - radius).floor().max(0.0) as usize, ((py + radius).ceil().max(0.0) as usize).min(h));
+            let (y0, y1) = ((py - up).floor().max(0.0) as usize, ((py + up).ceil().max(0.0) as usize).min(h));
             for y in y0.max(by)..y1.min(end) {
-                for x in x0..x1 {
-                    let (dx, dy) = (x as f32 + 0.5 - px, y as f32 + 0.5 - py);
-                    let k = match shape {
-                        Shape::Core { peak, sig2 } => peak * (-(dx * dx + dy * dy) / (2.0 * sig2)).exp(),
-                        Shape::Halo { g, gr } => {
-                            let d = (dx * dx + dy * dy).sqrt();
-                            let win = (1.0 - d / radius).max(0.0);
-                            glare * g * 0.3 * (-d / gr).exp() * win * win
-                        }
-                        Shape::Streaks { g } if upright => {
-                            let along = dx.abs().max(dy.abs());
-                            let across = dx.abs().min(dy.abs());
-                            streaks * g * 0.6 * (1.0 - along / radius).max(0.0).powi(2) * (-across * across / 0.8).exp()
-                        }
-                        Shape::Streaks { g } => {
-                            let mut best = 0.0f32;
-                            for d in &rays {
-                                let along = dx * d[0] + dy * d[1];
-                                let across = dx * d[1] - dy * d[0];
-                                if along >= 0.0 && across * across < 4.0 {
-                                    best = best.max((1.0 - along / radius).max(0.0).powi(2) * (-across * across / 0.8).exp());
-                                }
+                let dy = y as f32 + 0.5 - py;
+                spans.clear();
+                if matches!(shape, Shape::Streaks { .. }) {
+                    // Only the pixels near a ray's line can be lit: the columns within 3 px of
+                    // each ray on this row, merged so none is drawn twice.
+                    for d in &rays {
+                        let (lo, hi) = if d[1].abs() < 1e-3 {
+                            if dy.abs() > 3.0 {
+                                continue;
                             }
-                            streaks * g * 0.6 * best
+                            (-radius, radius)
+                        } else {
+                            // across = dx·d1 − dy·d0 within ±3.
+                            let (a, b) = ((dy * d[0] - 3.0) / d[1], (dy * d[0] + 3.0) / d[1]);
+                            (a.min(b), a.max(b))
+                        };
+                        let from = (px + lo - 1.0).max(x0 as f32) as usize;
+                        let to = ((px + hi + 1.0).max(0.0) as usize).min(x1);
+                        if to > from {
+                            spans.push((from, to));
                         }
-                    };
-                    if k > 0.0
-                        && let Some(o) = band.get_mut((y - by) * w + x)
-                    {
-                        for c in 0..3 {
-                            o[c] += k * colour[c];
+                    }
+                    spans.sort_unstable();
+                    let mut n = 0;
+                    for i in 0..spans.len() {
+                        if n > 0 && spans[i].0 <= spans[n - 1].1 {
+                            spans[n - 1].1 = spans[n - 1].1.max(spans[i].1);
+                        } else {
+                            spans[n] = spans[i];
+                            n += 1;
+                        }
+                    }
+                    spans.truncate(n);
+                } else {
+                    spans.push((x0, x1));
+                }
+                for &(from, to) in &spans {
+                    for x in from..to {
+                        let dx = x as f32 + 0.5 - px;
+                        let k = match shape {
+                            Shape::Core { peak, sig2 } => peak * (-(dx * dx + dy * dy) / (2.0 * sig2)).exp(),
+                            Shape::Halo { g, gr } => {
+                                let dy = dy / tall;
+                                let d = (dx * dx + dy * dy).sqrt();
+                                let win = (1.0 - d / radius).max(0.0);
+                                glare * g * 0.3 * (-d / gr).exp() * win * win
+                            }
+                            Shape::Streaks { g } => {
+                                let mut best = 0.0f32;
+                                for d in &rays {
+                                    let along = dx * d[0] + dy * d[1];
+                                    let across = dx * d[1] - dy * d[0];
+                                    if along >= 0.0 && across * across < 9.0 {
+                                        best = best.max((1.0 - along / (radius * d[2])).max(0.0).powi(2) * (-across * across / 0.8).exp());
+                                    }
+                                }
+                                streaks * g * 0.6 * best
+                            }
+                        };
+                        if k > 0.0
+                            && let Some(o) = band.get_mut((y - by) * w + x)
+                        {
+                            for c in 0..3 {
+                                o[c] += k * colour[c];
+                            }
                         }
                     }
                 }
@@ -465,6 +592,13 @@ mod tests {
             assert_ne!(go(&[(id, &[v])], 0.4), plain, "{id}");
         }
         assert_ne!(go(&[("glareColor", &[1.0, 0.0, 0.0, 1.0])], 0.4), plain);
+        for (id, v) in [("location", 13.0), ("glareHeight", 30.0), ("symmetry", 30.0), ("twinklers", 0.0), ("flicker", 100.0)] {
+            assert_ne!(go(&[(id, &[v])], 0.4), plain, "{id}");
+        }
+        assert_ne!(go(&[("flicker", &[100.0]), ("flickerSpeed", &[30.0])], 0.4), go(&[("flicker", &[100.0])], 0.4));
+        // Huge halos go through the smaller copy.
+        assert_ne!(go(&[("glareSize", &[2000.0])], 0.4), plain);
+        assert_eq!(CITY_NAMES.len(), CITIES.len() + 1);
         for (w, h) in [(0, 0), (1, 1)] {
             let mut img = Image::new(w, h);
             let flat = with(PARAMS, [w as f64, h as f64], &[("streakCount", &[f64::NAN]), ("glareSize", &[1e30]), ("streakLength", &[1e30])]);

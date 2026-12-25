@@ -22,7 +22,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Blur");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 18);
+    assert_eq!(flat_len(PARAMS), 26);
 }
 
 #[test]
@@ -114,4 +114,16 @@ fn widths_filters_edges_and_luma_size() {
     let sharp = run(&stripes, &[("mode", &[2.0])]);
     let soft = run(&stripes, &[("mode", &[2.0]), ("lumaSize", &[12.0])]);
     assert!(detail(&soft, 1) < detail(&sharp, 1) * 0.2);
+}
+
+#[test]
+fn channel_scales_alpha_size_and_black_and_white() {
+    let go = |set: &[(&str, &[f64])]| run(&test_card(false), set);
+    let none = test_card(false);
+    let red = go(&[("mode", &[1.0]), ("red", &[0.0]), ("blue", &[0.0]), ("scaleRed", &[0.0])]);
+    assert!(red.data.iter().all(|p| p[0] == 0.0));
+    let grey = go(&[("size", &[0.0]), ("output", &[1.0])]);
+    assert!(grey.data.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
+    let alpha = go(&[("mode", &[1.0]), ("red", &[0.0]), ("blue", &[0.0]), ("edges", &[0.0]), ("alphaSize", &[20.0])]);
+    assert!(alpha.data[0][3] < none.data[0][3]);
 }

@@ -34,6 +34,10 @@
 //! 4. **Colour and composite.** The rays are multiplied by *Ray Color* and *Intensity* and laid
 //!    over the picture with Add or Screen, or output alone (*Rays Only*).
 //!
+//! *Ray Twist* turns the rays as they run out (a turn per sample composes across passes like
+//! the scale does), *Dark Rays Color* colours the shadows, *Edge Thickness* sets how wide the
+//! outlines that cast are, and *Ray Source Only* shows what casts.
+//!
 //! ## Bounds
 //!
 //! As with every WebAssembly plug-in in EffectCraft 0.24, rays are drawn inside the layer's
@@ -56,7 +60,7 @@ use majestic_core::fast::atan2_turns;
 use majestic_core::finish::{ADD_FIRST, LIGHT};
 use majestic_core::noise::Gradient;
 use majestic_core::params::{
-    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, join, point, popup, slider,
+    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, join, point, popup, slider,
 };
 use majestic_core::pyramid::{down2_map, up2_row};
 use majestic_core::sample::{Edge, Padded};
@@ -65,8 +69,8 @@ use majestic_core::{Error, Frame, Image, MAX_PIXELS};
 const OWN: &[ParamDef] = &[
     point("source", "Source Point", [0.5, 0.5]),
     slider("length", "Ray Length", 50.0, 0.0, 99.0, 0.0, 95.0, 1),
-    slider("intensity", "Intensity", 2.0, 0.0, 50.0, 0.0, 8.0, 2),
-    color("color", "Ray Color", [1.0, 0.86, 0.62, 1.0]),
+    slider("intensity", "Intensity", 3.0, 0.0, 50.0, 0.0, 8.0, 2),
+    color("color", "Ray Color", [1.0, 1.0, 1.0, 1.0]),
     popup(
         "from",
         "Rays From",
@@ -76,7 +80,7 @@ const OWN: &[ParamDef] = &[
     slider("threshold", "Threshold", 50.0, 0.0, 400.0, 0.0, 100.0, 1),
     slider("decay", "Decay", 40.0, 0.0, 100.0, 0.0, 100.0, 1),
     popup("blend", "Blend Mode", ADD_FIRST, 0),
-    popup("output", "Output", &["Composite", "Rays Only"], 0),
+    popup("output", "Output", &["Composite", "Rays Only", "Ray Source Only"], 0),
     popup("mode", "Rays", &["Light", "Dark"], 0),
     slider("shimmer", "Shimmer %", 50.0, 0.0, 400.0, 0.0, 200.0, 0),
     slider("shimmerFreq", "Shimmer Frequency", 40.0, 0.1, 1000.0, 1.0, 200.0, 1),
@@ -89,6 +93,12 @@ const OWN: &[ParamDef] = &[
     slider("outerBright", "Bias Outer Bright %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("blurRays", "Blur Rays", 0.0, 0.0, 1000.0, 0.0, 100.0, 1),
     slider("chroma", "Use Source Color %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
+    color("shadowColor", "Dark Rays Color", [0.0, 0.0, 0.0, 1.0]),
+    slider("blurX", "Blur Rays Across %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("blurY", "Blur Rays Down %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    angle("shimmerShift", "Shimmer Turn", 0.0),
+    angle("twist", "Ray Twist", 0.0),
+    slider("edgeThick", "Edge Thickness", 2.0, 0.5, 200.0, 1.0, 40.0, 1),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + LIGHT.len() }>(&[OWN, LIGHT]);
 
@@ -163,13 +173,13 @@ pub fn source_px(p: [f32; 4], from: usize, thr: f32) -> [f32; 4] {
 /// The edges of a frame as ray sources: each pixel's colour times its brightness (and alpha)
 /// gradient, central differences, scaled so a hard 0 → 1 edge gives 1; *Threshold* is the
 /// gradient below which nothing is cast (Edges, 1.20.0).
-pub fn edge_source(src: &[[f32; 4]], w: usize, h: usize, thr: f32) -> Vec<[f32; 4]> {
+pub fn edge_source(src: &[[f32; 4]], w: usize, h: usize, thr: f32, d: usize) -> Vec<[f32; 4]> {
     let lum = |p: [f32; 4]| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2] + 0.5 * p[3];
     let at = |x: usize, y: usize| src.get(y * w + x).copied().map_or(0.0, lum);
     let mut out = vec![[0.0f32; 4]; w * h];
     majestic_core::par::each(&mut out, |i, o| {
         let (x, y) = (i % w, i / w);
-        let (xl, xr, yu, yd) = (x.saturating_sub(1), (x + 1).min(w - 1), y.saturating_sub(1), (y + 1).min(h - 1));
+        let (xl, xr, yu, yd) = (x.saturating_sub(d), (x + d).min(w - 1), y.saturating_sub(d), (y + d).min(h - 1));
         let (gx, gy) = (at(xr, y) - at(xl, y), at(x, yd) - at(x, yu));
         let g = ((gx * gx + gy * gy).sqrt() - thr * 0.5).max(0.0) * 1.5;
         let p = src[i];
@@ -192,16 +202,20 @@ pub fn ray_source(src: &[[f32; 4]], width: usize, height: usize, from: usize, th
 
 /// One gather pass: every pixel becomes the weighted average of `img` at the `TAPS` points
 /// `c + (p − c) · ratio^k`, `k = 0 … TAPS − 1`, with weights `(ratio^k)^gamma`.
-pub fn gather_pass(img: &Image, c: [f64; 2], ratio: f64, gamma: [f64; 3]) -> Image {
+/// Each step also turns by `turn` radians about `c` (rotations add up across passes just as
+/// the scales multiply, so the rays spiral).
+pub fn gather_pass(img: &Image, c: [f64; 2], ratio: f64, gamma: [f64; 3], turn: f64) -> Image {
     // One weight for all three colours (the usual case) is a good deal less work per sample.
-    if gamma[0] == gamma[1] && gamma[1] == gamma[2] {
-        gather::<true>(img, c, ratio, gamma)
-    } else {
-        gather::<false>(img, c, ratio, gamma)
+    let same = gamma[0] == gamma[1] && gamma[1] == gamma[2];
+    match (same, turn != 0.0) {
+        (true, false) => gather::<true, false>(img, c, ratio, gamma, 0.0),
+        (false, false) => gather::<false, false>(img, c, ratio, gamma, 0.0),
+        (true, true) => gather::<true, true>(img, c, ratio, gamma, turn),
+        (false, true) => gather::<false, true>(img, c, ratio, gamma, turn),
     }
 }
 
-fn gather<const SAME: bool>(img: &Image, c: [f64; 2], ratio: f64, gamma: [f64; 3]) -> Image {
+fn gather<const SAME: bool, const TURN: bool>(img: &Image, c: [f64; 2], ratio: f64, gamma: [f64; 3], turn: f64) -> Image {
     let mut f = [1.0f64; TAPS];
     for k in 1..TAPS {
         f[k] = f[k - 1] * ratio;
@@ -210,6 +224,11 @@ fn gather<const SAME: bool>(img: &Image, c: [f64; 2], ratio: f64, gamma: [f64; 3
     let raw = f.map(|x| gamma.map(|g| x.min(1.0 / x).powf(g)));
     let total: [f64; 3] = std::array::from_fn(|c| raw.iter().map(|r| r[c]).sum());
     let w: [[f32; 3]; TAPS] = raw.map(|r| std::array::from_fn(|c| (r[c] / total[c]) as f32));
+    // Scale times rotation of each tap.
+    let rot: [[f32; 2]; TAPS] = std::array::from_fn(|k| {
+        let (sin, cos) = (turn * k as f64).sin_cos();
+        [(f[k] * cos) as f32, (f[k] * sin) as f32]
+    });
     let f = f.map(|x| x as f32);
     let (cx, cy) = (c[0] as f32, c[1] as f32);
     let src = Padded::new(img, Edge::Transparent);
@@ -219,7 +238,7 @@ fn gather<const SAME: bool>(img: &Image, c: [f64; 2], ratio: f64, gamma: [f64; 3
     }
     // Every sample lies between its pixel and the source point. With the source point inside
     // the frame they all do, and the sampler can skip its range checks.
-    let inside = ratio <= 1.0 && src.inside(cx, cy);
+    let inside = !TURN && ratio <= 1.0 && src.inside(cx, cy);
     majestic_core::par::rows(&mut out.data, img.width, |y0, band| {
         for (y, row) in band
             .chunks_exact_mut(img.width)
@@ -232,7 +251,11 @@ fn gather<const SAME: bool>(img: &Image, c: [f64; 2], ratio: f64, gamma: [f64; 3
                 // Only the colour is gathered: the rays' coverage is worked out from it at the end.
                 let mut acc = [0.0f32; 4];
                 for k in 0..TAPS {
-                    let (sx, sy) = (cx + dx * f[k], cy + dy * f[k]);
+                    let (sx, sy) = if TURN {
+                        (cx + dx * rot[k][0] - dy * rot[k][1], cy + dx * rot[k][1] + dy * rot[k][0])
+                    } else {
+                        (cx + dx * f[k], cy + dy * f[k])
+                    };
                     let s = if inside {
                         src.at_inside(sx, sy)
                     } else {
@@ -269,11 +292,13 @@ pub struct Beam {
     pub outer: f64,
     /// Towards the source point instead of away from it.
     pub reverse: bool,
+    /// Radians the rays turn over their length.
+    pub twist: f64,
 }
 
 /// The rays of `source` from point `c` (buffer pixels), `length` and `decay` 0–1.
 pub fn rays(source: Image, c: [f64; 2], length: f64, decay: f64) -> Image {
-    beams(source, c, Beam { length, decay, rgb: [1.0; 3], outer: 0.0, reverse: false })
+    beams(source, c, Beam { length, decay, rgb: [1.0; 3], outer: 0.0, reverse: false, twist: 0.0 })
 }
 
 /// The rays of `source` from point `c`.
@@ -307,16 +332,18 @@ pub fn beams(source: Image, c: [f64; 2], b: Beam) -> Image {
     });
     let mut img = source;
     let mut ratio = if b.reverse { 1.0 / q } else { q };
+    let mut turn = if b.twist.is_finite() { b.twist / (n - 1.0) } else { 0.0 };
     for _ in 0..m {
-        img = gather_pass(&img, c, ratio, gamma);
+        img = gather_pass(&img, c, ratio, gamma, turn);
         ratio = ratio.powi(TAPS as i32);
+        turn *= TAPS as f64;
     }
     img
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
-    if p.e("mode") == 1 {
-        return draw(frame, p, time); // shadows aren't light to combine
+    if p.e("mode") == 1 || p.e("output") == 2 {
+        return draw(frame, p, time); // shadows (or a view of what casts) aren't light to combine
     }
     majestic_core::finish::light(frame, p, time, PARAMS, draw)
 }
@@ -345,7 +372,8 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let intensity = p.f("intensity") as f32;
     let length = p.f("length") / 100.0;
     let only = p.e("output") == 1;
-    if !only && (intensity <= 0.0 || length <= 0.0) {
+    let view = p.e("output") == 2;
+    if !only && !view && (intensity <= 0.0 || length <= 0.0) {
         return Ok(());
     }
     let c = p.point("source", [w as f64, h as f64]);
@@ -356,7 +384,9 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     // at half resolution (a quarter of the pixels) and scaled back up; see `WORK_MIN_SIZE`. The
     // ray source is computed inside the 2 × 2 averaging and the upsampling is done row by row
     // inside the compositing loop, so no extra full-resolution image is ever made.
-    let half = w.min(h) >= WORK_MIN_SIZE;
+    let half = w.min(h) >= WORK_MIN_SIZE && !view;
+    // Half the thickness each way, in buffer pixels.
+    let reach = ((p.f("edgeThick") * frame.scale / 2.0).round().clamp(1.0, 100.0)) as usize;
     let dark = p.e("mode") == 1;
     let chroma = (p.f("chroma") / 100.0) as f32;
     let cast = |px: [f32; 4]| {
@@ -381,9 +411,9 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let plain = !dark && chroma == 1.0;
     let mut source = match (from == 3, half) {
         (false, true) if plain => down2_map(frame.pixels, w, h, |px| source_px(px, from, thr)),
-        (true, true) => down2_map(&edge_source(frame.pixels, w, h, thr), w, h, cast),
+        (true, true) => down2_map(&edge_source(frame.pixels, w, h, thr, reach), w, h, cast),
         (true, false) => {
-            let mut e = edge_source(frame.pixels, w, h, thr);
+            let mut e = edge_source(frame.pixels, w, h, thr, reach);
             majestic_core::par::each(&mut e, |_, px| *px = cast(*px));
             Image { width: w, height: h, data: e }
         }
@@ -394,6 +424,10 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             Image { width: w, height: h, data: e }
         }
     };
+    if view {
+        majestic_core::par::copy(frame.pixels, &source.data);
+        return Ok(());
+    }
     // Half-resolution coordinates are full-resolution ones halved.
     let c = if half { [c[0] / 2.0, c[1] / 2.0] } else { c };
     let shimmer = (p.f("shimmer") / 100.0) as f32;
@@ -402,12 +436,13 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let (cx, cy, sw) = (c[0] as f32, c[1] as f32, source.width);
         // In frame pixels, so a preview at half resolution fades over the same distance.
         let fade = (frame.scale as f32 * if half { 4.0 } else { 8.0 }).max(1.0);
+        let shift = (p.f("shimmerShift") / 360.0).rem_euclid(1.0) as f32;
         majestic_core::par::each(&mut source.data, |i, o| {
             if o[0].max(o[1]).max(o[2]) <= 0.0 {
                 return;
             }
             let (dx, dy) = ((i % sw) as f32 + 0.5 - cx, (i / sw) as f32 + 0.5 - cy);
-            let t = atan2_turns(dy, dx).rem_euclid(1.0) * RING as f32;
+            let t = (atan2_turns(dy, dx) - shift).rem_euclid(1.0) * RING as f32;
             let (k, f) = (t as usize % RING, t.fract());
             let n = ring[k] + (ring[(k + 1) % RING] - ring[k]) * f;
             // At the point itself every direction meets: no beams there.
@@ -424,6 +459,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         rgb: ["lengthRed", "lengthGreen", "lengthBlue"].map(|id| p.f(id) / 100.0),
         outer: p.f("outerBright") / 100.0,
         reverse: false,
+        twist: p.f("twist").to_radians(),
     };
     let reverse = (p.f("reverse") / 100.0) as f32;
     let back = (reverse > 0.0).then(|| beams(source.clone(), c, Beam { reverse: true, ..beam }));
@@ -437,7 +473,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     }
     let soft = p.f("blurRays") * frame.scale / if half { 6.0 } else { 3.0 };
     if soft > 0.1 {
-        majestic_core::blur::gaussian(&mut r, soft, soft);
+        majestic_core::blur::gaussian(&mut r, soft * p.f("blurX") / 100.0, soft * p.f("blurY") / 100.0);
     }
     let tint = p.color("color");
     let k = [
@@ -450,6 +486,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     } else {
         Blend::Add
     };
+    let shadow = p.color("shadowColor");
     majestic_core::par::rows(frame.pixels, w.max(1), |y0, band| {
         let mut line = vec![[0.0f32; 4]; w];
         let mut scratch = Vec::with_capacity(r.width);
@@ -470,7 +507,13 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     light
                 } else if dark {
                     // Shadows: the darkness takes that share of the picture away.
-                    [0, 1, 2, 3].map(|i| if i == 3 { o[3] } else { o[i] * (1.0 - rgb[i].clamp(0.0, 1.0)) })
+                    [0, 1, 2, 3].map(|i| {
+                        if i == 3 {
+                            return o[3];
+                        }
+                        let a = rgb[i].clamp(0.0, 1.0);
+                        o[i] * (1.0 - a) + shadow[i] * a * o[3]
+                    })
                 } else {
                     blend(*o, light, mode)
                 };

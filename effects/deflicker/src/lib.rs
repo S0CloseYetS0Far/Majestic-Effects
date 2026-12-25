@@ -19,7 +19,8 @@
 //! averages are measured: the flickering wall, not the actor walking past it. In Match Layer mode
 //! it limits the Match Layer's area.
 //!
-//! The averages are taken on every fourth pixel each way. With *Per Channel* red, green and
+//! The averages are taken on every fourth pixel each way (beyond six frames away, *Remove*
+//! looks at one frame in three, weighted to stand for its neighbours). With *Per Channel* red, green and
 //! blue get their own gains (colour flicker too); otherwise one gain for all (brightness only).
 //! *Strength* blends the gain towards 1.
 
@@ -72,10 +73,38 @@ pub fn means(px: &[Px], w: usize) -> [f64; 4] {
 
 /// [`means`] weighted by `matte` (0–1 per pixel) when there is one.
 pub fn weighted_means(px: &[Px], w: usize, matte: Option<&[f32]>) -> [f64; 4] {
+    means_in(px, w, matte, [0.0, 0.0, f64::INFINITY, f64::INFINITY])
+}
+
+/// The frames *Remove* looks at with `k` frames each side, as `(offset, weight)`. Up to six
+/// away all of them; further out one frame stands for each group of three (the middle one
+/// ahead, the first one behind, so odd and even frames count alike). At 15 each side that is
+/// 18 frames fetched instead of 30.
+fn window(k: i64) -> Vec<(i64, f64)> {
+    let mut out: Vec<(i64, f64)> = (1..=k.min(6)).flat_map(|d| [(-d, 1.0), (d, 1.0)]).collect();
+    let mut a = 7;
+    while a <= k {
+        let b = (a + 2).min(k);
+        let n = (b - a + 1) as f64;
+        out.push((-a, n));
+        out.push(((a + 1).min(b), n));
+        a += 3;
+    }
+    out
+}
+
+/// [`weighted_means`] of the pixels whose centres are inside `[x0, y0, x1, y1]`.
+fn means_in(px: &[Px], w: usize, matte: Option<&[f32]>, [x0, y0, x1, y1]: [f64; 4]) -> [f64; 4] {
     let (mut s, mut n) = ([0.0f64; 4], 0.0f64);
     let h = px.len() / w.max(1);
     for y in (0..h).step_by(4) {
+        if (y as f64 + 0.5) < y0 || y as f64 + 0.5 > y1 {
+            continue;
+        }
         for x in (0..w).step_by(4) {
+            if (x as f64 + 0.5) < x0 || x as f64 + 0.5 > x1 {
+                continue;
+            }
             if let Some(p) = px.get(y * w + x) {
                 let k = matte.map_or(1.0, |m| f64::from(m.get(y * w + x).copied().unwrap_or(0.0)));
                 if k <= 0.0 {
@@ -118,23 +147,16 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     let has_matte = p.layer("matte").is_some();
     // The measured rectangle, when it isn't the whole frame.
     let (lo, hi) = (p.point("areaMin", [w as f64, h as f64]), p.point("areaMax", [w as f64, h as f64]));
-    let (x0, x1) = (lo[0].min(hi[0]), lo[0].max(hi[0]));
-    let (y0, y1) = (lo[1].min(hi[1]), lo[1].max(hi[1]));
-    let whole = !(x0 > 0.0 || y0 > 0.0 || x1 < w as f64 || y1 < h as f64);
-    let inside = move |i: usize| {
-        let (x, y) = ((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
-        x >= x0 && x <= x1 && y >= y0 && y <= y1
-    };
+    let area = [lo[0].min(hi[0]), lo[1].min(hi[1]), lo[0].max(hi[0]), lo[1].max(hi[1])];
     let matte_at = |host: &mut dyn TimeHost, t: f64| -> Option<Vec<f32>> {
         if !has_matte {
-            return (!whole).then(|| par::map(n, |i| if inside(i) { 1.0 } else { 0.0 }));
+            return None;
         }
         let m = host.layer_at("matte", t).filter(|v| v.len() == n)?;
         Some(par::map(m.len(), |i| {
             let q = m[i];
             let v = if use_luma { (LUMA_709[0] * q[0] + LUMA_709[1] * q[1] + LUMA_709[2] * q[2]).clamp(0.0, 1.0) } else { q[3].clamp(0.0, 1.0) };
-            let v = if invert { 1.0 - v } else { v };
-            if whole || inside(i) { v } else { 0.0 }
+            if invert { 1.0 - v } else { v }
         }))
     };
     let mode = p.e("mode").min(3);
@@ -145,7 +167,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         let Some(m) = host.layer_at("matchLayer", time).filter(|v| v.len() == n) else { return Ok(()) };
         let mt = matte_at(host, time);
         let level = fin(p.f("matchLevel"), 50.0).clamp(0.1, 100.0) / 100.0;
-        let mm = weighted_means(&m, w, mt.as_deref());
+        let mm = means_in(&m, w, mt.as_deref(), area);
         let gain = |c: usize| (mm[c] / level) as f32;
         let g = if p.b("perChannel") { [gain(0), gain(1), gain(2)] } else { [gain(3); 3] };
         let g = g.map(|v| 1.0 + (v.clamp(0.0, 8.0) - 1.0) * strength);
@@ -153,7 +175,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         return Ok(());
     }
     let mt = matte_at(host, time);
-    let here = weighted_means(frame.pixels, w, mt.as_deref());
+    let here = means_in(frame.pixels, w, mt.as_deref(), area);
     let target = if mode == 3 {
         if p.b("perChannel") {
             let c = p.color("holdColor").map(f64::from);
@@ -167,7 +189,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         match host.frame_at(t).filter(|v| v.len() == n) {
             Some(f) => {
                 let mt = matte_at(host, t);
-                weighted_means(&f, w, mt.as_deref())
+                means_in(&f, w, mt.as_deref(), area)
             }
             None => return Ok(()),
         }
@@ -175,15 +197,15 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         let k = fin(p.f("frames"), 3.0).clamp(1.0, 15.0) as i64;
         let mut acc = here;
         let mut count = 1.0;
-        for d in (-k..=k).filter(|d| *d != 0) {
+        for (d, weight) in window(k) {
             let t = time + d as f64 / fps;
             if let Some(f) = host.frame_at(t).filter(|v| v.len() == n) {
                 let mt = matte_at(host, t);
-                let m = weighted_means(&f, w, mt.as_deref());
+                let m = means_in(&f, w, mt.as_deref(), area);
                 for c in 0..4 {
-                    acc[c] += m[c];
+                    acc[c] += m[c] * weight;
                 }
-                count += 1.0;
+                count += weight;
             }
         }
         acc.map(|v| v / count)

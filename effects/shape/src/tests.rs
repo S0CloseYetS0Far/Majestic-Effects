@@ -16,7 +16,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Shape");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 1 + 2 + 8 + 4 + 1 + 4 + 1 + 7);
+    assert_eq!(flat_len(PARAMS), 1 + 2 + 8 + 4 + 1 + 4 + 1 + 7 + 1);
 }
 
 #[test]
@@ -35,7 +35,7 @@ fn distances_are_negative_inside_and_zero_on_the_edge() {
 #[test]
 fn it_draws_over_alone_and_as_a_matte() {
     let grey = Image { width: 100, height: 100, data: vec![[0.5, 0.5, 0.5, 1.0]; 10_000] };
-    let set = [("width", &[40.0][..]), ("height", &[40.0]), ("center", &[50.0, 50.0])];
+    let set = [("width", &[40.0][..]), ("height", &[40.0]), ("center", &[50.0, 50.0]), ("fill", &[1.0, 0.8, 0.2, 1.0])];
     let o = run(&grey, &set);
     assert_eq!(o.data[50 * 100 + 50], [1.0, 0.8, 0.2, 1.0]);
     assert_eq!(o.data[5 * 100 + 5], [0.5, 0.5, 0.5, 1.0]);
@@ -75,4 +75,15 @@ fn hostile_values_do_not_panic() {
             run(&small, &[(d.id, &[v, v, v, v][..n])]);
         }
     }
+}
+
+#[test]
+fn rotating_before_stretching_keeps_the_box() {
+    let img = Image { width: 80, height: 60, data: vec![[0.0; 4]; 4800] };
+    let set: &[(&str, &[f64])] = &[("width", &[60.0]), ("height", &[20.0])];
+    let a = run(&img, set);
+    let b = run(&img, &[set, &[("innerRotation", &[45.0][..])]].concat());
+    assert_ne!(a, b);
+    // A diamond in the same 60 x 20 box: the middle of the sides stays, the corners empty.
+    assert!(b.data[30 * 80 + 40][3] > 0.99 && b.data[22 * 80 + 13][3] < 0.01 && a.data[22 * 80 + 13][3] > 0.99);
 }

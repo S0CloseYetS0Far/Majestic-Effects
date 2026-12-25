@@ -42,8 +42,10 @@ impl TimeHost for Clip {
     }
 }
 
+/// Renders with the echoes behind the frame and shrinking (the settings the sums below are for).
 fn run(set: &[(&str, &[f64])]) -> (Vec<Px>, Vec<f64>) {
-    let flat = with(PARAMS, [W as f64, H as f64], set);
+    let old: [(&str, &[f64]); 3] = [("blend", &[0.0]), ("decay", &[75.0]), ("zoom", &[92.0])];
+    let flat = with(PARAMS, [W as f64, H as f64], &[&old[..], set].concat());
     let mut px = square();
     let mut host = Clip { asked: vec![] };
     let mut frame = Frame { width: W, height: H, pixels: &mut px, scale: 1.0 };
@@ -57,7 +59,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Feedback");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 15 + 14 + 2 * 4);
+    assert_eq!(flat_len(PARAMS), 15 + 15 + 2 * 4);
 }
 
 #[test]
@@ -123,4 +125,22 @@ fn shift_colors_blur_wrap_and_blends() {
     // The bubble slides with its shift speed.
     let b = |v: f64| run(&[("bubble", &[6.0]), ("bubbleSize", &[10.0]), ("bubbleShiftX", &[v])]).0;
     assert_ne!(b(0.0), b(7.0));
+}
+
+#[test]
+fn defaults_average_the_loop_and_batches_keep_the_order() {
+    // Six echoes span two batches; In Front keeps the nearest first: the newest echo covers.
+    let (front, asked) = run(&[("blend", &[5.0]), ("echoes", &[6.0]), ("zoom", &[100.0]), ("rotation", &[0.0]), ("shiftX", &[2.0]), ("newOpacity", &[0.0]), ("decay", &[100.0])]);
+    assert_eq!(asked.len(), 6);
+    assert_eq!(front[20 * W + 20], [1.0; 4]);
+    assert!(front[20 * W + 36][3] > 0.9, "the last echo, 12 px on: {:?}", front[20 * W + 36]);
+    // A wide blur runs on a smaller copy and still spreads the square.
+    let (soft, _) = run(&[("echoes", &[1.0]), ("zoom", &[100.0]), ("rotation", &[0.0]), ("blur", &[8.0]), ("newOpacity", &[0.0])]);
+    assert!(soft[20 * W + 30][3] > 0.05 && soft[20 * W + 30][3] < soft[20 * W + 20][3]);
+}
+
+#[test]
+fn rotate_distort_turns_the_push() {
+    let go = |a: f64| run(&[("distortLayer", &[3.0]), ("distort", &[30.0]), ("distortSmooth", &[2.0]), ("distortRotate", &[a])]).0;
+    assert_ne!(go(0.0), go(90.0));
 }

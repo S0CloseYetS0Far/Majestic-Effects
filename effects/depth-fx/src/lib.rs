@@ -45,9 +45,8 @@
 
 use majestic_core::color::{Brightness, luma, soft_threshold};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, layer, popup, slider};
-use majestic_core::sample::Edge;
+use majestic_core::sample::{Edge, Padded};
 use majestic_core::time::TimeHost;
-use majestic_core::sample::bilinear_edge;
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px, blur, par, pyramid};
 
 pub const MODES: &[&str] = &["Depth Blur", "Depth Defocus", "Fog Linear", "Fog Exponential", "Depth Glow", "Depth Composite"];
@@ -198,11 +197,27 @@ const MAX_TAP_RADIUS: f32 = 6.0;
 
 /// `img` blurred by `kernel` scaled to radius `r` px (edges repeat).
 pub fn shaped(img: &Image, r: f32, kernel: &Kernel) -> Image {
+    let (conv, level) = shaped_small(img, r, kernel);
+    if level == 0 {
+        return conv;
+    }
+    let (conv, f) = (Padded::new(&conv, Edge::Repeat), (1u32 << level) as f32);
+    let (w, h) = (img.width, img.height);
+    let mut out = Image::new(w, h);
+    par::rows(&mut out.data, w, |y0, band| {
+        for (i, o) in band.iter_mut().enumerate() {
+            *o = conv.at(((i % w) as f32 + 0.5) / f, ((y0 + i / w) as f32 + 0.5) / f);
+        }
+    });
+    out
+}
+
+/// [`shaped`] before it is enlarged again: the blurred copy at half size `level` times.
+fn shaped_small(img: &Image, r: f32, kernel: &Kernel) -> (Image, u32) {
     let mut level = 0u32;
     while r / (1u32 << level) as f32 > MAX_TAP_RADIUS && level < 8 {
         level += 1;
     }
-    let small = pyramid::down_levels(img, level);
     let rr = r / (1u32 << level) as f32;
     let n = rr.ceil() as isize;
     let mut taps = vec![];
@@ -217,21 +232,22 @@ pub fn shaped(img: &Image, r: f32, kernel: &Kernel) -> Image {
         }
     }
     if taps.is_empty() || sum <= 0.0 {
-        return img.clone();
+        return (img.clone(), 0);
     }
-    for t in &mut taps {
-        t.2 /= sum;
-    }
+    let small = pyramid::down_levels(img, level);
     let (sw, sh) = (small.width, small.height);
+    // With a margin of `n` repeated edge pixels the taps need no clamping.
+    let n = n.max(0) as usize;
+    let big = extended_edges(&small, n);
+    let bw = sw + 2 * n;
+    let taps: Vec<(usize, f32)> = taps.iter().map(|&(dx, dy, k)| (((dy + n as isize) * bw as isize + dx + n as isize) as usize, k / sum)).collect();
     let mut conv = vec![[0.0f32; 4]; sw * sh];
     par::rows(&mut conv, sw, |y0, band| {
         for (i, o) in band.iter_mut().enumerate() {
-            let (x, y) = ((i % sw) as isize, (y0 + i / sw) as isize);
+            let at = (y0 + i / sw) * bw + i % sw;
             let mut acc = [0.0f32; 4];
-            for &(dx, dy, k) in &taps {
-                let xs = (x + dx).clamp(0, sw as isize - 1) as usize;
-                let ys = (y + dy).clamp(0, sh as isize - 1) as usize;
-                let q = small.data[ys * sw + xs];
+            for &(d, k) in &taps {
+                let q = big[at + d];
                 for c in 0..4 {
                     acc[c] += q[c] * k;
                 }
@@ -239,20 +255,14 @@ pub fn shaped(img: &Image, r: f32, kernel: &Kernel) -> Image {
             *o = acc;
         }
     });
-    let conv = Image { width: sw, height: sh, data: conv };
-    if level == 0 {
-        return conv;
-    }
-    let f = f64::from(1u32 << level);
+    (Image { width: sw, height: sh, data: conv }, level)
+}
+
+/// `img` with `n` more pixels on each side, its edge pixels repeated.
+fn extended_edges(img: &Image, n: usize) -> Vec<Px> {
     let (w, h) = (img.width, img.height);
-    let mut out = Image::new(w, h);
-    par::rows(&mut out.data, w, |y0, band| {
-        for (i, o) in band.iter_mut().enumerate() {
-            let (x, y) = ((i % w) as f64 + 0.5, (y0 + i / w) as f64 + 0.5);
-            *o = bilinear_edge(&conv, x / f, y / f, Edge::Repeat);
-        }
-    });
-    out
+    let (bw, bh) = (w + 2 * n, h + 2 * n);
+    (0..bw * bh).map(|i| img.data[(i / bw).saturating_sub(n).min(h - 1) * w + (i % bw).saturating_sub(n).min(w - 1)]).collect()
 }
 
 /// The number of blur sizes in the stack.
@@ -298,6 +308,7 @@ pub fn depth_blur_shaped(
     let mut img = Image::new(0, 0);
     let mut sigma_prev = 0.0f64;
     // Gaussians build on each other, so every size up to the last used one is made.
+    // A lens shape's sizes stay small until they are mixed in (no full-size copy of each).
     for k in 1..=used.ilog2() as usize {
         let sigma = sigma_max * k as f64 / (LEVELS - 1) as f64;
         if let Some(kern) = kernel {
@@ -305,7 +316,18 @@ pub fn depth_blur_shaped(
             if used & (1 << k) == 0 {
                 continue;
             }
-            img = shaped(&base, (sigma * 2.0) as f32, kern);
+            let (conv, level) = shaped_small(&base, (sigma * 2.0) as f32, kern);
+            let (conv, f) = (Padded::new(&conv, Edge::Repeat), (1u32 << level) as f32);
+            par::each(&mut out, |i, o| {
+                let wgt = weight(k, amount[i]);
+                if wgt > 0.0 {
+                    let q = conv.at(((i % w) as f32 + 0.5) / f, ((i / w) as f32 + 0.5) / f);
+                    for c in 0..4 {
+                        o[c] += q[c] * wgt;
+                    }
+                }
+            });
+            continue;
         } else {
             let add = (sigma * sigma - sigma_prev * sigma_prev).max(0.0).sqrt();
             // Edges repeat: footage that fills the frame doesn't darken at its border.

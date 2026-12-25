@@ -62,14 +62,14 @@ const OWN: &[ParamDef] = &[
     ),
     // Layer pixels.
     slider("width", "Edge Width", 2.0, 0.5, 100.0, 0.5, 20.0, 1),
-    popup("colorFrom", "Color From", &["Neon Color", "Picture"], 0),
+    popup("colorFrom", "Color From", &["Neon Color", "Picture"], 1),
     color("color", "Neon Color", [0.15, 0.75, 1.0, 1.0]),
     slider("core", "Core Intensity", 1.0, 0.0, 10.0, 0.0, 4.0, 2),
     // Layer pixels; the widest glow layer reaches this far.
-    slider("radius", "Glow Radius", 40.0, 0.0, 1000.0, 0.0, 300.0, 1),
-    slider("glow", "Glow Intensity", 1.5, 0.0, 20.0, 0.0, 5.0, 2),
+    slider("radius", "Glow Radius", 150.0, 0.0, 1000.0, 0.0, 300.0, 1),
+    slider("glow", "Glow Intensity", 2.0, 0.0, 20.0, 0.0, 5.0, 2),
     slider("background", "Background", 100.0, 0.0, 100.0, 0.0, 100.0, 1),
-    popup("blend", "Blend Mode", ADD_FIRST, 0),
+    popup("blend", "Blend Mode", ADD_FIRST, 1),
     popup("output", "Output", &["Composite", "Edges and Glow Only", "Edges Only"], 0),
     slider("smooth", "Edges Smooth", 0.0, 0.0, 500.0, 0.0, 50.0, 1),
 ];

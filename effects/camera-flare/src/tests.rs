@@ -412,9 +412,7 @@ const GOLDEN: &[(&str, &str)] = &[
 fn track_follows_the_brightest_spot_and_fades_without_one() {
     let (w, h) = (160usize, 90usize);
     let mut img = Image::new(w, h);
-    for p in &mut img.data {
-        *p = [0.1, 0.1, 0.1, 1.0];
-    }
+    &mut img.data.fill([0.1, 0.1, 0.1, 1.0]);
     for y in 60..70 {
         for x in 120..130 {
             img.data[y * w + x] = [1.0; 4];

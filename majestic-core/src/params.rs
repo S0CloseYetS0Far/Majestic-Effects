@@ -467,7 +467,7 @@ impl<'a> Params<'a> {
         self.flat.get(at + i).copied().filter(|v| v.is_finite())
     }
 
-    /// A slider or angle, clamped to the slider's valid range.
+    /// A slider, clamped to its valid range, or an angle.
     pub fn f(&self, id: &str) -> f64 {
         let Some((d, _)) = self.find(id) else {
             return 0.0;
@@ -476,7 +476,7 @@ impl<'a> Params<'a> {
             Kind::Slider {
                 default, min, max, ..
             } => self.raw(id, 0).unwrap_or(default).clamp(min, max),
-            Kind::Angle { default } => self.raw(id, 0).unwrap_or(default),
+            Kind::Angle { default } => self.raw(id, 0).unwrap_or(default).clamp(-1e7, 1e7),
             _ => self.raw(id, 0).unwrap_or(0.0),
         }
     }
@@ -531,7 +531,8 @@ impl<'a> Params<'a> {
             _ => [size[0] * 0.5, size[1] * 0.5],
         };
         match (self.raw(id, 0), self.raw(id, 1)) {
-            (Some(x), Some(y)) => [x, y],
+            // Further out than any layer reaches; past that, sums of `f32`s lose the pixel.
+            (Some(x), Some(y)) => [x.clamp(-1e6, 1e6), y.clamp(-1e6, 1e6)],
             _ => fallback,
         }
     }
@@ -630,6 +631,17 @@ mod tests {
         description: "Line\nbreak",
         params: DEFS,
     };
+
+    #[test]
+    fn far_out_points_scales_and_times_are_brought_into_range() {
+        let mut flat = with(DEFS, [100.0, 80.0], &[]);
+        flat[1] = 1e300;
+        flat[2] = -1e300;
+        assert_eq!(Params::new(DEFS, &flat).point("center", [100.0, 80.0]), [1e6, -1e6]);
+        assert_eq!(crate::sane(f64::INFINITY, f64::NAN), (1.0, 0.0));
+        assert_eq!(crate::sane(1e9, -1e300), (100.0, -1e7));
+        assert_eq!(crate::sane(0.5, 3.0), (0.5, 3.0));
+    }
 
     #[test]
     fn text_parameters_take_no_flat_slot_and_need_api_2() {

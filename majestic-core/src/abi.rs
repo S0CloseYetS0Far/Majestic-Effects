@@ -113,12 +113,7 @@ unsafe fn entry_with(
     let flat: &[f64] = unsafe { core::slice::from_raw_parts(params as *const f64, np) };
     let px: &mut [[f32; 4]] =
         unsafe { core::slice::from_raw_parts_mut(pixels as *mut [f32; 4], n) };
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    };
-    let time = if time.is_finite() { time } else { 0.0 };
+    let (scale, time) = crate::sane(scale, time);
     let mut frame = Frame {
         width: w,
         height: h,

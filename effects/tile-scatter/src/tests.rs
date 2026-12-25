@@ -3,7 +3,10 @@ use majestic_core::params::{flat_len, manifest_json, validate, with};
 use majestic_core::testing::{check_golden, summary, test_card};
 
 fn run_s(img: &Image, scale: f64, set: &[(&str, &[f64])]) -> Image {
-    let flat = with(PARAMS, [img.width as f64, img.height as f64], set);
+    // The tests describe an un-eased transition; the default eases a little.
+    let mut all: Vec<(&str, &[f64])> = vec![("slow", &[0.0])];
+    all.extend_from_slice(set);
+    let flat = with(PARAMS, [img.width as f64, img.height as f64], &all);
     let mut out = img.clone();
     let mut frame = Frame {
         width: out.width,
@@ -47,8 +50,8 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_TileScatter");
     assert_eq!(v["category"], "Majestic VFX");
-    // 9 one-value parameters and a point.
-    assert_eq!(flat_len(PARAMS), 9 + 2 + 3);
+    // 9 one-value parameters and a point, then the later ones and a colour.
+    assert_eq!(flat_len(PARAMS), 9 + 2 + 3 + 4 + 4);
 }
 
 #[test]
@@ -425,7 +428,28 @@ fn arriving_is_leaving_backwards_and_shape_and_easing_work() {
     for d in PARAMS {
         for v in [f64::NAN, 1e300, -1e300] {
             let n = flat_len(std::slice::from_ref(d));
-            run(&card, &[(d.id, &[v, v][..n])]);
+            run(&card, &[(d.id, &[v, v, v, v][..n])]);
         }
+    }
+}
+
+#[test]
+fn shaped_tiles_open_in_order_and_end_exact() {
+    let img = white(160, 90);
+    let mut seen = Vec::new();
+    for shape in 1..SHAPES.len() {
+        let go = |p: f64, id: &'static str, v: f64| run(&img, &[("tileShape", leak(shape as f64)), ("progress", leak(p)), (id, leak(v))]);
+        assert_eq!(go(0.0, "seed", 1.0), img);
+        assert!(go(100.0, "seed", 1.0).data.iter().all(|p| *p == [0.0; 4]), "{shape}");
+        let half = go(50.0, "seed", 1.0);
+        let c = coverage(&half, 0, 160, 0, 90);
+        assert!(c > 0.1 && c < 0.9, "{shape}: {c}");
+        // The left goes first, as the squares do.
+        assert!(coverage(&half, 0, 40, 0, 90) < coverage(&half, 120, 160, 0, 90), "{shape}");
+        for (id, v) in [("shapeAngle", 20.0), ("shapeSoftness", 60.0), ("borderWidth", 4.0)] {
+            assert!(go(50.0, id, v) != half, "{shape} {id}");
+        }
+        assert!(!seen.contains(&half.data), "{shape}");
+        seen.push(half.data);
     }
 }

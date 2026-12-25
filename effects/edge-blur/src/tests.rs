@@ -35,7 +35,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_EdgeBlur");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 5 + 11 + 3 + 4);
+    assert_eq!(flat_len(PARAMS), 5 + 11 + 3 + 4 + 5);
 }
 
 #[test]
@@ -103,4 +103,23 @@ fn skin_smooth_works_only_on_skin() {
     assert!((rough(&o, 28) - rough(&img, 28)).abs() < 1e-4, "blue untouched");
     let tex = run(&img, &[("mode", &[3.0]), ("radius", &[4.0]), ("texture", &[100.0])]);
     assert!(rough(&tex, 5) > rough(&o, 5));
+}
+
+#[test]
+fn alpha_edges_reduce_shine_and_soften_shadows() {
+    let mut shape = Image::new(32, 32);
+    for (i, p) in shape.data.iter_mut().enumerate() {
+        let a = if i % 32 < 16 { 1.0 } else { 0.2 };
+        *p = [0.5 * a, 0.5 * a, 0.5 * a, a];
+    }
+    let matte = |on: f64| run(&shape, &[("mode", &[1.0]), ("show", &[1.0]), ("alphaEdges", &[on])]).data[16 * 32 + 15][0];
+    assert!(matte(1.0) > matte(0.0) + 0.2);
+    let skin = |v: f32, set: &[(&str, &[f64])]| {
+        let img = Image { width: 8, height: 8, data: vec![[v, v * 0.66, v * 0.46, 1.0]; 64] };
+        let mut all = vec![("mode", &[3.0][..]), ("skinRange", &[200.0][..])];
+        all.extend_from_slice(set);
+        run(&img, &all).data[0][0]
+    };
+    assert!(skin(1.0, &[("shine", &[100.0]), ("shineThreshold", &[50.0])]) < skin(1.0, &[]) - 0.05);
+    assert!(skin(0.5, &[("shadows", &[100.0])]) > skin(0.5, &[]) + 0.05);
 }

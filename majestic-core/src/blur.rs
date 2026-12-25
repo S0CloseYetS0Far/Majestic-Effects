@@ -104,22 +104,62 @@ fn box_line(src: &[Px], dst: &mut [Px], r: usize, alpha: f32, norm: f64) {
     }
 }
 
-/// Blurs each line (`len` long) of `lines` by `variance`: 3-tap passes for a small blur, else
-/// [`PASSES`] extended boxes. All passes over a line happen in two short scratch lines.
-fn blur_lines(lines: &mut [Px], len: usize, variance: f64) {
+/// What a blur reads past the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Past {
+    /// Transparent: the blurred layer fades out at the frame edge.
+    Nothing,
+    /// The edge pixels, repeated.
+    Edge,
+    /// The picture again, side by side.
+    Tile,
+    /// The picture mirrored.
+    Mirror,
+}
+
+impl Past {
+    /// Fills the `m` values on each side of the line in the middle of `line`.
+    fn fill(self, line: &mut [Px], m: usize) {
+        let n = line.len().saturating_sub(2 * m);
+        if m == 0 || n == 0 || self == Past::Nothing {
+            return;
+        }
+        for i in (0..m).chain(m + n..2 * m + n) {
+            let v = i as isize - m as isize;
+            let from = match self {
+                Past::Tile => v.rem_euclid(n as isize) as usize,
+                Past::Mirror => {
+                    let u = v.rem_euclid(2 * n as isize) as usize;
+                    if u >= n { 2 * n - 1 - u } else { u }
+                }
+                _ => v.clamp(0, n as isize - 1) as usize,
+            };
+            line[i] = line[m + from];
+        }
+    }
+}
+
+/// Blurs each line (`len` long) of `lines` by `variance` in `passes` extended boxes
+/// ([`PASSES`] make a Gaussian, for which a small blur takes 3-tap passes instead). All passes
+/// over a line happen in two short scratch lines, which also hold what lies `past` its ends, as
+/// far as the blur reaches (3σ).
+fn blur_lines(lines: &mut [Px], len: usize, variance: f64, past: Past, passes: usize) {
     if len == 0 {
         return;
     }
-    if variance <= SMALL_PASSES as f64 * SMALL_VARIANCE {
+    let m = if past == Past::Nothing { 0 } else { ((3.0 * variance.sqrt()).ceil() as usize).min(4096) };
+    let full = len + 2 * m;
+    if passes == PASSES && variance <= SMALL_PASSES as f64 * SMALL_VARIANCE {
         let passes = small_passes(variance);
         let (a, mid) = three_tap_weights(variance / passes as f64);
         // A transparent pixel at each end, never written.
-        let mut from = vec![[0.0f32; 4]; len + 2];
+        let mut from = vec![[0.0f32; 4]; full + 2];
         let mut to = from.clone();
         for row in lines.chunks_exact_mut(len) {
-            from[1..=len].copy_from_slice(row);
+            from[1 + m..=m + len].copy_from_slice(row);
+            past.fill(&mut from[1..=full], m);
             for _ in 0..passes {
-                for (o, win) in to[1..=len].iter_mut().zip(from.windows(3)) {
+                for (o, win) in to[1..=full].iter_mut().zip(from.windows(3)) {
                     if let [l, m, r] = win {
                         for c in 0..4 {
                             o[c] = mid * m[c] + a * (l[c] + r[c]);
@@ -128,27 +168,28 @@ fn blur_lines(lines: &mut [Px], len: usize, variance: f64) {
                 }
                 std::mem::swap(&mut from, &mut to);
             }
-            row.copy_from_slice(&from[1..=len]);
+            row.copy_from_slice(&from[1 + m..=m + len]);
         }
         return;
     }
-    let (r, alpha) = extended_box(variance / PASSES as f64);
+    let (r, alpha) = extended_box(variance / passes as f64);
     let norm = 1.0 / (2.0 * r as f64 + 1.0 + 2.0 * alpha);
     // A window wider than the line sees only the line (the rest is transparent), so clamping
     // the radius changes nothing but keeps the scratch lines short. Past the line the end taps
     // read the transparent padding.
-    let r = r.min(len);
+    let r = r.min(full);
     let pad = r + 1;
-    let mut a = vec![[0.0f32; 4]; len + 2 * pad];
+    let mut a = vec![[0.0f32; 4]; full + 2 * pad];
     let mut b = a.clone();
     for row in lines.chunks_exact_mut(len) {
-        a[pad..pad + len].copy_from_slice(row);
+        a[pad + m..pad + m + len].copy_from_slice(row);
+        past.fill(&mut a[pad..pad + full], m);
         // Ping-pong between two padded lines; their padding is never written, so it stays 0.
-        for _ in 0..PASSES {
-            box_line(&a, &mut b[pad..pad + len], r, alpha as f32, norm);
+        for _ in 0..passes {
+            box_line(&a, &mut b[pad..pad + full], r, alpha as f32, norm);
             std::mem::swap(&mut a, &mut b);
         }
-        row.copy_from_slice(&a[pad..pad + len]);
+        row.copy_from_slice(&a[pad + m..pad + m + len]);
     }
 }
 
@@ -185,14 +226,21 @@ pub const PASSES: usize = 3;
 /// Gaussian blur of standard deviation `sigma_x` / `sigma_y` (pixels), in place. A sigma of 0
 /// leaves that axis untouched.
 pub fn gaussian(img: &mut Image, sigma_x: f64, sigma_y: f64) {
+    boxes(img, sigma_x, sigma_y, Past::Nothing, PASSES);
+}
+
+/// `passes` extended boxes of standard deviation `sigma_x` / `sigma_y` in all, in place: 1 a
+/// plain box, 2 a triangle, [`PASSES`] a Gaussian. `past` is what they read outside the frame.
+pub fn boxes(img: &mut Image, sigma_x: f64, sigma_y: f64, past: Past, passes: usize) {
     let var = |s: f64| if s.is_finite() && s > 0.0 { s * s } else { 0.0 };
     let (vx, vy) = (var(sigma_x), var(sigma_y));
     let (w, h) = (img.width, img.height);
+    let passes = passes.clamp(1, PASSES);
     if vx > 0.0 {
-        crate::par::rows(&mut img.data, w, |_, band| blur_lines(band, w, vx));
+        crate::par::rows(&mut img.data, w, |_, band| blur_lines(band, w, vx, past, passes));
     }
     if vy > 0.0 && h > 1 {
-        crate::par::columns(&mut img.data, w, |lines| blur_lines(lines, h, vy));
+        crate::par::columns(&mut img.data, w, |lines| blur_lines(lines, h, vy, past, passes));
     }
 }
 
@@ -220,43 +268,17 @@ pub fn reach(sigma: f64) -> f64 {
     3.0 * sigma.max(0.0)
 }
 
-/// [`gaussian`] with a choice of what lies past the frame: with [`Edge::Repeat`] the picture is
-/// first extended by its edge pixels as far as the blur reaches (3σ), so the border doesn't fade
-/// towards transparent (footage that fills the frame); with [`Edge::Transparent`] it blurs as it
-/// is (text and shapes).
+/// [`gaussian`] with a choice of what lies past the frame: with [`Edge::Repeat`] the edge pixels
+/// go on, so the border doesn't fade towards transparent (footage that fills the frame); with
+/// [`Edge::Transparent`] it blurs as it is (text and shapes).
 ///
 /// [`Edge::Repeat`]: crate::sample::Edge::Repeat
 /// [`Edge::Transparent`]: crate::sample::Edge::Transparent
 pub fn gaussian_edges(img: &Image, sigma_x: f64, sigma_y: f64, edge: crate::sample::Edge) -> Image {
-    let (w, h) = (img.width, img.height);
-    if edge == crate::sample::Edge::Transparent || w == 0 || h == 0 {
-        let mut b = img.clone();
-        gaussian(&mut b, sigma_x, sigma_y);
-        return b;
-    }
-    let reach = |s: f64| if s.is_finite() && s > 0.0 { ((3.0 * s).ceil() as usize).min(4096) } else { 0 };
-    let (mx, my) = (reach(sigma_x), reach(sigma_y));
-    let (pw, ph) = (w + 2 * mx, h + 2 * my);
-    let mut big = Image::new(pw, ph);
-    crate::par::rows(&mut big.data, pw, |y0, band| {
-        for (i, row) in band.chunks_exact_mut(pw).enumerate() {
-            let sy = (y0 + i).saturating_sub(my).min(h - 1);
-            let Some(src) = img.data.get(sy * w..sy * w + w) else { continue };
-            for (x, o) in row.iter_mut().enumerate() {
-                if let Some(p) = src.get(x.saturating_sub(mx).min(w - 1)) {
-                    *o = *p;
-                }
-            }
-        }
-    });
-    gaussian(&mut big, sigma_x, sigma_y);
-    let mut out = Image::new(w, h);
-    for y in 0..h {
-        if let (Some(src), Some(dst)) = (big.data.get((y + my) * pw + mx..(y + my) * pw + mx + w), out.data.get_mut(y * w..y * w + w)) {
-            dst.copy_from_slice(src);
-        }
-    }
-    out
+    let mut b = Image { width: img.width, height: img.height, data: crate::par::to_vec(&img.data) };
+    let past = if edge == crate::sample::Edge::Repeat { Past::Edge } else { Past::Nothing };
+    boxes(&mut b, sigma_x, sigma_y, past, PASSES);
+    b
 }
 
 #[cfg(test)]
@@ -289,6 +311,26 @@ mod tests {
             let got = extended_box_variance(r, a);
             assert!(got > last, "variance must increase");
             last = got;
+        }
+    }
+
+    /// Tiled and mirrored edges blur as if the picture had been enlarged by hand.
+    #[test]
+    fn edges_match_a_picture_extended_by_hand() {
+        use crate::sample::{Wrap, extended};
+        let (w, h, m) = (19usize, 11usize, 40usize);
+        let px: Vec<Px> = (0..w * h).map(|i| [((i * 7919) % 101) as f32 / 100.0, 0.2, 0.0, 1.0]).collect();
+        for (past, wrap) in [(Past::Tile, Wrap::Tile), (Past::Mirror, Wrap::Reflect)] {
+            for (sigma, passes) in [(1.0, 3), (6.0, 3), (6.0, 2), (6.0, 1)] {
+                let mut big = extended(&px, w, h, m, m, wrap);
+                boxes(&mut big, sigma, sigma, Past::Nothing, passes);
+                let mut one = Image { width: w, height: h, data: px.clone() };
+                boxes(&mut one, sigma, sigma, past, passes);
+                for (i, p) in one.data.iter().enumerate() {
+                    let q = big.data[(i / w + m) * (w + 2 * m) + i % w + m];
+                    assert!((p[0] - q[0]).abs() < 2e-3 && (p[3] - q[3]).abs() < 2e-3, "{past:?} {sigma} {passes}: {p:?} {q:?}");
+                }
+            }
         }
     }
 

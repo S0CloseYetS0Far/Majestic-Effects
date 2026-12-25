@@ -343,6 +343,17 @@ fn main() {
             check(&served(), only);
             0
         }
+        Some("--stress") => {
+            let cases = args.get(1).and_then(|v| v.parse().ok());
+            let names = args.get(if cases.is_some() { 2 } else { 1 }..).unwrap_or_default();
+            i32::from(stress::stress(&served(), cases.unwrap_or(400), names) > 0)
+        }
+        Some("--worst") => {
+            let ms = args.get(1).and_then(|v| v.parse().ok());
+            let names = args.get(if ms.is_some() { 2 } else { 1 }..).unwrap_or_default();
+            stress::worst(&served(), ms.unwrap_or(60.0), names);
+            0
+        }
         Some("--list") => {
             for e in served() {
                 let needs = match e.kind {
@@ -362,7 +373,7 @@ fn main() {
             eprintln!(
                 "effectcraft-helper-majestic {VERSION}: the Majestic VFX effects as an EffectCraft effect helper.\n\
                  EffectCraft starts it itself (Effect > Scan for Effect Helpers).\n\
-                 Other uses: --bench [W H] | --list | --version"
+                 Other uses: --bench [W H] | --check [M_Name] | --stress [cases] [M_Name ...] | --worst [ms] [M_Name ...] | --list | --version"
             );
             2
         }
@@ -791,7 +802,8 @@ impl<'a, R: BufRead, W: Write> Session<'a, R, W> {
         let file = file.try_clone().map_err(|e| Failure::Render(format!("the frame exchange file: {e}")))?;
         let mut broken = None;
         let mut run = |pixels: &mut [Px]| {
-            let mut frame = Frame { width: grid.width, height: grid.height, pixels, scale: grid.scale };
+            let (scale, time) = majestic_core::sane(grid.scale, time);
+            let mut frame = Frame { width: grid.width, height: grid.height, pixels, scale };
             let params = Params::with_texts(e.def.params, &flat, &texts);
             catch_unwind(AssertUnwindSafe(|| match e.kind {
                 Kind::Still(f) => f(&mut frame, &params, time),
@@ -1129,5 +1141,6 @@ fn bench(effects: &[Effect], w: usize, h: usize) {
     println!("{:<18} {:>7.1} ms", "all", total * 1000.0);
 }
 
+mod stress;
 #[cfg(test)]
 mod tests;

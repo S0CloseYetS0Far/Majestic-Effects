@@ -17,7 +17,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_VintageColor");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 2 + 4 + 4 + 1 + 1 + 1 + 4 + 1 + 4);
+    assert_eq!(flat_len(PARAMS), 2 + 4 + 4 + 1 + 1 + 1 + 4 + 1 + 4 + 8 + 8);
 }
 
 #[test]
@@ -71,4 +71,20 @@ fn dyes_key_layer_dog_pairs_tint_and_grain() {
     assert_ne!(go(4.0, &[("dogTurn", &[90.0])]), go(4.0, &[]));
     assert!(go(5.0, &[("tint", &[0.0, 1.0, 1.0, 1.0])]).data.iter().all(|p| p[0] == 0.0));
     assert_ne!(go(5.0, &[("grain", &[50.0])]), go(5.0, &[]));
+}
+
+#[test]
+fn camera_filters_dog_weights_blurs_and_sharpen() {
+    let card = test_card(false);
+    let go = |mode: f64, id: &'static str, v: &[f64]| {
+        let m = [mode];
+        run(&card, &[("mode", &m), (id, v)])
+    };
+    let base = |mode: f64| run(&card, &[("mode", &[mode])]);
+    assert_ne!(go(0.0, "redFilter", &[0.5, 0.5, 0.0, 1.0]), base(0.0));
+    assert_ne!(go(4.0, "dogG", &[20.0]), base(4.0));
+    for id in ["dogBlur1", "dogBlur2", "softFocus", "sharpen"] {
+        let o = go(4.0, id, &[20.0]);
+        assert!(o != base(4.0) && o.data.iter().all(|p| p.iter().all(|v| v.is_finite() && *v >= 0.0)), "{id}");
+    }
 }

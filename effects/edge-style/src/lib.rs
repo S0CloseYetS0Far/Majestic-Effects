@@ -80,6 +80,10 @@ const OWN: &[ParamDef] = &[
     color("bottomColor", "Bottom Color", [0.3, 0.3, 0.3, 1.0]),
     color("leftColor", "Left Color", [0.5, 0.0, 0.0, 1.0]),
     angle("turnColors", "Turn Colors", 0.0),
+    slider("saturation", "Edge Saturation %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("redWeight", "Red Weight %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("greenWeight", "Green Weight %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("blueWeight", "Blue Weight %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
 
@@ -245,8 +249,11 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let one_way = p.b("oneWay");
     let sides = [p.color("topColor"), p.color("rightColor"), p.color("bottomColor"), p.color("leftColor")];
     let (ts, tc) = (fin(p.f("turnColors"), 0.0) as f32).to_radians().sin_cos();
+    let sat = (fin(p.f("saturation"), 100.0).clamp(0.0, 1000.0) / 100.0) as f32;
+    let weight = ["redWeight", "greenWeight", "blueWeight"].map(|id| (fin(p.f(id), 100.0).clamp(0.0, 1000.0) / 100.0) as f32);
+    let shaded = sat != 1.0 || weight != [1.0; 3];
     // Plain edges: nothing but the strength of the slope.
-    if mode == 0 && channels.is_none() {
+    if mode == 0 && channels.is_none() && !shaded {
         par::each(frame.pixels, |i, px| {
             let g = grads[i];
             let v = (((g[0] * g[0] + g[1] * g[1]).sqrt() - thr).max(0.0) * strength).min(1.0);
@@ -329,6 +336,13 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     [0, 1, 2].map(|k| (before[k] * (0.35 + 0.9 * diff * lc[k]) + sp * lc[k]).max(0.0))
                 }
                 _ => edge.map(|v| (1.0 - v).clamp(0.0, 1.0)),
+            };
+            let out = if shaded {
+                let c = [0, 1, 2].map(|k| out[k] * weight[k]);
+                let l = luma(c);
+                c.map(|v| (l + (v - l) * sat).max(0.0))
+            } else {
+                out
             };
             let al = px[3];
             for k in 0..3 {

@@ -46,12 +46,12 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-use majestic_core::blur::gaussian_edges;
+use majestic_core::blur::{Past, boxes, gaussian_edges};
 use majestic_core::color::LUMA_709;
 use majestic_core::fast::sin_turns;
 use majestic_core::noise::{Gradient, hash2, hash32, unit};
 use majestic_core::par;
-use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, point, popup, slider};
+use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider};
 use majestic_core::sample::{Edge, Padded, Wrap};
 use majestic_core::transition::{PROGRESS, keep, progress, threshold};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px};
@@ -70,8 +70,8 @@ pub const PARAMS: &[ParamDef] = &[
     slider("softness", "Softness %", 10.0, 0.0, 100.0, 0.0, 100.0, 1),
     slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
     popup("direction", "Direction", &["Dissolve Off", "Dissolve On"], 0),
-    slider("slowIn", "Slow In %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
-    slider("slowOut", "Slow Out %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("slowIn", "Slow In %", 20.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("slowOut", "Slow Out %", 20.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("fadeSpeed", "Fade Speed", 1.0, 1.0, 100.0, 1.0, 10.0, 2),
     popup("wrap", "Wrap", &["No", "Tile", "Reflect", "Repeat Edge Pixels"], 2),
     slider("height", "Height %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
@@ -82,11 +82,22 @@ pub const PARAMS: &[ParamDef] = &[
     slider("lumaSmooth", "Luma Smoothing", 0.0, 0.0, 500.0, 0.0, 50.0, 1),
     slider("damageExtras", "Damage Color Glitches %", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
     popup("sortShape", "Sort Shape", &["Lines", "Rays", "Circles"], 0),
-    popup("sortBy", "Sort By", &["Brightness", "Hue", "Saturation"], 0),
+    popup("sortBy", "Sort By", &["Brightness", "Hue", "Saturation", "Red", "Green", "Blue", "Darkest Channel", "Brightest Channel"], 0),
     popup("sortOrder", "Sort Order", &["Forward", "Reverse"], 0),
     slider("shakeBlur", "Shake Motion Blur %", 0.0, 0.0, 400.0, 0.0, 100.0, 0),
     slider("shakeSplit", "Shake RGB Split %", 0.0, 0.0, 400.0, 0.0, 100.0, 0),
     slider("pixelWipe", "Pixelate Wipe Width %", 0.0, 0.0, 400.0, 0.0, 150.0, 0),
+    // 1.23.0
+    popup("blurFilter", "Blur Filter", &["Gauss", "Triangle", "Box"], 0),
+    angle("waveDisplace", "Wave Displace Angle", 90.0),
+    angle("vortexRotate", "Vortex Rotate", 0.0),
+    slider("puddleInner", "Puddle Inner Radius %", 0.0, 0.0, 500.0, 0.0, 100.0, 1),
+    slider("puddleOuter", "Puddle Outer Radius % (0 = all)", 0.0, 0.0, 500.0, 0.0, 200.0, 1),
+    slider("shakeZoom", "Shake Zoom %", 0.0, 0.0, 100.0, 0.0, 50.0, 1),
+    angle("shakeTilt", "Shake Tilt", 0.0),
+    slider("sortLength", "Sort Max Length (0 = all)", 0.0, 0.0, 10_000.0, 0.0, 800.0, 0),
+    slider("sortInner", "Sort Inner Radius %", 0.0, 0.0, 500.0, 0.0, 100.0, 1),
+    slider("sortSweep", "Sort Degrees", 360.0, 0.0, 360.0, 0.0, 360.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -124,58 +135,108 @@ pub fn timing(t: f32, slow_in: f32, slow_out: f32) -> f32 {
     ((t3 - 2.0 * t2 + t) * (1.0 - slow_in) + (3.0 * t2 - 2.0 * t3) + (t3 - t2) * (1.0 - slow_out)).clamp(0.0, 1.0)
 }
 
-/// Sorts pixels along straight lines at `angle`, along rays from `c` or around circles about it.
-/// Every pixel is on exactly one line.
-fn sort_shaped(o: &mut [Px], w: usize, h: usize, shape: usize, angle: f32, c: (f32, f32), sort: &dyn Fn(&mut [Px])) {
-    let mut line: Vec<Px> = Vec::new();
-    let mut run = |o: &mut [Px], idx: &[usize]| {
-        line.clear();
-        line.extend(idx.iter().filter_map(|&i| o.get(i).copied()));
-        sort(&mut line);
-        for (&i, v) in idx.iter().zip(&line) {
-            if let Some(d) = o.get_mut(i) {
-                *d = *v;
+/// Which pixels [`sort_shaped`] sorts together.
+struct Lines {
+    /// 0 straight lines at `angle`, 1 rays from `c`, 2 circles about it.
+    shape: usize,
+    angle: f32,
+    c: (f32, f32),
+    /// Rays and circles: nothing nearer than `inner` px, and only `sweep` turns from `angle`.
+    inner: f32,
+    sweep: f32,
+}
+
+/// Sorts pixels along straight lines, along rays or around circles. Every pixel is on at most
+/// one line, so the lines are sorted on every core.
+fn sort_shaped(o: &mut [Px], w: usize, h: usize, l: &Lines, sort: &(dyn Fn(&mut [Px]) + Sync)) {
+    const OUT: u32 = u32::MAX;
+    let (sn, cs) = l.angle.to_radians().sin_cos();
+    // Lines walk along the longer axis, stepping across it by the slope.
+    let flat = cs.abs() >= sn.abs();
+    let major = if flat { w } else { h };
+    let slope = if flat { sn / cs } else { cs / sn };
+    let reach = ((major as f32 * slope.abs()).ceil() as isize) + 1;
+    let turns = std::f32::consts::PI * (w + h) as f32;
+    let start_turn = l.angle / 360.0 + 0.25;
+    // (line, place on it) of every pixel.
+    let keys: Vec<(u32, f32)> = par::map(w * h, |i| {
+        if l.shape == 0 {
+            let (m, n) = if flat { (i % w, i / w) } else { (i / w, i % w) };
+            return ((n as isize - (m as f32 * slope).round() as isize + reach) as u32, m as f32);
+        }
+        let (dx, dy) = ((i % w) as f32 + 0.5 - l.c.0, (i / w) as f32 + 0.5 - l.c.1);
+        let r = (dx * dx + dy * dy).sqrt();
+        let a = majestic_core::fast::atan2_turns(dy, dx) + 0.5;
+        let a = a - a.floor();
+        if r < l.inner || (l.sweep < 1.0 && (a - start_turn).rem_euclid(1.0) > l.sweep) {
+            return (OUT, 0.0);
+        }
+        if l.shape == 1 { ((a * turns) as u32, r) } else { (r.min(1e6) as u32, a) }
+    });
+    // Counting sort of the pixels by line.
+    let lines = keys.iter().filter(|k| k.0 != OUT).map(|k| k.0 as usize + 1).max().unwrap_or(0);
+    let mut start = vec![0usize; lines + 1];
+    for k in keys.iter().filter(|k| k.0 != OUT) {
+        start[k.0 as usize + 1] += 1;
+    }
+    for i in 0..lines {
+        start[i + 1] += start[i];
+    }
+    let mut next = start.clone();
+    let mut order = vec![0u32; start[lines]];
+    for (i, k) in keys.iter().enumerate().filter(|(_, k)| k.0 != OUT) {
+        order[next[k.0 as usize]] = i as u32;
+        next[k.0 as usize] += 1;
+    }
+    let jobs = (par::threads() * 8).max(1);
+    let src: &[Px] = o;
+    let done: Vec<Vec<(u32, Px)>> = par::jobs(jobs, |j| {
+        let mut out = Vec::new();
+        let mut line: Vec<Px> = Vec::new();
+        let mut idx: Vec<u32> = Vec::new();
+        // Lines `j`, `j + jobs`, …: long and short ones are shared out evenly.
+        for l in (j..lines).step_by(jobs) {
+            idx.clear();
+            idx.extend_from_slice(&order[start[l]..start[l + 1]]);
+            if idx.len() < 2 {
+                continue;
             }
+            idx.sort_unstable_by(|&a, &b| keys[a as usize].1.total_cmp(&keys[b as usize].1).then(a.cmp(&b)));
+            line.clear();
+            line.extend(idx.iter().map(|&i| src[i as usize]));
+            sort(&mut line);
+            out.extend(idx.iter().copied().zip(line.iter().copied()));
+        }
+        out
+    });
+    for (i, v) in done.into_iter().flatten() {
+        o[i as usize] = v;
+    }
+}
+
+/// [`majestic_core::stylize::sort_line`] by one colour channel: 3 red, 4 green, 5 blue,
+/// 6 the darkest, 7 the brightest.
+fn sort_channel(line: &mut [Px], lo: f32, hi: f32, which: usize, max_len: usize, descending: bool) {
+    let value = |p: &Px| {
+        let a = if p[3] > 1e-6 { p[3] } else { 1.0 };
+        let [r, g, b] = [p[0] / a, p[1] / a, p[2] / a];
+        match which {
+            3 => r,
+            4 => g,
+            5 => b,
+            6 => r.min(g).min(b),
+            _ => r.max(g).max(b),
         }
     };
-    let mut idx: Vec<usize> = Vec::new();
-    if shape == 0 {
-        let (sn, cs) = angle.to_radians().sin_cos();
-        // Walk along the longer axis, stepping across it by the slope.
-        let flat = cs.abs() >= sn.abs();
-        let (major, minor) = if flat { (w, h) } else { (h, w) };
-        let slope = if flat { sn / cs } else { cs / sn };
-        let reach = ((major as f32 * slope.abs()).ceil() as isize) + 1;
-        for l in -reach..minor as isize + reach {
-            idx.clear();
-            for m in 0..major {
-                let n = l + (m as f32 * slope).round() as isize;
-                if n >= 0 && (n as usize) < minor {
-                    idx.push(if flat { n as usize * w + m } else { m * w + n as usize });
-                }
-            }
-            if idx.len() > 1 {
-                run(o, &idx);
-            }
+    let inside = |p: &Px| (lo..=hi).contains(&majestic_core::stylize::brightness(p));
+    let mut i = 0;
+    while i < line.len() {
+        let mut j = i;
+        while j < line.len() && (max_len == 0 || j - i < max_len) && inside(&line[j]) {
+            j += 1;
         }
-        return;
-    }
-    let turns = std::f32::consts::PI * (w + h) as f32;
-    let mut keys: Vec<(u32, f32, usize)> = (0..w * h)
-        .map(|i| {
-            let (dx, dy) = ((i % w) as f32 + 0.5 - c.0, (i / w) as f32 + 0.5 - c.1);
-            let r = (dx * dx + dy * dy).sqrt();
-            let a = dy.atan2(dx) / std::f32::consts::TAU + 0.5;
-            if shape == 1 { ((a * turns) as u32, r, i) } else { (r as u32, a, i) }
-        })
-        .collect();
-    keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    let mut start = 0;
-    while let Some(first) = keys.get(start) {
-        idx.clear();
-        idx.extend(keys.iter().skip(start).take_while(|k| k.0 == first.0).map(|k| k.2));
-        start += idx.len();
-        run(o, &idx);
+        line[i..j].sort_by(|a, b| if descending { value(b).total_cmp(&value(a)) } else { value(a).total_cmp(&value(b)) });
+        i = j.max(i + 1);
     }
 }
 
@@ -187,7 +248,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
     let num = |id: &str, d: f64, lo: f64, hi: f64| fin(p.f(id), d).clamp(lo, hi) as f32;
     let raw = progress(p.f("progress"));
-    let mut pr = timing(raw, num("slowIn", 0.0, 0.0, 100.0) / 100.0, num("slowOut", 0.0, 0.0, 100.0) / 100.0);
+    let mut pr = timing(raw, num("slowIn", 20.0, 0.0, 100.0) / 100.0, num("slowOut", 20.0, 0.0, 100.0) / 100.0);
     if p.e("direction") == 1 {
         pr = 1.0 - pr;
     }
@@ -319,6 +380,23 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 *px = px.map(|v| v * k);
             });
         }
+        15 => {
+            // Paint: a Kuwahara filter whose strokes grow. (Its own arm: no copy of the frame,
+            // as the filter needs the memory.)
+            let r = (e * amount / 4.0).round().max(1.0) as usize;
+            let k = {
+                let pixels: &[Px] = frame.pixels;
+                let col: Vec<[f32; 3]> = par::map(w * h, |i| {
+                    let p = pixels[i];
+                    if p[3] > 1e-6 { [p[0] / p[3], p[1] / p[3], p[2] / p[3]] } else { [0.0; 3] }
+                });
+                majestic_core::stylize::kuwahara(&col, w, h, r)
+            };
+            par::each(frame.pixels, |i, px| {
+                let (c, a) = (k[i], px[3]);
+                *px = [c[0] * a, c[1] * a, c[2] * a, a].map(|v| if v.is_finite() { v * op } else { 0.0 });
+            });
+        }
         _ => {
             let src = Image::from_pixels(w, h, frame.pixels);
             let edge = Edge::Repeat;
@@ -327,36 +405,39 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     // Rows sorted by brightness over a range that widens from the middle.
                     let mut o = par::to_vec(&src.data);
                     let (lo, hi) = (0.5 - 0.5 * e, 0.5 + 0.5 * e);
-                    let (by, rev) = (p.e("sortBy").min(2), p.e("sortOrder") == 1);
-                    let sort = |line: &mut [Px]| majestic_core::stylize::sort_line(line, lo, hi, by, 0, rev);
-                    let shape = p.e("sortShape").min(2);
-                    if shape == 0 && angle == 0.0 {
+                    let (by, rev) = (p.e("sortBy").min(7), p.e("sortOrder") == 1);
+                    let most = (num("sortLength", 0.0, 0.0, 10_000.0) * s).round() as usize;
+                    let sort = |line: &mut [Px]| {
+                        if by < 3 {
+                            majestic_core::stylize::sort_line(line, lo, hi, by, most, rev);
+                        } else {
+                            sort_channel(line, lo, hi, by, most, rev);
+                        }
+                    };
+                    let lines = Lines {
+                        shape: p.e("sortShape").min(2),
+                        angle,
+                        c: (cx, cy),
+                        inner: num("sortInner", 0.0, 0.0, 500.0) / 100.0 * w as f32,
+                        sweep: num("sortSweep", 360.0, 0.0, 360.0) / 360.0,
+                    };
+                    if lines.shape == 0 && angle == 0.0 {
                         par::rows(&mut o, w, |_, band| {
                             for row in band.chunks_exact_mut(w) {
                                 sort(row);
                             }
                         });
                     } else {
-                        sort_shaped(&mut o, w, h, shape, angle, (cx, cy), &sort);
+                        sort_shaped(&mut o, w, h, &lines, &sort);
                     }
                     o
                 }
-                15 => {
-                    // Paint: a Kuwahara filter whose strokes grow.
-                    let r = (e * amount / 4.0).round().max(1.0) as usize;
-                    let col: Vec<[f32; 3]> = par::map(w * h, |i| {
-                        let p = src.data[i];
-                        if p[3] > 1e-6 { [p[0] / p[3], p[1] / p[3], p[2] / p[3]] } else { [0.0; 3] }
-                    });
-                    let k = majestic_core::stylize::kuwahara(&col, w, h, r);
-                    par::map(w * h, |i| {
-                        let (c, p) = (k[i], src.data[i]);
-                        [c[0] * p[3], c[1] * p[3], c[2] * p[3], p[3]]
-                    })
-                }
                 1 => {
                     let sg = f64::from(e * amount / 2.0);
-                    gaussian_edges(&src, sg, sg * f64::from(hr), edge).data
+                    let passes = 3 - p.e("blurFilter").min(2);
+                    let mut soft = Image::from_pixels(w, h, &src.data);
+                    boxes(&mut soft, sg, sg * f64::from(hr), Past::Edge, passes);
+                    soft.data
                 }
                 4 => {
                     let mut o = par::to_vec(&src.data);
@@ -395,6 +476,22 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     let split = num("shakeSplit", 0.0, 0.0, 400.0) / 100.0;
                     let taps = if smear > 0.0 { ((shake[0].hypot(shake[1]) * smear / 2.0) as usize + 2).min(16) } else { 1 };
                     let extras = num("damageExtras", 50.0, 0.0, 100.0) / 100.0;
+                    let (wsn, wcs) = (fin(p.f("angle"), 0.0) + fin(p.f("waveDisplace"), 90.0) % 360.0 - 90.0).to_radians().sin_cos();
+                    let wave = [wcs as f32, wsn as f32];
+                    let vortex_rotate = e * (fin(p.f("vortexRotate"), 0.0) % 36000.0 / 360.0) as f32;
+                    let inner = num("puddleInner", 0.0, 0.0, 500.0) / 100.0 * wf;
+                    let outer = num("puddleOuter", 0.0, 0.0, 500.0) / 100.0 * wf;
+                    let ring = |r: f32| {
+                        let step = |x: f32| {
+                            let t = x.clamp(0.0, 1.0);
+                            t * t * (3.0 - 2.0 * t)
+                        };
+                        let soft = (0.1 * wf).max(1.0);
+                        let near = if inner > 0.0 { step((r - inner) / soft) } else { 1.0 };
+                        if outer > 0.0 { near * (1.0 - step((r - outer) / soft)) } else { near }
+                    };
+                    let zoom = num("shakeZoom", 0.0, 0.0, 100.0) / 100.0 * e * (unit(hash2(fr, 3, seed)) - 0.5) * 2.0;
+                    let tilt = (fin(p.f("shakeTilt"), 0.0) % 360.0) as f32 / 360.0 * e * (unit(hash2(fr, 4, seed)) - 0.5) * 2.0;
                     let wl = (amount * 1.5 / freq).max(4.0);
                     let phase = pr * rate;
                     let diag = ((w * w + h * h) as f32).sqrt();
@@ -429,18 +526,18 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                                 6 => {
                                     // Displaced along Angle, waving across it.
                                     let d = e * amount * 0.5 * sin_turns((y * acs - x * asn) / wl + phase);
-                                    [x + d * acs, y + d * asn]
+                                    [x + d * wave[0], y + d * wave[1]]
                                 }
                                 7 => {
                                     let r = (dx * dx + dy * dy).sqrt();
-                                    let turn = e * 0.6 * (amount / (60.0 * s)) * (1.0 - (r / (diag * 0.6)).min(1.0)).powi(2);
+                                    let turn = e * 0.6 * (amount / (60.0 * s)) * (1.0 - (r / (diag * 0.6)).min(1.0)).powi(2) + vortex_rotate;
                                     let (sn, cs) = (sin_turns(turn), sin_turns(turn + 0.25));
                                     [cx + dx * cs - dy * sn, cy + dx * sn + dy * cs]
                                 }
                                 8 => {
                                     let ry = dy / hr.max(0.01);
                                     let r = (dx * dx + ry * ry).sqrt().max(1e-3);
-                                    let k = e * amount * 0.3 * sin_turns(r / wl - phase * 2.0) / r;
+                                    let k = e * amount * 0.3 * sin_turns(r / wl - phase * 2.0) / r * ring(r);
                                     [x + dx * k, y + dy * k]
                                 }
                                 9 => {
@@ -453,6 +550,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                                     for k in 0..taps {
                                         let back = 1.0 - smear.min(2.0) * k as f32 / taps as f32;
                                         let (ox, oy) = (shake[0] * back, shake[1] * back);
+                                        // The camera also pushes in and out and tilts about Center.
+                                        let (x, y) = if zoom == 0.0 && tilt == 0.0 {
+                                            (x, y)
+                                        } else {
+                                            let (sn, cs) = (sin_turns(tilt * back), sin_turns(tilt * back + 0.25));
+                                            let near = 1.0 / (1.0 + zoom * back).max(0.05);
+                                            (cx + (dx * cs - dy * sn) * near, cy + (dx * sn + dy * cs) * near)
+                                        };
                                         let mut v = at(x + ox, y + oy);
                                         if split > 0.0 {
                                             let r = at(x + ox * (1.0 + split), y + oy * (1.0 + split));

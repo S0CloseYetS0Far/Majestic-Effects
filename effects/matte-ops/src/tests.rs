@@ -26,7 +26,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_MatteOps");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 10);
+    assert_eq!(flat_len(PARAMS), 16);
 }
 
 #[test]
@@ -61,4 +61,21 @@ fn the_matte_can_come_out_as_alpha() {
     let o = run(&square(), &[("output", &[2.0])]);
     assert_eq!(o.data[20 * 80 + 40], [1.0; 4]);
     assert_eq!(o.data[0], [0.0; 4]);
+}
+
+#[test]
+fn noise_shape_and_blur_shape() {
+    let rough: &[(&str, &[f64])] = &[("noise", &[6.0]), ("noiseSize", &[8.0]), ("softness", &[1.0])];
+    let base = run(&square(), rough);
+    for (id, v) in [("noiseOctaves", 1.0), ("noiseWide", 400.0), ("noiseShiftX", 13.0), ("noiseShiftY", 13.0)] {
+        let v = [v];
+        let mut set = rough.to_vec();
+        set.push((id, &v[..]));
+        assert_ne!(run(&square(), &set), base, "{id}");
+    }
+    let gauss = run(&square(), &[("postBlur", &[4.0])]);
+    for shape in [1.0, 2.0] {
+        let o = run(&square(), &[("postBlur", &[4.0]), ("blurShape", &[shape])]);
+        assert!(o != gauss && o.data[20 * 80 + 28][3] > 0.02 && o.data[20 * 80 + 28][3] < 0.6, "{shape}");
+    }
 }

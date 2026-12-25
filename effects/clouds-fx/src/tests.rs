@@ -29,8 +29,8 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_CloudsFX");
     assert_eq!(v["category"], "Majestic VFX");
-    // The original 28 values, then 19 newer controls.
-    assert_eq!(flat_len(PARAMS), 28 + 19);
+    // The original 28 values, then 19 newer controls, then a switch, a colour and two sliders.
+    assert_eq!(flat_len(PARAMS), 28 + 19 + 7);
 }
 
 #[test]
@@ -80,7 +80,10 @@ fn the_new_controls_work() {
         all.extend_from_slice(set);
         run(&blank(), &all, t)
     };
-    let each: [(f64, &str, f64); 16] = [
+    let each: [(f64, &str, f64); 19] = [
+        (0.0, "useColor5", 1.0),
+        (1.0, "swing", 30.0),
+        (1.0, "lens", 200.0),
         (0.0, "freqY", 3.0),
         (0.0, "rotate", 30.0),
         (0.0, "phase", 0.3),
@@ -126,6 +129,25 @@ fn hostile_values_do_not_panic() {
             for st in [0.0, 1.0, 2.0, 3.0] {
                 let small = Image { width: 9, height: 5, data: vec![[0.0; 4]; 45] };
                 run(&small, &[("style", &[st]), (d.id, &[v, v, v, v][..n])], 1.0);
+            }
+        }
+    }
+}
+
+/// At full detail the clouds are built row by row or (turned) octave by octave: a full turn
+/// takes the second way and gives the same picture.
+#[test]
+fn detailed_clouds_agree_and_take_any_size() {
+    let set: &[(&str, &[f64])] = &[("complexity", &[10.0]), ("size", &[120.0])];
+    let a = run(&blank(), set, 0.0);
+    let b = run(&blank(), &[set, &[("rotate", &[360.0][..])]].concat(), 0.0);
+    let worst = a.data.iter().zip(&b.data).map(|(a, b)| (a[0] - b[0]).abs()).fold(0.0f32, f32::max);
+    assert!(worst < 0.05, "{worst}");
+    for (w, h) in [(0, 0), (1, 1), (3, 2), (17, 9)] {
+        let img = Image { width: w, height: h, data: vec![[0.0; 4]; w * h] };
+        for st in [0.0, 1.0, 2.0, 3.0] {
+            for roll in [0.0, 25.0] {
+                run(&img, &[("style", &[st]), ("complexity", &[10.0]), ("rotate", &[roll])], 1.0);
             }
         }
     }

@@ -20,7 +20,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_PixelSort");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 6 + 11 + 4);
+    assert_eq!(flat_len(PARAMS), 6 + 12 + 4);
 }
 
 #[test]
@@ -114,4 +114,14 @@ fn range_restarts_soften_and_keys() {
             run(&img, &[("lines", &[lines as f64]), ("sortAngle", &[45.0]), ("center", &[1e30, f64::NAN])]);
         }
     }
+}
+
+#[test]
+fn vary_start_leaves_more_of_the_picture_alone() {
+    let card = noisy();
+    let changed = |v: f64| {
+        let out = run(&card, &[("lines", &[1.0]), ("lower", &[0.0]), ("upper", &[100.0]), ("vary", &[v])]);
+        card.data.iter().zip(&out.data).filter(|(a, b)| a != b).count()
+    };
+    assert!(changed(80.0) < changed(0.0));
 }

@@ -148,7 +148,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_FlowRetime");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 14);
+    assert_eq!(flat_len(PARAMS), 15);
     assert_eq!(v["api"], 2, "a layer parameter needs plug-in API 2");
     assert_eq!(v["params"][10]["type"], "layer");
 }
@@ -439,4 +439,21 @@ fn start_frame_duration_and_fit_modes() {
     let set: &[(&'static str, &[f64])] = &[("mode", &[3.0]), ("length", &[119.0])];
     assert_eq!(at(118.0 / 30.0, set).k, 59);
     assert_eq!(at(59.0 / 30.0, set).w, 0.5);
+}
+
+#[test]
+fn emphasize_edges_still_builds_the_in_between() {
+    let (mut a, mut b) = (Image::new(64, 48), Image::new(64, 48));
+    for y in 0..48 {
+        for x in 0..64 {
+            let v = |sx: usize| 0.5 + 0.4 * ((x + sx) as f32 * 0.3).sin() * (y as f32 * 0.25).cos();
+            a.data[y * 64 + x] = [v(0); 4];
+            b.data[y * 64 + x] = [v(2); 4];
+        }
+    }
+    let s = Settings::from_params(0, 3.0, 50.0, 1.0);
+    let plain = flow_between(&a, &b, 0.5, &s, 0.0).0;
+    let sharp = flow_between(&a, &b, 0.5, &s, 1.0).0;
+    assert_ne!(plain, sharp);
+    assert!(sharp.iter().flatten().all(|v| v.is_finite()));
 }

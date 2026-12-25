@@ -1,5 +1,7 @@
 //! Cost of one frame of a Majestic plug-in in EffectCraft's interpreter (see Cargo.toml).
 
+mod sweep;
+
 use std::time::Instant;
 use wasmi::{Config, Engine, Linker, Module, Store};
 
@@ -9,7 +11,10 @@ const FUEL_PER_PIXEL: u64 = 20_000;
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let path = args.first().ok_or("usage: bench <plugin.wasm> [W H] [id=v,…]…")?;
+    if args.first().is_some_and(|a| a == "--sweep") {
+        return args[1..].iter().try_for_each(|p| sweep::sweep(p));
+    }
+    let path = args.first().ok_or("usage: bench <plugin.wasm> [W H] [id=v,…]… | --sweep <plugin.wasm>…")?;
     let (mut w, mut h) = (1920usize, 1080usize);
     let mut rest = &args[1..];
     if rest.len() >= 2 && rest[0].parse::<usize>().is_ok() {

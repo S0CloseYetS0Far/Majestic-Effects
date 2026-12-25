@@ -49,7 +49,7 @@ def main():
         steps.insert(0, {'command': 'effect.plugins.load', 'params': {'folder': DIST}})
     names = []
     for f in files:
-        name = os.path.basename(f)[len('Majestic VFX - '):-len('.ecpreset')]
+        name = os.path.basename(f)[:-len('.ecpreset')].removeprefix('Majestic VFX - ')
         names.append(name)
         steps += [
             {'command': 'comp.new', 'params': {'name': name, 'width': 1920, 'height': 1080, 'frameRate': 30, 'duration': 10, 'background': '#000000'}},
@@ -62,8 +62,10 @@ def main():
     with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False, encoding='utf-8') as f:
         json.dump(steps, f)
         path = f.name
-    env = dict(os.environ)
     time_dir = tempfile.mkdtemp(prefix='majestic-time-')
+    # An empty settings folder, so that an installed (older) pack isn't used instead of dist.
+    config = tempfile.mkdtemp(prefix='majestic-presets-')
+    env = dict(os.environ, EFFECTCRAFT_CONFIG_DIR=config)
     if helper:
         env['EFFECTCRAFT_HELPER_PATH'] = HELPER
     else:
@@ -74,6 +76,7 @@ def main():
     finally:
         os.remove(path)
         shutil.rmtree(time_dir, ignore_errors=True)
+        shutil.rmtree(config, ignore_errors=True)
     errors = re.findall(r'"error":"[^"]*"', r.stdout) + ([r.stderr.strip()] if r.returncode else [])
     missing = [n for n in names if not os.path.exists(os.path.join(FRAMES, n + '.png'))]
     print(f'{len(names)} presets applied, {len(missing)} frames missing, {len(errors)} errors')

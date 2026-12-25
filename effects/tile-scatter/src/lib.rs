@@ -1,5 +1,9 @@
 //! # M_TileScatter
 //!
+//! *Tile Motion* **Scramble** jumbles the tiles where they are as they fade. *Tile Shape* other
+//! than Squares (hexagons, triangles, diamonds, stars) opens a growing hole in every shape
+//! instead, in the same *Order*, with *Shape Angle*, *Softness* and a coloured border.
+//!
 //! A transition that breaks the layer into a grid of square tiles which leave one after another:
 //! they shrink away, fade, fall off the bottom of the frame, flip edge-on like cards, or scatter
 //! outwards from a point.
@@ -56,13 +60,14 @@
 use majestic_core::fast;
 use majestic_core::noise::{hash2, hash32, unit};
 use majestic_core::params::{
-    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider,
+    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, point, popup, slider,
 };
 use majestic_core::sample::bilinear;
-use majestic_core::transition::{PROGRESS, progress};
+use majestic_core::transition::{PROGRESS, keep, progress, threshold};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS};
 
-pub const STYLES: &[&str] = &["Shrink", "Fade", "Fall", "Flip", "Scatter"];
+pub const STYLES: &[&str] = &["Shrink", "Fade", "Fall", "Flip", "Scatter", "Scramble"];
+pub const SHAPES: &[&str] = &["Squares", "Hexagons", "Triangles", "Diamonds", "Stars"];
 pub const ORDERS: &[&str] = &["Direction", "Random", "From Center", "To Center", "Spiral In", "Snake"];
 
 pub const PARAMS: &[ParamDef] = &[
@@ -80,7 +85,14 @@ pub const PARAMS: &[ParamDef] = &[
     slider("seed", "Seed", 1.0, 0.0, 100_000.0, 0.0, 1000.0, 0),
     popup("transition", "Transition", &["Tiles Leave", "Tiles Arrive"], 0),
     slider("tileHeight", "Tile Height %", 100.0, 5.0, 1000.0, 10.0, 400.0, 0),
-    slider("slow", "Slow In / Out %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("slow", "Slow In / Out %", 20.0, 0.0, 100.0, 0.0, 100.0, 0),
+    // 1.23.0: shapes other than squares open as growing holes.
+    popup("tileShape", "Tile Shape", SHAPES, 0),
+    angle("shapeAngle", "Shape Angle", 0.0),
+    slider("shapeSoftness", "Shape Softness %", 0.0, 0.0, 100.0, 0.0, 100.0, 1),
+    // Layer pixels.
+    slider("borderWidth", "Shape Border Width", 0.0, 0.0, 1000.0, 0.0, 50.0, 1),
+    color("borderColor", "Shape Border Color", [0.75, 0.0, 0.0, 1.0]),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -102,6 +114,7 @@ pub enum Style {
     Fall,
     Flip,
     Scatter,
+    Scramble,
 }
 
 /// A tile: its pixel rectangle, its own progress and three random numbers.
@@ -151,6 +164,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         2 => Style::Fall,
         3 => Style::Flip,
         4 => Style::Scatter,
+        5 => Style::Scramble,
         _ => Style::Shrink,
     };
 
@@ -187,6 +201,68 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let dur = fast::clamp((p.f("duration") / 100.0) as f32, 0.01, 1.0);
     let seed = p.f("seed") as u32;
 
+    // When the tile at column `i`, row `j` (centre `cx`, `cy`) starts, 0–1.
+    let key = |i: usize, j: usize, cols: usize, rows: usize, cx: f32, cy: f32, random: f32| {
+        let dist = || ((cx - c[0]).powi(2) + (cy - c[1]).powi(2)).sqrt() / r_max;
+        let k = match order {
+            4 => {
+                let ring = i.min(j).min(cols - 1 - i).min(rows - 1 - j) as f32;
+                let rings = cols.min(rows).div_ceil(2).max(1) as f32;
+                let a = ((cy - hf / 2.0).atan2(cx - wf / 2.0) / std::f32::consts::TAU).rem_euclid(1.0);
+                (ring + a) / rings
+            }
+            5 => {
+                let ii = if j % 2 == 1 { cols - 1 - i } else { i };
+                (j * cols + ii) as f32 / (cols * rows).max(1) as f32
+            }
+            1 => random,
+            2 => dist(),
+            3 => 1.0 - dist(),
+            _ => (cx * along[0] + cy * along[1] - u_min) * inv_extent,
+        };
+        fast::clamp(k + (random - k) * rnd, 0.0, 1.0)
+    };
+
+    let shape = p.e("tileShape").min(SHAPES.len() - 1);
+    if shape > 0 {
+        let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
+        let px = |v: f64, hi: f64| fin(v * frame.scale, 0.0).clamp(0.0, hi) as f32;
+        let lattice = Lattice::new(shape, fast::max(wf / cols as f32, 2.0), (fin(p.f("shapeAngle"), 0.0) % 360.0) as f32, c);
+        let soft = (fin(p.f("shapeSoftness"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
+        let border = px(p.f("borderWidth"), 4000.0) / lattice.size;
+        let paint = p.color("borderColor").map(|v| if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 });
+        // One pixel, as a part of a tile: the softest a hard edge gets.
+        let aa = 2.0 / lattice.size;
+        majestic_core::par::rows(frame.pixels, w, |y0, band| {
+            for (n, o) in band.iter_mut().enumerate() {
+                let (x, y) = ((n % w) as f32 + 0.5, (y0 + n / w) as f32 + 0.5);
+                let (r, centre, cell) = lattice.at(x, y);
+                let gx = (centre[0] / lattice.size).floor().clamp(0.0, (cols - 1) as f32) as usize;
+                let gy = (centre[1] / lattice.size).floor().clamp(0.0, (rows - 1) as f32) as usize;
+                let random = unit(hash2(cell[0] as u32, cell[1] as u32, seed));
+                let k = key(gx, gy, cols, rows, centre[0], centre[1], random);
+                let t = fast::clamp((prog - k * (1.0 - dur)) / dur, 0.0, 1.0);
+                if t <= 0.0 {
+                    continue;
+                }
+                let edge = fast::max(soft, aa);
+                let th = threshold(t, 0.5 * edge + border);
+                let d = r - th;
+                let kept = if t >= 1.0 { 0.0 } else { keep(d, edge) };
+                let a0 = o[3];
+                *o = o.map(|v| v * kept);
+                if border > 0.0 && t < 1.0 {
+                    let line = keep(0.5 * border - (d - 0.5 * border).abs(), edge) * fast::min(paint[3], 1.0) * a0;
+                    for c in 0..3 {
+                        o[c] += (paint[c] * a0 - o[c]) * line;
+                    }
+                    o[3] += (a0 - o[3]) * line;
+                }
+            }
+        });
+        return Ok(());
+    }
+
     let mut tiles = Vec::with_capacity(cols * rows);
     for j in 0..rows {
         for i in 0..cols {
@@ -201,24 +277,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 unit(hash32(hsh ^ 0xb529_7a4d)),
             ];
             let (cx, cy) = ((x0 + x1) as f32 * 0.5, (y0 + y1) as f32 * 0.5);
-            let dist = || ((cx - c[0]).powi(2) + (cy - c[1]).powi(2)).sqrt() / r_max;
-            let k = match order {
-                4 => {
-                    let ring = i.min(j).min(cols - 1 - i).min(rows - 1 - j) as f32;
-                    let rings = ((cols.min(rows) + 1) / 2).max(1) as f32;
-                    let a = ((cy - hf / 2.0).atan2(cx - wf / 2.0) / std::f32::consts::TAU).rem_euclid(1.0);
-                    (ring + a) / rings
-                }
-                5 => {
-                    let ii = if j % 2 == 1 { cols - 1 - i } else { i };
-                    (j * cols + ii) as f32 / (cols * rows).max(1) as f32
-                }
-                1 => rand[0],
-                2 => dist(),
-                3 => 1.0 - dist(),
-                _ => (cx * along[0] + cy * along[1] - u_min) * inv_extent,
-            };
-            let k = fast::clamp(k + (rand[0] - k) * rnd, 0.0, 1.0);
+            let k = key(i, j, cols, rows, cx, cy, rand[0]);
             let t = fast::clamp((prog - k * (1.0 - dur)) / dur, 0.0, 1.0);
             tiles.push(Tile {
                 x0,
@@ -232,9 +291,8 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     }
 
     let src = Image::from_pixels(w, h, frame.pixels);
-    // Moving tiles, the farthest along on top.
-    let mut moving: Vec<Tile> = tiles.iter().copied().filter(|t| t.t > 0.0 && t.t < 1.0).collect();
-    moving.sort_by(|a, b| a.t.total_cmp(&b.t));
+    // The farthest along on top (in place: many columns make many tiles).
+    tiles.sort_unstable_by(|a, b| a.t.total_cmp(&b.t).then((a.y0, a.x0).cmp(&(b.y0, b.x0))));
     let rot = p.f("rotation").to_radians();
     let rot = if rot.is_finite() {
         rot.clamp(-1e4, 1e4) as f32
@@ -255,11 +313,108 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 }
             }
         }
-        for tile in &moving {
+        for tile in tiles.iter().filter(|t| t.t > 0.0 && t.t < 1.0) {
             draw_tile(band, b0, w, h, &src, tile, style, rot, along, c, hf, frame_diag);
         }
     });
     Ok(())
+}
+
+/// A pattern of equal shapes, `size` px across, turned about `c`.
+struct Lattice {
+    shape: usize,
+    size: f32,
+    sin: f32,
+    cos: f32,
+    c: [f32; 2],
+    /// Stars: 1 / the value at the farthest point of a cell.
+    norm: f32,
+}
+
+impl Lattice {
+    fn new(shape: usize, size: f32, degrees: f32, c: [f32; 2]) -> Lattice {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let mut l = Lattice { shape, size, sin, cos, c, norm: 1.0 };
+        if shape == 4 {
+            // The cell's corners and edge middles: the last points a growing star reaches.
+            let far = (0..=16)
+                .flat_map(|i| {
+                    let t = i as f32 / 16.0 - 0.5;
+                    [[t, -0.5], [t, 0.5], [-0.5, t], [0.5, t]]
+                })
+                .map(|q| star(q[0], q[1]))
+                .fold(1e-3, fast::max);
+            l.norm = 1.0 / far;
+        }
+        l
+    }
+
+    /// For point (`x`, `y`): how far out in its shape it is (0 centre, 1 rim), the shape's
+    /// centre and its grid cell.
+    #[inline(always)]
+    fn at(&self, x: f32, y: f32) -> (f32, [f32; 2], [i32; 2]) {
+        let (dx, dy) = ((x - self.c[0]) / self.size, (y - self.c[1]) / self.size);
+        let (u, v) = (dx * self.cos + dy * self.sin, dy * self.cos - dx * self.sin);
+        let (r, mid, cell) = match self.shape {
+            // Hexagons: the nearer of two staggered grids of centres.
+            1 => {
+                let row = 3f32.sqrt();
+                let near = |ox: f32, oy: f32| {
+                    let (i, j) = ((u - ox).round(), ((v - oy) / row).round());
+                    let mid = [i + ox, j * row + oy];
+                    let (a, b) = (u - mid[0], v - mid[1]);
+                    (a * a + b * b, mid, [2 * i as i32 + i32::from(ox != 0.0), 2 * j as i32 + i32::from(oy != 0.0)])
+                };
+                let (a, b) = (near(0.0, 0.0), near(0.5, row / 2.0));
+                let best = if a.0 <= b.0 { a } else { b };
+                let (a, b) = ((u - best.1[0]).abs(), (v - best.1[1]).abs());
+                (2.0 * fast::max(a, 0.5 * a + 0.866_025 * b), best.1, best.2)
+            }
+            // Triangles: a skewed grid cut along its diagonals.
+            2 => {
+                let tall = 0.866_025;
+                let n = v / tall;
+                let m = u - 0.5 * n;
+                let (i, j) = (m.floor(), n.floor());
+                let (a, b) = (m - i, n - j);
+                let upper = a + b > 1.0;
+                let least = if upper { (a + b - 1.0).min(1.0 - a).min(1.0 - b) } else { (1.0 - a - b).min(a).min(b) };
+                let third = if upper { 2.0 / 3.0 } else { 1.0 / 3.0 };
+                let (mm, mn) = (i + third, j + third);
+                (1.0 - 3.0 * least, [mm + 0.5 * mn, mn * tall], [2 * i as i32 + i32::from(upper), j as i32])
+            }
+            // Diamonds: squares on the slant.
+            3 => {
+                let (m, n) = (u + v, u - v);
+                let (i, j) = (m.floor(), n.floor());
+                let r = 2.0 * fast::max((m - i - 0.5).abs(), (n - j - 0.5).abs());
+                let (mm, mn) = (i + 0.5, j + 0.5);
+                (r, [(mm + mn) / 2.0, (mm - mn) / 2.0], [i as i32, j as i32])
+            }
+            _ => {
+                let (i, j) = (u.floor(), v.floor());
+                let mid = [i + 0.5, j + 0.5];
+                (star(u - mid[0], v - mid[1]) * self.norm, mid, [i as i32, j as i32])
+            }
+        };
+        let back = [
+            self.c[0] + (mid[0] * self.cos - mid[1] * self.sin) * self.size,
+            self.c[1] + (mid[0] * self.sin + mid[1] * self.cos) * self.size,
+        ];
+        (fast::clamp(r, 0.0, 1.0), back, cell)
+    }
+}
+
+/// A five-pointed star's "radius" of offset (`x`, `y`): 1 on the unit star (valleys at half).
+#[inline(always)]
+fn star(x: f32, y: f32) -> f32 {
+    let r = (x * x + y * y).sqrt();
+    let phi = fast::atan2_turns(x, -y) * 5.0;
+    let f = phi - phi.floor();
+    let theta = fast::min(f, 1.0 - f) / 5.0;
+    let (cos, sin) = (fast::sin_turns(theta + 0.25), fast::sin_turns(theta));
+    // The edge from the tip (1, 0) to the valley ½·(cos 36°, sin 36°).
+    r * (cos + sin * (1.0 - 0.5 * 0.809_017) / (0.5 * 0.587_785))
 }
 
 /// Draw one moving tile (see the crate documentation, steps 3 and 4).
@@ -318,6 +473,11 @@ fn draw_tile(
                 * (1.0 + 0.5 * tile.rand[2]);
             off = [dir[0] * dist, dir[1] * dist];
             theta = turn * t;
+        }
+        Style::Scramble => {
+            // Tiles jumble up where they are and fade.
+            off = [(tile.rand[1] - 0.5) * 4.0 * tw * e, (tile.rand[2] - 0.5) * 4.0 * th * e];
+            alpha = 1.0 - e;
         }
     }
     if alpha <= 0.0 || s <= 1e-4 || squash <= 1e-4 {

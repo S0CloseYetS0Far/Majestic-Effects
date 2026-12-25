@@ -154,15 +154,24 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     let weights: Vec<f32> = weights.iter().map(|v| v / total.max(1e-6)).collect();
     // With one axis left empty and the other wrapped, the border must not repeat.
     let cut = [edges == 0 && edges_y != 0, edges_y == 0 && edges != 0];
+    // Output point to read point, per pose, as origin and steps: no sines per pixel.
+    let maps: Vec<[[f64; 2]; 3]> = poses
+        .iter()
+        .map(|pose| {
+            let at = |p: [f64; 2]| {
+                let q = pose.invert(p);
+                if blur_only { now.apply(q) } else { q }
+            };
+            let (o, x, y) = (at([0.0, 0.0]), at([1.0, 0.0]), at([0.0, 1.0]));
+            [o, [x[0] - o[0], x[1] - o[1]], [y[0] - o[0], y[1] - o[1]]]
+        })
+        .collect();
     par::rows(frame.pixels, w, |y0, band| {
         for (i, o) in band.iter_mut().enumerate() {
             let pt = [(i % w) as f64 + 0.5, (y0 + i / w) as f64 + 0.5];
             let mut acc = [0.0f32; 4];
-            for (pose, weight) in poses.iter().zip(&weights) {
-                let mut q = pose.invert(pt);
-                if blur_only {
-                    q = now.apply(q);
-                }
+            for ([at, dx, dy], weight) in maps.iter().zip(&weights) {
+                let mut q = [at[0] + pt[0] * dx[0] + pt[1] * dy[0], at[1] + pt[0] * dx[1] + pt[1] * dy[1]];
                 if (cut[0] && !(0.0..=size[0]).contains(&q[0])) || (cut[1] && !(0.0..=size[1]).contains(&q[1])) {
                     continue;
                 }

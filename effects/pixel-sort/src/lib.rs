@@ -49,6 +49,8 @@ const OWN: &[ParamDef] = &[
     slider("restarts", "Restarts", 0.0, 0.0, 1000.0, 0.0, 100.0, 0),
     slider("seed", "Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
     slider("soften", "Soften Ends", 0.0, 0.0, 1000.0, 0.0, 100.0, 1),
+    // Radial / Circular: each ray starts at its own radius, each ring at its own angle.
+    slider("vary", "Vary Start %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + FILTER.len() }>(&[OWN, FILTER]);
 
@@ -267,12 +269,19 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         };
         // Rays and rings about a pixel apart (rays: at half the farthest radius).
         let reach = far.min((w + h) as f32 * 2.0);
+        let vary = (fin(p.f("vary"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
+        let seed = sort.seed;
+        let own = move |l: usize| unit(hash2(l as u32, 0x5eed, seed)) * vary;
         if shape == 1 {
             let count = ((reach * std::f32::consts::PI) as usize).clamp(8, 40_000);
-            along(frame.pixels, w, count, sort, |x, y| polar(x, y).map(|(t, r)| ((t * count as f32) as usize, r)));
+            along(frame.pixels, w, count, sort, |x, y| {
+                let (t, r) = polar(x, y)?;
+                let l = (t * count as f32) as usize;
+                (vary <= 0.0 || r >= inner + own(l) * far).then_some((l, r))
+            });
         } else {
             let count = (far.ceil() as usize + 1).min(w * h + 200_000);
-            along(frame.pixels, w, count, sort, |x, y| polar(x, y).map(|(t, r)| (r as usize, t)));
+            along(frame.pixels, w, count, sort, |x, y| polar(x, y).map(|(t, r)| (r as usize, if vary > 0.0 { (t - own(r as usize)).rem_euclid(1.0) } else { t })));
         }
     }
     if mix < 1.0 {

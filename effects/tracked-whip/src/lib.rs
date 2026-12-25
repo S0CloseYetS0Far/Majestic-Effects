@@ -42,7 +42,7 @@ pub const PARAMS: &[ParamDef] = &[
     slider("distance", "Distance %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
     slider("blur", "Blur %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
     popup("easing", "Easing", &["Whip", "Accelerate", "Linear", "Bounce", "Snap"], 3),
-    slider("rgbSplit", "RGB Split %", 15.0, 0.0, 100.0, 0.0, 50.0, 0),
+    slider("rgbSplit", "RGB Split %", 0.0, 0.0, 100.0, 0.0, 50.0, 0),
     popup("transition", "Transition", &["Whip Off", "Whip On"], 0),
     slider("slowIn", "Slow In %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("slowOut", "Slow Out %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
@@ -53,6 +53,11 @@ pub const PARAMS: &[ParamDef] = &[
     angle("rotate", "Rotate", 0.0),
     slider("scale", "Scale % (at the end)", 100.0, 10.0, 1000.0, 25.0, 400.0, 0),
     angle("angleOffset", "Angle Offset", 0.0),
+    // 1.23.0
+    slider("redBlur", "Red Blur %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("greenBlur", "Green Blur %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("blueBlur", "Blue Blur %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("offsetDarks", "Offset Darks %", 0.0, -800.0, 200.0, -100.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -115,6 +120,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         return Ok(());
     }
     let v = dominant_motion(&a, &b, w, h);
+    drop((a, b));
     let speed = (v[0] * v[0] + v[1] * v[1]).sqrt() / k as f32;
     // Screen angle, clockwise from up (Majestic VFX directions); no motion: a right whip.
     let dir = if speed > 0.05 { f64::from(v[0].atan2(-v[1])).to_degrees() } else { 90.0 };
@@ -146,9 +152,13 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             ("progress", &[pr]),
             ("direction", &[dir]),
             ("distance", &[dist]),
+            ("redBlur", &[fin(p.f("redBlur"), 100.0)]),
+            ("greenBlur", &[fin(p.f("greenBlur"), 100.0)]),
+            ("blueBlur", &[fin(p.f("blueBlur"), 100.0)]),
+            ("offsetDarks", &[fin(p.f("offsetDarks"), 0.0)]),
             ("blur", &[fin(p.f("blur"), 100.0)]),
             ("easing", &[p.e("easing").min(4) as f64]),
-            ("rgbSplit", &[fin(p.f("rgbSplit"), 15.0)]),
+            ("rgbSplit", &[fin(p.f("rgbSplit"), 0.0)]),
         ],
     );
     majestic_swish_pan::render(frame, &Params::new(sp, &flat), time)
@@ -196,7 +206,7 @@ mod tests {
         validate(&DEF).unwrap();
         let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
         assert_eq!(v["name"], "M_TrackedWhip");
-        assert_eq!(flat_len(PARAMS), 19);
+        assert_eq!(flat_len(PARAMS), 23);
     }
 
     #[test]
@@ -235,6 +245,10 @@ mod tests {
             ("rotate", 30.0),
             ("scale", 200.0),
             ("angleOffset", 90.0),
+            ("rgbSplit", 30.0),
+            ("redBlur", 0.0),
+            ("greenBlur", 0.0),
+            ("blueBlur", 0.0),
         ] {
             assert!(go(&[(id, &[v])]) != base, "{id}");
         }

@@ -26,7 +26,7 @@ const OWN: &[ParamDef] = &[
     point("position", "Position", [0.3, 0.5]),
     angle("angle", "Angle", 90.0),
     slider("size", "Size", 220.0, 5.0, 5000.0, 20.0, 800.0, 1),
-    slider("prongs", "Prongs", 4.0, 0.0, 12.0, 0.0, 8.0, 0),
+    slider("prongs", "Prongs", 6.0, 0.0, 12.0, 0.0, 8.0, 0),
     slider("every", "Flash Every (frames)", 2.0, 1.0, 24.0, 1.0, 8.0, 0),
     slider("intensity", "Intensity %", 150.0, 0.0, 1000.0, 0.0, 400.0, 0),
     color("flame", "Flame Color", [1.0, 0.55, 0.12, 1.0]),
@@ -38,12 +38,12 @@ const OWN: &[ParamDef] = &[
     slider("mainLength", "Main Length %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
     slider("mainWidth", "Main Width %", 100.0, 1.0, 1000.0, 10.0, 300.0, 0),
     slider("mainBright", "Main Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
-    slider("mainPuff", "Main Puff %", 0.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("mainPuff", "Main Puff %", 80.0, 0.0, 400.0, 0.0, 200.0, 0),
     slider("sideAngle", "Side Angle %", 100.0, 0.0, 250.0, 0.0, 200.0, 0),
     slider("sideLength", "Side Length %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
     slider("sideWidth", "Side Width %", 100.0, 1.0, 1000.0, 10.0, 300.0, 0),
     slider("sideBright", "Side Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
-    slider("sidePuff", "Side Puff %", 0.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("sidePuff", "Side Puff %", 70.0, 0.0, 400.0, 0.0, 200.0, 0),
     slider("detail", "Puff Detail", 3.0, 1.0, 6.0, 1.0, 6.0, 1),
     color("glowColor", "Glow Color", [1.0, 1.0, 1.0, 1.0]),
     slider("glow", "Glow %", 100.0, 0.0, 2000.0, 0.0, 400.0, 0),
@@ -52,6 +52,12 @@ const OWN: &[ParamDef] = &[
     slider("fade", "Flash Fade %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("startTime", "Start Time (s)", 0.0, 0.0, 100_000.0, 0.0, 60.0, 2),
     slider("duration", "Stop After (s, 0 = never)", 0.0, 0.0, 100_000.0, 0.0, 60.0, 2),
+    // Percent of Size.
+    slider("blur", "Blur %", 0.0, 0.0, 100.0, 0.0, 20.0, 1),
+    color("midColor", "Mid Color", [1.0, 0.792, 0.6, 1.0]),
+    slider("midAmount", "Mid Color Amount %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("midDensity", "Mid Density %", 40.0, 1.0, 99.0, 1.0, 99.0, 0),
+    popup("shapes", "Flash Shape", &["New Each Shot", "Always The Same"], 0),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + LIGHT.len() + 1 }>(&[OWN, &[BLEND], LIGHT]);
 
@@ -120,6 +126,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     }
     let size = fin(p.f("size"), 220.0).max(5.0) as f32 * s;
     let shot = slot - into;
+    let look = if p.e("shapes") == 1 { 0 } else { shot };
     let pct = |id: &str| (p.f(id) / 100.0) as f32;
     let pos = p.point("position", [w as f64, h as f64]);
     let (cx, cy) = (pos[0] as f32, pos[1] as f32);
@@ -127,7 +134,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let flame = p.color("flame");
     let seed = fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32;
     let angle = fin(p.f("angle"), 90.0) as f32;
-    let mut pr = prongs(angle, size, fin(p.f("prongs"), 4.0).clamp(0.0, 12.0) as u32, shot as u32, seed, pct("sideAngle"));
+    let mut pr = prongs(angle, size, fin(p.f("prongs"), 4.0).clamp(0.0, 12.0) as u32, look as u32, seed, pct("sideAngle"));
     // Elevation tips the gun towards the camera: everything along the barrel is foreshortened.
     let tilt = (p.f("elevation").to_radians().cos()) as f32;
     let barrel = [angle.to_radians().sin(), -angle.to_radians().cos()];
@@ -152,7 +159,17 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (core, glow_color) = (p.color("coreColor"), p.color("glowColor"));
     let glow = pct("glow");
     let spread = 1.0 / (pct("glowWidth") * pct("glowWidth"));
-    let plain = gains == [1.0; 2] && puffs == [0.0; 2] && glow == 1.0 && spread == 1.0 && core == [1.0; 4] && glow_color == [1.0; 4];
+    let blur = (p.f("blur") / 100.0) as f32 * size;
+    if blur > 0.0 {
+        for q in &mut pr {
+            q.width = q.width.hypot(blur);
+        }
+    }
+    // The hot core, wider and fainter when blurred.
+    let core_fall = 60.0 / (1.0 + 120.0 * (blur / size) * (blur / size));
+    let mid = p.color("midColor");
+    let (mid_amount, mid_at) = (pct("midAmount"), pct("midDensity").clamp(0.01, 0.99));
+    let plain = gains == [1.0; 2] && puffs == [0.0; 2] && glow == 1.0 && spread == 1.0 && core == [1.0; 4] && glow_color == [1.0; 4] && blur == 0.0 && mid_amount == 0.0;
     let longest = pr.iter().fold(size, |m, q| m.max(q.len + q.width * 3.0));
     let reach = (size * 1.4 * pct("glowWidth").max(1.0)).max(longest);
     let (x0, x1) = ((cx - reach).floor().max(0.0) as usize, ((cx + reach).ceil().max(0.0) as usize).min(w));
@@ -192,11 +209,11 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 }
                 continue;
             }
-            let mut v = (-r2 * 60.0).exp() * 1.5;
+            let mut v = (-r2 * core_fall).exp() * 1.5 * (core_fall / 60.0);
             let halo = (-r2 * 3.0 * spread).exp() * 0.25 * glow;
             // Ragged, billowing flames: one noise value shared by the streaks.
             let lumps = if puffs != [0.0; 2] {
-                noise.fbm(dx / size * 9.0, dy / size * 9.0, (shot % 997) as f32 * 1.7, detail, 0.6)
+                noise.fbm(dx / size * 9.0, dy / size * 9.0, (look % 997) as f32 * 1.7, detail, 0.6)
             } else {
                 0.0
             };
@@ -221,7 +238,10 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let hot = (v - 1.0).clamp(0.0, 1.0);
             // The glow's share can be tinted on its own.
             let share = (flame_v / v).min(1.0);
-            let col = [0, 1, 2].map(|c| (flame[c] + (core[c] - flame[c]) * hot) * (share + (1.0 - share) * glow_color[c]) * v.min(3.0));
+            // Mid Color where the flame is about Mid Density thick.
+            let between = if mid_amount > 0.0 { mid_amount * (1.0 - (v - mid_at).abs() / mid_at.max(1.0 - mid_at)).max(0.0) } else { 0.0 };
+            let body = [0, 1, 2].map(|c| flame[c] + (mid[c] - flame[c]) * between);
+            let col = [0, 1, 2].map(|c| (body[c] + (core[c] - body[c]) * hot) * (share + (1.0 - share) * glow_color[c]) * v.min(3.0));
             if let Some(px) = row.get_mut(x) {
                 for c in 0..3 {
                     px[c] += col[c];

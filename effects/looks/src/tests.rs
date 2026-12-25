@@ -60,7 +60,7 @@ fn manifest_is_what_effectcraft_accepts() {
             assert!(PARAMS.iter().any(|p| p.id == format!("{t}{s}")), "{t}{s}");
         }
     }
-    assert_eq!(TOOLS.len(), 22);
+    assert_eq!(TOOLS.len(), 23);
 }
 
 #[test]
@@ -459,4 +459,17 @@ fn skin_soften_smooths_skin_not_the_rest() {
     };
     assert!(var(&got, 5) < var(&img, 5) * 0.5, "skin smoothed");
     assert!((var(&got, 25) - var(&img, 25)).abs() < var(&img, 25) * 0.1, "blue kept");
+}
+
+#[test]
+fn tint_tool_and_halation_color_spread() {
+    let img = flat(4, 4, [0.0, 0.5, 1.0]);
+    assert!(max_diff(&run(&img, &[("tintOn", ON)]), &img) < 1e-5, "neutral");
+    let o = px(&run(&img, &[("tintOn", ON), ("tintDarks", &[0.2, 0.0, 0.0, 1.0]), ("tintSat", &[0.0])]), 0, 0);
+    assert!(o[0] > o[1] && (o[1] - o[2]).abs() < 1e-5, "{o:?}");
+    let card = test_card(true);
+    let hal: &[(&str, &[f64])] = &[("halOn", ON), ("halSize", &[4.0]), ("halThreshold", &[30.0])];
+    let mut spread = hal.to_vec();
+    spread.push(("halColorSpread", &[200.0]));
+    assert_ne!(run(&card, hal), run(&card, &spread));
 }

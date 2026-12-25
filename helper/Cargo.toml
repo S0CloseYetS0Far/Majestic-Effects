@@ -7,7 +7,7 @@
 [package]
 name = "majestic-helper"
 description = "Majestic VFX effects for EffectCraft as a native, multi-threaded external effect helper"
-version = "1.22.0"
+version = "1.23.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false

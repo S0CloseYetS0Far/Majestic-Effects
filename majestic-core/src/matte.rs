@@ -86,11 +86,10 @@ pub fn colour(src: &[Px], blurred: Option<&Image>, i: usize) -> [f32; 3] {
     if p[3] > 0.05 {
         return [p[0] / p[3], p[1] / p[3], p[2] / p[3]];
     }
-    if let Some(b) = blurred.and_then(|b| b.data.get(i)) {
-        if b[3] > 1e-4 {
+    if let Some(b) = blurred.and_then(|b| b.data.get(i))
+        && b[3] > 1e-4 {
             return [b[0] / b[3], b[1] / b[3], b[2] / b[3]];
         }
-    }
     if p[3] > 1e-6 { [p[0] / p[3], p[1] / p[3], p[2] / p[3]] } else { [0.0; 3] }
 }
 

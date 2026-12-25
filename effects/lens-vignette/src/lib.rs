@@ -56,7 +56,7 @@
 use majestic_core::color::unpremultiply;
 use majestic_core::fast;
 use majestic_core::params::{
-    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, point, popup, slider,
+    AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, point, popup, slider,
 };
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, pyramid};
 
@@ -75,7 +75,10 @@ pub const PARAMS: &[ParamDef] = &[
     slider("squareness", "Squareness %", 0.0, 0.0, 100.0, 0.0, 100.0, 1),
     slider("edgeBlur", "Edge Blur", 0.0, 0.0, 500.0, 0.0, 40.0, 1),
     slider("sourceBright", "Source Brightness %", 100.0, 0.0, 1000.0, 0.0, 200.0, 0),
-    popup("combine", "Combine", &["Composite", "Vignette Only", "Vignette Only Inverted", "Add", "Screen", "Multiply"], 0),
+    popup("combine", "Combine", &["Composite", "Vignette Only", "Vignette Only Inverted", "Add", "Screen", "Multiply", "Subtract Inverted"], 0),
+    checkbox("blurInside", "Blur Inside", false),
+    // 100 = an S-shaped edge, 0 = a straight ramp.
+    slider("smoothCurve", "Smooth Curve %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -174,6 +177,8 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let blur = num("edgeBlur", 0.0, 0.0, 500.0) * scale;
     let bright = num("sourceBright", 100.0, 0.0, 1000.0) / 100.0;
     let combine = p.e("combine");
+    let inside = p.b("blurInside");
+    let smooth = num("smoothCurve", 100.0, 0.0, 100.0) / 100.0;
     let idle = amount == 0.0 && blur <= 0.05 && bright == 1.0 && combine == 0;
     if idle || w == 0 || h == 0 {
         return Ok(());
@@ -191,7 +196,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     );
     let tint = p.color("color");
     let (inv_x, inv_y) = ((1.0 / sx) as f32, (1.0 / sy) as f32);
-    if sw != 1.0 || sh != 1.0 || turn % 360.0 != 0.0 || square != 0.0 || blur > 0.05 || bright != 1.0 || combine != 0 {
+    if sw != 1.0 || sh != 1.0 || turn % 360.0 != 0.0 || square != 0.0 || blur > 0.05 || bright != 1.0 || combine != 0 || smooth != 1.0 {
         let (sn, cs) = turn.to_radians().sin_cos();
         let soft = (blur > 0.05).then(|| blurred(frame.pixels, w, h, blur));
         let (ix, iy) = (inv_x / sw, inv_y / sh);
@@ -204,11 +209,17 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 // The rectangle through the same corners.
                 e += (x.abs().max(y.abs()) * std::f32::consts::SQRT_2 - e) * square;
             }
-            let v = curve.at(e);
+            let mut v = curve.at(e);
+            if smooth != 1.0
+                && let Falloff::Smooth { lo, hi } = curve
+            {
+                let ramp = fast::clamp((e - lo) / (hi - lo), 0.0, 1.0);
+                v = ramp + (v - ramp) * smooth;
+            }
             let mut q = *o;
             if let Some(b) = soft.as_ref().and_then(|b| b.data.get(i)) {
                 for k in 0..4 {
-                    q[k] += (b[k] - q[k]) * v;
+                    q[k] += (b[k] - q[k]) * if inside { 1.0 - v } else { v };
                 }
             }
             let a = q[3];
@@ -224,6 +235,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 3 => s[k] + tint[k] * t,
                 4 => s[k] + tint[k] * t * (1.0 - s[k]).max(0.0),
                 5 => s[k] * (1.0 - t * (1.0 - tint[k])),
+                6 => (s[k] - t).max(0.0),
                 _ if amount > 0.0 => s[k] + (tint[k] - s[k]) * t,
                 _ => s[k] * (1.0 + t),
             });

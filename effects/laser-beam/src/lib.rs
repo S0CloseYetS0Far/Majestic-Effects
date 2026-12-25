@@ -9,7 +9,8 @@
 //! dim the ends. *Breakup* breaks it into drifting pulses; *Atmosphere* adds hazy light around
 //! it, as if fired through dust. *Shift* moves the whole path, *Core Softness* goes from a
 //! hard-edged core to a hazy one, *Perspective* widens the bolt towards *Stop* (or, negative,
-//! towards *Start*), and *Travel Speed* (% of the path per second) fires it along by itself.
+//! towards *Start*), and *Travel Speed* (% of the path per second) fires it along by itself, or
+//! *Fire At* and *Flight Seconds* time a single shot.
 //! *Combine*: Screen or Add over the layer, or the beam alone.
 //!
 //! Only the pixels within the glow's reach of the bolt are visited.
@@ -35,17 +36,17 @@ const OWN: &[ParamDef] = &[
     point("start", "Start", [0.15, 0.8]),
     point("stop", "Stop", [0.85, 0.2]),
     slider("position", "Position %", 50.0, -200.0, 300.0, -50.0, 150.0, 1),
-    slider("length", "Length %", 40.0, 0.0, 200.0, 0.0, 100.0, 1),
+    slider("length", "Length %", 50.0, 0.0, 200.0, 0.0, 100.0, 1),
     slider("width", "Width", 14.0, 0.1, 1000.0, 1.0, 60.0, 1),
     slider("glow", "Glow ×", 4.0, 1.0, 50.0, 1.0, 12.0, 1),
-    color("core", "Core Color", [1.0, 1.0, 0.85, 1.0]),
-    color("edge", "Edge Color", [1.0, 0.15, 0.05, 1.0]),
+    color("core", "Core Color", [1.0, 1.0, 0.2, 1.0]),
+    color("edge", "Edge Color", [1.0, 0.0, 0.0, 1.0]),
     slider("balance", "Color Balance %", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("brightness", "Brightness %", 160.0, 0.0, 1000.0, 0.0, 300.0, 0),
     popup("shape", "Shape", SHAPES, 2),
     slider("fadeFront", "Fade Front %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
-    slider("fadeBack", "Fade Back %", 30.0, 0.0, 100.0, 0.0, 100.0, 0),
-    slider("breakup", "Breakup %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("fadeBack", "Fade Back %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("breakup", "Breakup %", 5.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("atmosphere", "Atmosphere %", 0.0, 0.0, 200.0, 0.0, 100.0, 0),
     slider("speed", "Noise Speed", 1.0, 0.0, 50.0, 0.0, 5.0, 2),
     slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
@@ -57,6 +58,13 @@ const MORE: &[ParamDef] = &[
     slider("softness", "Core Softness %", 100.0, 5.0, 400.0, 20.0, 200.0, 0),
     slider("perspective", "Perspective %", 0.0, -100.0, 100.0, -100.0, 100.0, 0),
     slider("travel", "Travel Speed %", 0.0, -2000.0, 2000.0, -200.0, 200.0, 1),
+    // A timed shot, and the look of the beam's haze.
+    slider("startTime", "Fire At (s)", 0.0, -100_000.0, 100_000.0, 0.0, 60.0, 2),
+    slider("duration", "Flight Seconds", 0.0, 0.0, 500.0, 0.0, 30.0, 2),
+    slider("hazeFreq", "Atmosphere Frequency %", 100.0, 5.0, 1000.0, 10.0, 400.0, 0),
+    slider("hazeDetail", "Atmosphere Detail %", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("hazeSpeed", "Atmosphere Speed %", 100.0, -2000.0, 2000.0, 0.0, 400.0, 0),
+    slider("hazeSeed", "Atmosphere Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
 ];
 // The shared light controls without their atmosphere: the beam has its own (same ids).
 const LIGHT_A: &[ParamDef] = LIGHT.split_at(4).0;
@@ -126,6 +134,16 @@ fn draw(frame: &mut Frame, p: &Params, time: f64, atmosphere: f64) -> Result<(),
         let lap = f64::from(1.0 + len);
         pos = ((f64::from(pos + len / 2.0) + fin(time, 0.0) * travel).rem_euclid(lap)) as f32 - len / 2.0;
     }
+    // A timed shot: from Fire At the bolt crosses the whole path in Flight Seconds (Position
+    // is then worked out, and before and after there is nothing).
+    let flight = fin(p.f("duration"), 0.0).clamp(0.0, 500.0);
+    if flight > 0.0 {
+        let done = (fin(time, 0.0) - fin(p.f("startTime"), 0.0)) / flight;
+        if !(0.0..=1.0).contains(&done) {
+            return Ok(());
+        }
+        pos = (done as f32) * (1.0 + len) - len / 2.0;
+    }
     let (t0, t1) = ((pos - len / 2.0).max(0.0), (pos + len / 2.0).min(1.0));
     if !(t1 > t0) {
         return Ok(());
@@ -153,6 +171,10 @@ fn draw(frame: &mut Frame, p: &Params, time: f64, atmosphere: f64) -> Result<(),
     let z = (fin(time, 0.0) * fin(p.f("speed"), 1.0)) as f32;
     let noise = Gradient::new(fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32);
     let soft = pct("softness", 100.0, 400.0).max(0.05);
+    let haze_cell = (width * 12.0).max(1.0) / pct("hazeFreq", 100.0, 1000.0).max(0.05);
+    let haze_octaves = 1.0 + 4.0 * pct("hazeDetail", 50.0, 100.0);
+    let haze_z = z * 0.2 * (fin(p.f("hazeSpeed"), 100.0).clamp(-2000.0, 2000.0) / 100.0) as f32;
+    let haze = Gradient::new((fin(p.f("seed"), 0.0) + fin(p.f("hazeSeed"), 0.0)).clamp(0.0, 2e9) as u32);
     let persp = (fin(p.f("perspective"), 0.0).clamp(-100.0, 100.0) / 100.0) as f32 * 0.9;
     // How far the light reaches from the bolt's line.
     let reach = width * glow * (5.0 + atmos * 4.0) * (1.0 + persp.abs()) * soft.max(1.0);
@@ -202,7 +224,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64, atmosphere: f64) -> Result<(),
             let g = d / (wid * glow);
             let mut k_edge = (-g * 2.0).exp() * edge_k;
             if atmos > 0.0 && d < reach {
-                let n = noise.fbm((qx + p0x) / (width * 12.0).max(1.0), (qy + p0y) / (width * 12.0).max(1.0), z * 0.2, 3.0, 0.5);
+                let n = haze.fbm((qx + p0x) / haze_cell, (qy + p0y) / haze_cell, haze_z, haze_octaves, 0.5);
                 k_edge += atmos * 0.35 * (-g * 0.5).exp() * fast::clamp(0.5 + n * 1.5, 0.0, 1.0);
             }
             let k = fade * bright;
@@ -230,7 +252,8 @@ mod tests {
 
     fn run(set: &[(&str, &[f64])]) -> Image {
         let mut img = Image::new(200, 40);
-        let mut set = set.to_vec();
+        // The tests place the bolt themselves, at 40 % of the path.
+        let mut set = [&[("length", &[40.0][..])], set].concat();
         set.push(("start", &[0.0, 20.0]));
         set.push(("stop", &[200.0, 20.0]));
         let flat = with(PARAMS, [200.0, 40.0], &set);
@@ -280,6 +303,19 @@ mod tests {
         // Travel moves it along by itself (the test renders at 0.3 s).
         let fired = run(&[("fadeBack", &[0.0]), ("travel", &[100.0])]);
         assert!(at(&fired, 170, 20) > 0.5, "{}", at(&fired, 170, 20));
+    }
+
+    #[test]
+    fn timed_shots_and_haze_controls() {
+        // Rendered at 0.3 s: not yet fired, then on its way.
+        assert!(run(&[("duration", &[1.0]), ("startTime", &[5.0])]).data.iter().all(|p| p[3] == 0.0));
+        let early = run(&[("duration", &[3.0])]);
+        let later = run(&[("duration", &[0.4])]);
+        assert!(at(&early, 20, 20) > at(&later, 20, 20) && at(&later, 160, 20) > at(&early, 160, 20));
+        let hazy: &[(&str, &[f64])] = &[("atmosphere", &[100.0])];
+        for (id, v) in [("hazeFreq", 600.0), ("hazeDetail", 100.0), ("hazeSpeed", 1000.0), ("hazeSeed", 9.0)] {
+            assert_ne!(run(&[hazy, &[(id, &[v])]].concat()), run(hazy), "{id}");
+        }
     }
 
     #[test]

@@ -66,6 +66,17 @@ const OWN: &[ParamDef] = &[
     // Percent of the frame width.
     slider("glowWidth", "Glow Width %", 10.0, 0.0, 100.0, 0.0, 40.0, 1),
     slider("glowThreshold", "Glow Threshold %", 40.0, 0.0, 400.0, 0.0, 100.0, 0),
+    // The blobs of each of the three colours, on their own.
+    slider("size1", "Color 1 Blob Size %", 100.0, 1.0, 1000.0, 10.0, 300.0, 0),
+    slider("bright1", "Color 1 Blob Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("speed1", "Color 1 Blob Speed %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("size2", "Color 2 Blob Size %", 100.0, 1.0, 1000.0, 10.0, 300.0, 0),
+    slider("bright2", "Color 2 Blob Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("speed2", "Color 2 Blob Speed %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("size3", "Color 3 Blob Size %", 100.0, 1.0, 1000.0, 10.0, 300.0, 0),
+    slider("bright3", "Color 3 Blob Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("speed3", "Color 3 Blob Speed %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("noiseHeight", "Noise Height %", 100.0, 1.0, 1000.0, 10.0, 400.0, 0),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + LIGHT.len() }>(&[OWN, LIGHT]);
 
@@ -112,7 +123,9 @@ pub fn blobs(p: &Params, w: f32, h: f32, t: f32) -> Vec<Blob> {
         .map(|i| {
             let hh = hash2(i, 0x1ea, seed);
             let z = i as f32 * 13.7;
-            let tt = t * speed;
+            let element = (i % 3) as usize;
+            let own = |ids: [&str; 3]| (p.f(ids[element]) / 100.0) as f32;
+            let tt = t * speed * own(["speed1", "speed2", "speed3"]);
             // A wandering point in 0–1 (fbm is about ±0.6).
             let mut u = (0.5 + g.fbm(tt + z, 0.3, z, 2.0, 0.5) * 0.9).clamp(0.0, 1.0);
             let mut v = (0.5 + g.fbm(tt + z, 9.1, z, 2.0, 0.5) * 0.9).clamp(0.0, 1.0);
@@ -126,13 +139,13 @@ pub fn blobs(p: &Params, w: f32, h: f32, t: f32) -> Vec<Blob> {
                     _ => v = 1.0 - (1.0 - v) * 0.25,
                 }
             }
-            let r = size * (0.6 + 0.6 * unit(hh ^ 0x33)) * 0.5;
+            let r = size * (0.6 + 0.6 * unit(hh ^ 0x33)) * 0.5 * own(["size1", "size2", "size3"]);
             let a = unit(hh ^ 0x44) * std::f32::consts::PI + turn;
-            let breathe = 1.0 - flicker * (0.5 + 0.5 * g.fbm(t * rate + z, 4.4, z, 2.0, 0.5) * 1.6).clamp(0.0, 1.0);
+            let breathe = (1.0 - flicker * (0.5 + 0.5 * g.fbm(t * rate + z, 4.4, z, 2.0, 0.5) * 1.6).clamp(0.0, 1.0)) * own(["bright1", "bright2", "bright3"]);
             let shake = if jitter > 0.0 { [g.fbm(jt + z, 17.3, z, 1.0, 0.5), g.fbm(jt + z, 23.9, z, 1.0, 0.5)] } else { [0.0; 2] };
-            let c = cols[(i % 3) as usize];
+            let c = cols[element];
             let at = [u * w + shift[0] + shake[0] * jitter, v * h + shift[1] + shake[1] * jitter];
-            Blob { c: at, r: [r * 1.4, fast::max(r * 0.8 * height, 1e-3)], cos: a.cos(), sin: a.sin(), light: [c[0] * breathe, c[1] * breathe, c[2] * breathe] }
+            Blob { c: at, r: [fast::max(r * 1.4, 1e-3), fast::max(r * 0.8 * height, 1e-3)], cos: a.cos(), sin: a.sin(), light: [c[0] * breathe, c[1] * breathe, c[2] * breathe] }
         })
         .collect()
 }
@@ -165,6 +178,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let mid = (p.f("midpoint") / 100.0) as f32;
     let warp = (p.f("noiseAmp") / 100.0) as f32 * 0.08 * wf;
     let freq = p.f("noiseFreq") as f32 / wf;
+    let tall = (100.0 / p.f("noiseHeight")) as f32;
     let octaves = 1.0 + 3.0 * (p.f("noiseDetail") / 100.0) as f32;
     let boil = t * p.f("noiseBoil") as f32 * 0.3;
     let grain = Gradient::new(0x1eac ^ fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32);
@@ -187,7 +201,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         }
         let (mut x, mut y) = (((i % w4) as f32 + 0.5) * 4.0, ((i / w4) as f32 + 0.5) * 4.0);
         if warp > 0.0 {
-            let (nx, ny) = (x * freq, y * freq);
+            let (nx, ny) = (x * freq, y * freq * tall);
             x += warp * grain.fbm(nx, ny, boil, octaves, 0.6);
             y += warp * grain.fbm(nx + 31.7, ny + 11.9, boil, octaves, 0.6);
         }
@@ -224,7 +238,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     if inv_gamma != 1.0 || gain != 1.0 || lift != 0.0 {
         par::each(&mut small.data, |_, o| {
             for v in o.iter_mut().take(3) {
-                let g = if inv_gamma != 1.0 { fast::max(*v, 0.0).powf(inv_gamma) } else { *v };
+                let g = if inv_gamma != 1.0 { fast::min(fast::max(*v, 0.0).powf(inv_gamma), 65_504.0) } else { *v };
                 *v = fast::max(g * gain + lift * fast::max(1.0 - g, 0.0), 0.0);
             }
         });

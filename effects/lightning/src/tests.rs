@@ -2,7 +2,8 @@ use super::*;
 use majestic_core::params::{flat_len, manifest_json, validate, with};
 
 fn run(img: &Image, set: &[(&str, &[f64])], t: f64) -> Image {
-    let flat = with(PARAMS, [img.width as f64, img.height as f64], set);
+    let base: &[(&str, &[f64])] = &[("curve", &[0.0]), ("taperStart", &[0.0]), ("taperEnd", &[0.0]), ("glowRadius", &[60.0])];
+    let flat = with(PARAMS, [img.width as f64, img.height as f64], &[base, set].concat());
     let mut out = img.clone();
     let mut frame = Frame { width: out.width, height: out.height, pixels: &mut out.data, scale: 1.0 };
     render(&mut frame, &Params::new(PARAMS, &flat), t).unwrap();
@@ -102,4 +103,25 @@ fn odd_sizes_and_wild_values_do_not_panic() {
             run(&img, &[("curve", &[v]), ("length", &[v]), ("taperStart", &[v]), ("branchAngle", &[v]), ("widthRed", &[v]), ("smooth", &[1.0])], 1e12);
         }
     }
+}
+
+#[test]
+fn second_pass_controls() {
+    let base: &[(&str, &[f64])] = &[("speed", &[0.0])];
+    let plain = run(&black(), base, 0.4);
+    for (id, v) in [
+        ("bend1", &[100.0, 90.0][..]), ("coreBright", &[30.0]), ("coreBlur", &[6.0]), ("branchColor", &[1.0, 0.0, 0.0, 1.0]),
+        ("branchesOnly", &[1.0]), ("secondary", &[5.0]), ("varyWidth", &[100.0]), ("boltNoise", &[100.0]),
+        ("loopSpeed", &[50.0]), ("glowSpread", &[150.0]), ("afterGlow", &[100.0]),
+    ] {
+        assert!(run(&black(), &[base, &[(id, v)]].concat(), 0.4) != plain, "{id}");
+    }
+    let sec: &[(&str, &[f64])] = &[("speed", &[0.0]), ("secondary", &[5.0])];
+    for (id, v) in [("secondaryWidth", &[300.0][..]), ("secondaryLength", &[100.0]), ("secondaryColor", &[0.0, 1.0, 0.0, 1.0])] {
+        assert!(run(&black(), &[sec, &[(id, v)]].concat(), 0.4) != run(&black(), sec, 0.4), "{id}");
+    }
+    // Merging keeps the line: short pieces of a thick line become few.
+    let s = segments([0.0, 0.0], [100.0, 0.0], 8, 0.0, 0, 0.0, 40.0, 1, 35.0, 0.6);
+    let m = merge(&s);
+    assert!(m.len() < s.len() / 2 && m[0].a == [0.0, 0.0] && m[m.len() - 1].b == [100.0, 0.0]);
 }

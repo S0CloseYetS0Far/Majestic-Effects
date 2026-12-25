@@ -31,7 +31,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_GlowFX");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!((PARAMS.len(), flat_len(PARAMS)), (46, 58));
+    assert_eq!((PARAMS.len(), flat_len(PARAMS)), (70, 88));
 }
 
 #[test]
@@ -133,5 +133,50 @@ fn colour_widths_falloff_darkness_and_noise_amount_work() {
         let a = run(&img, &[("mode", &[mode])], 0.0);
         let b = run(&img, &[("mode", &[mode]), (id, &[v])], 0.0);
         assert!(a != b, "{id}");
+    }
+}
+
+#[test]
+fn second_pass_controls_change_their_mode() {
+    let img = light(0.3);
+    let cases: &[(f64, &str, &[f64])] = &[
+        (0.0, "edgeMode", &[1.0]), (0.0, "ringFreqBlue", &[200.0]), (6.0, "outerBright", &[250.0]),
+        (1.0, "thickRed", &[200.0]), (4.0, "haloColor", &[1.0, 0.0, 0.0, 1.0]), (4.0, "darkWidth", &[250.0]),
+        (4.0, "protect", &[100.0]), (3.0, "noiseRelY", &[400.0]), (3.0, "spreadX", &[100.0]),
+        (3.0, "jitterRate", &[10.0]), (8.0, "halSpread", &[200.0]), (8.0, "halInside", &[100.0]),
+        (8.0, "halEdge", &[4.0]), (7.0, "afterColor", &[1.0, 0.0, 0.0, 1.0]), (7.0, "afterWidth", &[250.0]),
+        (7.0, "streaksV", &[0.0]), (7.0, "edgeDetect", &[3.0]), (7.0, "texture", &[100.0]),
+        (2.0, "darkColor", &[100.0]), (2.0, "atmosphere", &[100.0]), (2.0, "sourceBright", &[50.0]),
+    ];
+    for &(mode, id, v) in cases {
+        let img = if mode == 2.0 {
+            let mut d = light(0.8);
+            for y in 40..60 {
+                for x in 40..60 {
+                    d.data[y * 200 + x] = [0.3, 0.0, 0.0, 1.0];
+                }
+            }
+            d
+        } else {
+            img.clone()
+        };
+        let base: &[(&str, &[f64])] = &[("mode", &[mode]), ("radius", &[60.0])];
+        let a = run(&img, base, 0.55);
+        let b = run(&img, &[base, &[(id, v)]].concat(), 0.55);
+        assert!(a != b, "{id}");
+        assert!(b.data.iter().all(|q| q.iter().all(|v| v.is_finite())), "{id}");
+    }
+}
+
+#[test]
+fn tiny_and_hostile_inputs() {
+    for (w, h) in [(0, 0), (1, 1), (1, 7), (7, 1)] {
+        let img = Image { width: w, height: h, data: vec![[1.0; 4]; w * h] };
+        for mode in 0..MODES.len() {
+            run(&img, &[("mode", &[mode as f64]), ("edgeMode", &[1.0]), ("edgeDetect", &[1.0]), ("texture", &[50.0])], 1.0);
+        }
+    }
+    for mode in 0..MODES.len() {
+        run(&light(0.4), &[("mode", &[mode as f64]), ("radius", &[f64::NAN]), ("noiseSize", &[1e300]), ("halEdge", &[1e300]), ("darkWidth", &[f64::INFINITY])], 1e9);
     }
 }

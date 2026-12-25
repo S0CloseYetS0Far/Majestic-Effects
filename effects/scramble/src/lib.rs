@@ -54,6 +54,11 @@ pub const PARAMS: &[ParamDef] = &[
     slider("progress", "Strips: Progress %", 100.0, 0.0, 100.0, 0.0, 100.0, 1),
     slider("stripBlur", "Strips: Motion Blur %", 0.0, 0.0, 200.0, 0.0, 100.0, 0),
     popup("edges", "Edges", &["Repeat Edge Pixels", "Transparent", "Tile", "Mirror"], 0),
+    slider("reachX", "Tiles: Swap Distance Across %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("reachY", "Tiles: Swap Distance Down %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("tileDistance", "Tiles: Z Distance", 1.0, 0.05, 100.0, 0.2, 4.0, 2),
+    slider("stripShift", "Strips: Shift", 0.0, -5000.0, 5000.0, -200.0, 200.0, 1),
+    slider("slowStart", "Strips: Slow Start %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -113,6 +118,15 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let order = p.e("order");
     let progress = num("progress", 100.0, 0.0, 100.0) / 100.0;
     let blur = num("stripBlur", 0.0, 0.0, 200.0) / 100.0;
+    // How many tiles away a swap may reach (all of them at 100 %).
+    let reach = |id: &str, n: u32| {
+        let k = num(id, 100.0, 0.0, 100.0) / 100.0;
+        (k < 1.0).then(|| (n as f32 * k).ceil() as i64)
+    };
+    let (rx, ry) = (reach("reachX", tx), reach("reachY", ty));
+    let far = num("tileDistance", 1.0, 0.05, 100.0);
+    let shift = num("stripShift", 0.0, -5000.0, 5000.0) * s;
+    let slow = num("slowStart", 100.0, 0.0, 100.0) / 100.0;
     // How far strip `n` has slid.
     let slide = |n: i64| -> f32 {
         let across = (((n as f32 + 0.5) * size - low) / span).clamp(0.0, 1.0);
@@ -128,7 +142,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         };
         // Each strip takes half the progress; ordered ones start one after another.
         let local = if order == 0 { progress } else { ((progress - rank * 0.5) / 0.5).clamp(0.0, 1.0) };
-        amount * sign * local * local * (3.0 - 2.0 * local)
+        let eased = local * local * (3.0 - 2.0 * local);
+        amount * sign * (local + (eased - local) * slow)
     };
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (i, px) in band.iter_mut().enumerate() {
@@ -140,14 +155,27 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     let hcell = hash2(cx as i32 as u32, cy as i32 as u32, seed);
                     if unit(hcell) < shuffle {
                         let other = hash32(hcell ^ 0xa5);
-                        let (ox, oy) = ((other % tx.max(1)) as f32, ((other / tx.max(1)) % ty.max(1)) as f32);
-                        at(x - cx * wide + ox * wide, y - cy * size + oy * size)
+                        let pick = |v: u32, n: u32, here: f32, reach: Option<i64>| match reach {
+                            None => (v % n.max(1)) as f32,
+                            Some(r) => here + ((i64::from(v) % (2 * r + 1)) - r) as f32,
+                        };
+                        let ox = pick(other, tx, cx, rx);
+                        let oy = match ry {
+                            None => ((other / tx.max(1)) % ty.max(1)) as f32,
+                            Some(_) => pick(other >> 16, ty, cy, ry),
+                        };
+                        let (mut fx, mut fy) = (x - cx * wide, y - cy * size);
+                        if far != 1.0 {
+                            // Farther away, the tile shows more of the picture, smaller.
+                            (fx, fy) = ((fx - wide / 2.0) * far + wide / 2.0, (fy - size / 2.0) * far + size / 2.0);
+                        }
+                        at(fx + ox * wide, fy + oy * size)
                     } else {
                         at(x, y)
                     }
                 }
                 2 => {
-                    let u = x * sn + y * cs;
+                    let u = x * sn + y * cs - shift;
                     let mut n = (u / size).floor() as i64;
                     if vary > 0.0 {
                         // Each boundary moves by up to 0.45 of a strip.

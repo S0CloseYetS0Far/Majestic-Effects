@@ -1,8 +1,8 @@
 //! # M_PrismLens
 //!
 //! Prismatic reflections, as if the shot were filmed through a cut-glass prism held in front of
-//! the lens: the bright parts of the picture (above *Threshold*, soft knee) show again,
-//! mirrored, inside facets.
+//! the lens: the picture (or, with *Threshold*, only its bright parts) shows again, mirrored,
+//! inside facets.
 //!
 //! * *Mode*: one facet (**Single**), a line of *Copies* each *Distance* further along
 //!   *Direction* (**Linear**), or *Copies* facets around a ring of radius *Distance* (**Radial**).
@@ -15,7 +15,8 @@
 //! * *Start Offset*, *Reflect Both Directions*, *Ring Start / Total Angle*, *Rows* and
 //!   *Relative Width* lay the facets out; the source can be blurred, turned, flipped and
 //!   wrapped; the reflections can be tinted by a three-point gradient and given a glow.
-//! * *Combine*: Screen or Add the reflections over the layer, or show them alone.
+//! * *Combine*: **Composite** lays the facets over the picture like pieces of glass; the other
+//!   modes add their light to it, or show it alone.
 
 #![deny(
     clippy::unwrap_used,
@@ -34,49 +35,58 @@ use majestic_core::sample::{Edge, Padded, WRAPS, Wrap, bilinear};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, fast, par};
 
 const OWN: &[ParamDef] = &[
-    popup("mode", "Mode", &["Single", "Linear", "Radial"], 1),
+    popup("mode", "Mode", &["Single", "Linear", "Radial"], 0),
     popup("shape", "Shape", &["Polygon", "Ellipse"], 0),
-    slider("sides", "Sides", 6.0, 3.0, 16.0, 3.0, 12.0, 0),
-    slider("size", "Size %", 22.0, 1.0, 300.0, 2.0, 100.0, 1),
+    slider("sides", "Sides", 4.0, 3.0, 16.0, 3.0, 12.0, 0),
+    slider("size", "Size %", 45.0, 1.0, 300.0, 2.0, 100.0, 1),
     point("position", "Position", [0.62, 0.45]),
     angle("rotate", "Rotate", -33.0),
     slider("copies", "Copies", 5.0, 1.0, 24.0, 1.0, 12.0, 0),
     slider("distance", "Distance %", 20.0, 0.0, 300.0, 0.0, 100.0, 1),
     angle("direction", "Direction", 30.0),
-    slider("softness", "Softness %", 8.0, 0.0, 100.0, 0.0, 50.0, 1),
-    slider("sizeFade", "Size Fade %", 12.0, 0.0, 90.0, 0.0, 50.0, 0),
-    slider("opacityFade", "Opacity Fade %", 20.0, 0.0, 100.0, 0.0, 80.0, 0),
-    slider("threshold", "Threshold %", 50.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("softness", "Softness %", 20.0, 0.0, 100.0, 0.0, 50.0, 1),
+    slider("sizeFade", "Size Fade %", 0.0, 0.0, 90.0, 0.0, 50.0, 0),
+    slider("opacityFade", "Opacity Fade %", 0.0, 0.0, 100.0, 0.0, 80.0, 0),
+    slider("threshold", "Threshold %", 0.0, 0.0, 100.0, 0.0, 100.0, 1),
     slider("chroma", "Chromatic Shift", 6.0, 0.0, 500.0, 0.0, 40.0, 1),
-    slider("brightness", "Brightness %", 150.0, 0.0, 2000.0, 0.0, 400.0, 0),
-    point("source", "Reflection Center", [0.5, 0.5]),
-    slider("zoom", "Reflection Zoom %", 100.0, 5.0, 2000.0, 20.0, 400.0, 0),
-    popup("combine", "Combine", &["Screen", "Add", "Reflections Only", "Difference", "Overlay", "Multiply"], 0),
-    slider("relWidth", "Relative Width %", 100.0, 1.0, 1000.0, 10.0, 300.0, 0),
+    slider("brightness", "Brightness %", 100.0, 0.0, 2000.0, 0.0, 400.0, 0),
+    point("source", "Reflection Center", [0.436, 0.48]),
+    slider("zoom", "Reflection Zoom %", 95.0, 5.0, 2000.0, 20.0, 400.0, 0),
+    popup("combine", "Combine", &["Screen", "Add", "Reflections Only", "Difference", "Overlay", "Multiply", "Composite"], 6),
+    slider("relWidth", "Relative Width %", 42.0, 1.0, 1000.0, 10.0, 300.0, 0),
     slider("startOffset", "Start Offset %", 0.0, -300.0, 300.0, -100.0, 100.0, 1),
-    checkbox("bothWays", "Reflect Both Directions", false),
+    checkbox("bothWays", "Reflect Both Directions", true),
     angle("startAngle", "Ring Start Angle", 0.0),
     slider("totalAngle", "Ring Total Angle", 360.0, 0.0, 360.0, 0.0, 360.0, 1),
     slider("rows", "Rows", 1.0, 1.0, 3.0, 1.0, 3.0, 0),
     slider("rowDistance", "Row Distance %", 20.0, 0.0, 300.0, 0.0, 100.0, 1),
-    slider("reflectionOpacity", "Reflection Opacity %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
-    angle("sourceRotate", "Source Rotate", 0.0),
+    slider("reflectionOpacity", "Reflection Opacity %", 90.0, 0.0, 100.0, 0.0, 100.0, 0),
+    angle("sourceRotate", "Source Rotate", -2.0),
     checkbox("flipX", "Flip Horizontal", false),
     checkbox("flipY", "Flip Vertical", false),
     // Percent of the frame width.
-    slider("blurSource", "Blur Source %", 0.0, 0.0, 50.0, 0.0, 5.0, 2),
-    slider("thresholdSoft", "Threshold Softness %", 10.0, 0.0, 100.0, 0.0, 50.0, 1),
-    popup("wrap", "Source Wrap", WRAPS, 0),
-    slider("glow", "Glow %", 0.0, 0.0, 1000.0, 0.0, 300.0, 0),
-    slider("glowWidth", "Glow Width %", 5.0, 0.0, 100.0, 0.0, 30.0, 1),
+    slider("blurSource", "Blur Source %", 0.84, 0.0, 50.0, 0.0, 5.0, 2),
+    slider("thresholdSoft", "Threshold Softness %", 5.0, 0.0, 100.0, 0.0, 50.0, 1),
+    popup("wrap", "Source Wrap", WRAPS, 2),
+    slider("glow", "Glow %", 156.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("glowWidth", "Glow Width %", 20.0, 0.0, 100.0, 0.0, 30.0, 1),
     slider("glowThreshold", "Glow Threshold %", 60.0, 0.0, 400.0, 0.0, 100.0, 0),
-    slider("gradient", "Gradient Opacity %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("gradient", "Gradient Opacity %", 40.0, 0.0, 100.0, 0.0, 100.0, 0),
     color("gradColor1", "Gradient Color 1", [1.0, 0.0, 0.0, 1.0]),
     point("gradPoint1", "Gradient Point 1", [0.8, 0.24]),
     color("gradColor2", "Gradient Color 2", [0.0, 1.0, 0.0, 1.0]),
     point("gradPoint2", "Gradient Point 2", [0.02, 0.76]),
     color("gradColor3", "Gradient Color 3", [0.0, 0.0, 1.0, 1.0]),
     point("gradPoint3", "Gradient Point 3", [0.98, 0.76]),
+    slider("rowStart", "Row Start Offset %", 0.0, -300.0, 300.0, -100.0, 100.0, 1),
+    slider("rowOpacityFade", "Row Opacity Fade %", 0.0, 0.0, 100.0, 0.0, 80.0, 0),
+    slider("rowSizeFade", "Row Size Fade %", 0.0, -100.0, 90.0, -50.0, 50.0, 0),
+    slider("ringOpacityFade", "Ring Opacity Fade %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("ringSizeFade", "Ring Size Fade %", 0.0, -100.0, 90.0, -50.0, 50.0, 0),
+    angle("sourceTilt", "Source Tilt", 0.0),
+    angle("sourceSwivel", "Source Swivel", 0.0),
+    slider("saturation", "Reflection Saturation %", 100.0, 0.0, 800.0, 0.0, 200.0, 0),
+    angle("hue", "Reflection Hue Shift", 0.0),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + LIGHT.len() }>(&[OWN, LIGHT]);
 
@@ -117,10 +127,29 @@ fn take(light: &Padded, wrap: Wrap, [w, h]: [f32; 2], shrink: f32, x: f32, y: f3
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
-    majestic_core::finish::light(frame, p, time, PARAMS, draw)
+    if p.e("combine") != 6 {
+        return majestic_core::finish::light(frame, p, time, PARAMS, |f, p, _| draw(f, p, false).map(drop));
+    }
+    // Composite: the facets cover the picture. The reflections are drawn alone, then laid over.
+    let source = par::to_vec(frame.pixels);
+    let cover = std::cell::RefCell::new(vec![]);
+    let flat = p.flat_with("combine", 2.0);
+    majestic_core::finish::light(frame, &p.with_flat(&flat), time, PARAMS, |f, p, _| {
+        *cover.borrow_mut() = draw(f, p, true)?;
+        Ok(())
+    })?;
+    let cover = cover.into_inner();
+    let bright = (p.f("sourceBright") / 100.0) as f32;
+    par::each(frame.pixels, |i, px| {
+        let (o, k) = (source[i], 1.0 - cover.get(i).copied().unwrap_or(0.0));
+        *px = [px[0] + o[0] * bright * k, px[1] + o[1] * bright * k, px[2] + o[2] * bright * k, fast::max(o[3], px[3])];
+    });
+    Ok(())
 }
 
-fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
+/// Draws the reflections; returns how much of each pixel the facets cover. With `covers`,
+/// overlapping facets share a pixel instead of adding up.
+fn draw(frame: &mut Frame, p: &Params, covers: bool) -> Result<Vec<f32>, Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
@@ -130,7 +159,7 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let bright = pct("brightness", 150.0, 0.0, 2000.0);
     let combine = p.e("combine").min(2);
     if w == 0 || h == 0 || (bright <= 0.0 && combine != 2) {
-        return Ok(());
+        return Ok(vec![]);
     }
     let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale as f32 } else { 1.0 };
     let (wf, hf) = (w as f32, h as f32);
@@ -156,12 +185,14 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let mut facets = Vec::with_capacity(n * rows * ways.len());
     for row in 0..rows {
         for way in ways {
-            let (mut r, mut op) = (r0, opacity);
+            let across_rows = row as f32;
+            let (mut r, mut op) = (r0 * (1.0 - pct("rowSizeFade", 0.0, -100.0, 90.0)).powf(across_rows), opacity * (1.0 - pct("rowOpacityFade", 0.0, 0.0, 100.0)).powf(across_rows));
+            let row_start = pct("rowStart", 0.0, -300.0, 300.0) * hf * across_rows;
             for k in 0..n {
                 let (cx, cy, rot) = match mode {
                     // Clockwise from up, like every Majestic VFX direction. Rows run side by side.
                     1 => {
-                        let (along, across) = (way * (start + dist * k as f32), row_gap * row as f32);
+                        let (along, across) = (way * (start + row_start + dist * k as f32), row_gap * row as f32);
                         (px0 + dir.sin() * along + dir.cos() * across, py0 - dir.cos() * along + dir.sin() * across, rot0)
                     }
                     2 => {
@@ -173,6 +204,10 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 };
                 // The middle facet of a two-way line is drawn once.
                 if !(*way < 0.0 && k == 0 && start == 0.0) {
+                    // Round a ring, each copy can be smaller and fainter than the last.
+                    let gone = if mode == 2 { k as f32 / n as f32 } else { 0.0 };
+                    let r = r * (1.0 - gone * pct("ringSizeFade", 0.0, -100.0, 90.0));
+                    let op = op * (1.0 - gone * pct("ringOpacityFade", 0.0, 0.0, 100.0));
                     facets.push(Facet { cx, cy, r: r.max(0.5), rot: (rot.cos(), rot.sin()), opacity: op });
                 }
                 if mode != 2 {
@@ -199,6 +234,9 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let (fx, fy) = (-flip[0] / zoom, -flip[1] / zoom);
     let bend = [turn_cos * fx, -turn_sin * fy, turn_sin * fx, turn_cos * fy];
 
+    // Source Tilt and Swivel: the reflected picture leans away from the lens.
+    let lean = [p.f("sourceSwivel").to_radians().sin() as f32 / wf, p.f("sourceTilt").to_radians().sin() as f32 / wf];
+
     // The light to reflect.
     let mut light = Image::new(w, h);
     let px = &*frame.pixels;
@@ -223,41 +261,79 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         let sg = sigma * f64::from(shrink);
         majestic_core::blur::gaussian(&mut light, sg, sg);
     }
-    let light = Padded::new(&light, Edge::Transparent);
-    let mut acc = vec![[0.0f32; 3]; w * h];
-    par::rows(&mut acc, w, |by, band| for f in &facets {
-        let end = by + band.len() / w;
+    // Tiled or mirrored, there is nothing dark past the edge to blend with.
+    let light = Padded::new(&light, if wrap == Wrap::No { Edge::Transparent } else { Edge::Repeat });
+    // Many big facets on top of each other are worked out at every 2nd, 3rd … pixel, so that the
+    // frame stays within the host's time limit.
+    let covered: f32 = facets.iter().map(|f| fast::min(4.0 * f.r * f.r * fast::max(wide, 1.0), wf * hf)).sum();
+    let mut every = 1usize;
+    while every < 6 && covered / (every * every) as f32 > 6.0 * wf * hf {
+        every += 1;
+    }
+    let grid = every as f32;
+    let (aw, ah) = (w.div_ceil(every), h.div_ceil(every));
+    let mut acc = vec![[0.0f32; 4]; aw * ah];
+    par::rows(&mut acc, aw, |by, band| for f in &facets {
+        let end = by + band.len() / aw;
         let reach = f.r * wide.max(1.0) + 1.0;
-        let x0 = (f.cx - reach).floor().clamp(0.0, wf) as usize;
-        let x1 = (f.cx + reach).ceil().clamp(0.0, wf) as usize;
-        let y0 = (f.cy - reach).floor().clamp(0.0, hf) as usize;
-        let y1 = (f.cy + reach).ceil().clamp(0.0, hf) as usize;
+        let at = |v: f32, n: usize| (v / grid).clamp(0.0, n as f32) as usize;
+        let (x0, x1) = (at((f.cx - reach).floor(), aw), at((f.cx + reach).ceil() + grid - 1.0, aw));
+        let (y0, y1) = (at((f.cy - reach).floor(), ah), at((f.cy + reach).ceil() + grid - 1.0, ah));
         let feather = (soft * f.r).max(1.0);
         let shift = chroma / f.r;
         for y in y0.max(by)..y1.min(end) {
-            let row = band.get_mut((y - by) * w..(y - by) * w + w).unwrap_or_default();
+            let row = band.get_mut((y - by) * aw..(y - by) * aw + aw).unwrap_or_default();
             for (x, o) in row.iter_mut().enumerate().take(x1).skip(x0) {
-                let (dx, dy) = (x as f32 + 0.5 - f.cx, y as f32 + 0.5 - f.cy);
+                let (dx, dy) = ((x as f32 + 0.5) * grid - f.cx, (y as f32 + 0.5) * grid - f.cy);
                 // Into the facet's own frame.
                 let (lx, ly) = (dx * f.rot.0 + dy * f.rot.1, -dx * f.rot.1 + dy * f.rot.0);
                 let lx = lx * inv_wide;
                 let d = (lx * lx + ly * ly).sqrt();
+                if d >= f.r {
+                    continue;
+                }
                 let edge = if polygon { f.r * polygon_radius(lx, ly, sides) } else { f.r };
                 let m = fast::clamp((edge - d) / feather, 0.0, 1.0) * f.opacity;
                 if m <= 0.0 {
                     continue;
                 }
                 // Mirrored through the facet's centre, about the reflection centre.
-                let (mx, my) = (dx * bend[0] + dy * bend[1], dx * bend[2] + dy * bend[3]);
+                let (mut mx, mut my) = (dx * bend[0] + dy * bend[1], dx * bend[2] + dy * bend[3]);
+                if lean != [0.0; 2] {
+                    let depth = fast::max(1.0 - mx * lean[0] - my * lean[1], 0.1);
+                    (mx, my) = (mx / depth, my / depth);
+                }
                 let rr = take(&light, wrap, [wf, hf], shrink, sx + mx * (1.0 + shift), sy + my * (1.0 + shift));
                 let gg = take(&light, wrap, [wf, hf], shrink, sx + mx, sy + my);
                 let bb = take(&light, wrap, [wf, hf], shrink, sx + mx * (1.0 - shift), sy + my * (1.0 - shift));
                 o[0] += rr[0] * m;
                 o[1] += gg[1] * m;
                 o[2] += bb[2] * m;
+                o[3] += m;
             }
         }
     });
+    if every > 1 {
+        let small = Image { width: aw, height: ah, data: acc };
+        acc = vec![[0.0f32; 4]; w * h];
+        let step = f64::from(grid);
+        par::each(&mut acc, |i, g| *g = bilinear(&small, ((i % w) as f64 + 0.5) / step, ((i / w) as f64 + 0.5) / step));
+    }
+    let cover = if covers { acc.iter().map(|g| fast::min(g[3], 1.0)).collect() } else { vec![] };
+    if covers {
+        par::each(&mut acc, |_, g| {
+            let k = 1.0 / fast::max(g[3], 1.0);
+            *g = [g[0] * k, g[1] * k, g[2] * k, 0.0];
+        });
+    }
+    let (sat, hue) = (pct("saturation", 100.0, 0.0, 800.0), fin(p.f("hue"), 0.0));
+    if sat != 1.0 || hue != 0.0 {
+        let m = majestic_core::finish::hue_sat(hue, sat);
+        par::each(&mut acc, |_, g| {
+            let c = m.map(|r| fast::max(r[0] * g[0] + r[1] * g[1] + r[2] * g[2], 0.0));
+            g[..3].copy_from_slice(&c);
+        });
+    }
     let tone = pct("gradient", 0.0, 0.0, 100.0);
     if tone > 0.0 {
         let stops = [1, 2, 3].map(|i| {
@@ -287,13 +363,15 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         let over = pct("glowThreshold", 60.0, 0.0, 400.0);
         let (sw, sh) = (w.div_ceil(4), h.div_ceil(4));
         let mut halo = Image::new(sw, sh);
-        for (i, g) in acc.iter().enumerate() {
-            if let Some(o) = halo.data.get_mut(i / w / 4 * sw + i % w / 4) {
-                for j in 0..3 {
-                    o[j] += fast::max(g[j] - over, 0.0) / 16.0;
+        par::rows(&mut halo.data, sw, |y0, band| {
+            for (i, g) in acc.iter().enumerate().skip(y0 * 4 * w).take(band.len() / sw * 4 * w) {
+                if let Some(o) = band.get_mut((i / w / 4 - y0) * sw + i % w / 4) {
+                    for j in 0..3 {
+                        o[j] += fast::max(g[j] - over, 0.0) / 16.0;
+                    }
                 }
             }
-        }
+        });
         majestic_core::blur::gaussian(&mut halo, glow_sigma, glow_sigma);
         par::each(&mut acc, |i, g| {
             let l = bilinear(&halo, ((i % w) as f64 + 0.5) / 4.0, ((i / w) as f64 + 0.5) / 4.0);
@@ -321,7 +399,7 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             }
         }
     });
-    Ok(())
+    Ok(cover)
 }
 
 #[cfg(test)]

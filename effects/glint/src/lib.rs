@@ -23,6 +23,9 @@
 //!    (no blow-out), and a small light's spike keeps the same total light at any copy size
 //!    (the copy dims the light 4× per halving, the spike gets 2× wider, the weights 2× larger).
 //!
+//! *Red / Blue Shift* move those colours out along the spikes (negative: in), *Rainbow Shift
+//! Out* moves the spectrum out, and *Glare Rays* adds a fan of fine, uneven rays.
+//!
 //! 4. **Glare halo** (1.20.0): *Halo* % adds a rainbow ring around each light at *Halo Size* %
 //!    of *Length*: the difference of two blurs of the bright pass (a band around each light),
 //!    coloured along the spectrum from its inner to its outer edge, as halos on a lens.
@@ -75,6 +78,14 @@ const OWN: &[ParamDef] = &[
     slider("sizeBlue", "Blue Length %", 150.0, 0.0, 400.0, 0.0, 200.0, 0),
     slider("thresholdBlur", "Threshold Blur", 0.0, 0.0, 500.0, 0.0, 50.0, 1),
     slider("glintBlur", "Glint Blur", 0.0, 0.0, 500.0, 0.0, 50.0, 1),
+    // Colours moved along the spikes, and a fan of fine glare rays.
+    slider("shiftOut", "Rainbow Shift Out %", 0.0, -200.0, 200.0, -100.0, 100.0, 0),
+    slider("shiftRed", "Red Shift %", 0.0, -100.0, 200.0, -100.0, 100.0, 0),
+    slider("shiftBlue", "Blue Shift %", 0.0, -100.0, 200.0, -100.0, 100.0, 0),
+    slider("glareRays", "Glare Rays", 0.0, 0.0, 48.0, 0.0, 48.0, 0),
+    slider("glareLength", "Glare Ray Length %", 80.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("glareBright", "Glare Ray Brightness %", 50.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("glareSeed", "Glare Ray Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
 ];
 pub const PARAMS: &[ParamDef] = &join::<{ OWN.len() + LIGHT.len() }>(&[OWN, LIGHT]);
 
@@ -102,6 +113,9 @@ pub fn spectrum(t: f32) -> [f32; 3] {
         _ => [x, 0.0, 1.0],
     }
 }
+
+/// Most spike samples per frame pixel.
+pub const SAMPLES_PER_PIXEL: usize = 12;
 
 /// How much light a spike carries in all: its weights add up to this.
 pub const SPIKE_GAIN: f32 = 2.0;
@@ -203,17 +217,50 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     // A rainbow already colours by distance, so it has one length for all colours.
     let rgb_len = if rainbow { [1.0; 3] } else { [pct("sizeRed", 50.0, 400.0), pct("sizeGreen", 100.0, 400.0), pct("sizeBlue", 150.0, 400.0)] };
     let cmax = rgb_len[0].max(rgb_len[1]).max(rgb_len[2]);
+    let shift = |id: &str, lo: f64| (fin(p.f(id), 0.0).clamp(lo, 200.0) / 100.0) as f32;
+    let shifts = [shift("shiftRed", -100.0), 0.0, shift("shiftBlue", -100.0)];
+    let out = shift("shiftOut", -200.0);
+    let shift_max = shifts[0].max(shifts[2]).max(0.0);
     // (turn, size, brightness) of each spike that shows at all.
-    let arms: Vec<(f32, f32, f32)> = (0..spikes)
+    let mut arms: Vec<(f32, f32, f32)> = (0..spikes)
         .map(|k| {
             let rel = k as f32 / spikes as f32;
             (turn0 + rel, by_direction(sizes, rel), by_direction(brights, rel))
         })
         .filter(|a| a.1 * cmax > 0.0 && a.2 > 0.0)
         .collect();
-    let longest = arms.iter().fold(0.0f32, |m, a| m.max(a.1)) * cmax * length;
-    // 2. Down to the gathering level.
-    let level = level_for(longest, w, h);
+    let rays = fin(p.f("glareRays"), 0.0).clamp(0.0, 48.0).round() as u32;
+    let (ray_len, ray_bright) = (pct("glareLength", 80.0, 400.0), pct("glareBright", 50.0, 1000.0));
+    let seed = fin(p.f("glareSeed"), 0.0).clamp(0.0, 1e9) as u32;
+    for k in 0..rays {
+        let r = |n: u32| majestic_core::noise::unit(majestic_core::noise::hash2(k, n, seed));
+        // Spread round the circle, unevenly, with unequal lengths and brightness.
+        let turn = turn0 + (k as f32 + r(0)) / rays as f32;
+        let arm = (turn, ray_len * (0.35 + 0.65 * r(1)), ray_bright * (0.2 + 0.8 * r(2)));
+        if arm.1 * cmax > 0.0 && arm.2 > 0.0 {
+            arms.push(arm);
+        }
+    }
+    let longest = arms.iter().fold(0.0f32, |m, a| m.max(a.1)) * (cmax + shift_max) * length;
+    // 2. Down to the gathering level. A rainbow's single length gathers on the same copy as the
+    //    colour lengths would (up to 1.5 times as long), or it costs four times as much.
+    let mut level = level_for(if rainbow { longest * 1.5 } else { longest }, w, h);
+    // The host stops a render past its instruction budget, which is per frame pixel: on a small
+    // preview the spikes are as many samples per pixel as they are long, so they are gathered on
+    // a smaller copy until the samples fit.
+    let budget = SAMPLES_PER_PIXEL * w * h;
+    // Pixels that take work: all of a copy when gathering, only the lit ones when splatting.
+    let lit = light.data.iter().filter(|q| q[0].max(q[1]).max(q[2]) > 1e-6).count();
+    let cells = |l: u32| (w.div_ceil(1 << l) * h.div_ceil(1 << l)).min(lit.saturating_mul(4));
+    let samples = |l: u32| {
+        let k = length * (cmax + shift_max) / (1u32 << l) as f32;
+        arms.iter().map(|a| (a.1 * k).ceil().clamp(1.0, 128.0) as usize).sum::<usize>()
+    };
+    while level < 5 && (w >> (level + 1)) >= 8 && (h >> (level + 1)) >= 8 && cells(level).saturating_mul(samples(level)) > budget {
+        level += 1;
+    }
+    // Where no smaller copy is left, the samples along a spike go further apart.
+    let most = (budget / cells(level).saturating_mul(arms.len()).max(1)).clamp(4, 128) as f32;
     let mut small = light;
     for l in 1..=level {
         small = majestic_core::pyramid::down_to(&small, l);
@@ -231,16 +278,23 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         .iter()
         .map(|&(turn, size, bright)| {
             let len = length * shrink * size;
-            let reach = len * cmax;
-            let n = reach.ceil().clamp(1.0, 128.0) as usize;
+            let reach = len * (cmax + shift_max);
+            let n = reach.ceil().clamp(1.0, most) as usize;
             let step = reach / n as f32;
             let m = len / step;
             let sum: f32 = (1..=n).map(|i| shape(i as f32 / m)).sum();
             let norm = SPIKE_GAIN * size * bright / sum.max(0.5 * m / (falloff + 1.0)).max(0.5);
             let taps = (1..=n)
                 .map(|i| {
-                    let c = if rainbow { spectrum(i as f32 / n as f32) } else { [tint[0], tint[1], tint[2]] };
-                    [0, 1, 2].map(|k| if rgb_len[k] > 0.0 { shape(i as f32 / (m * rgb_len[k])) * norm * c[k] } else { 0.0 })
+                    let c = if rainbow { spectrum(i as f32 / n as f32 - out) } else { [tint[0], tint[1], tint[2]] };
+                    [0, 1, 2].map(|k| {
+                        if rgb_len[k] <= 0.0 {
+                            return 0.0;
+                        }
+                        // A shifted colour starts further out (or, negative, further in).
+                        let t = i as f32 / (m * rgb_len[k]) - shifts[k] / rgb_len[k];
+                        if t < 0.0 && shifts[k] > 0.0 { 0.0 } else { shape(t.max(0.0)) * norm * c[k] }
+                    })
                 })
                 .collect();
             // 0° points up, angles turn clockwise.

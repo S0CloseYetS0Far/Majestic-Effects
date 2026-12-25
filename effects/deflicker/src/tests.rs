@@ -139,3 +139,18 @@ fn hold_level_and_measure_area() {
     let area: &[(&str, &[f64])] = &[("areaMin", &[0.0, 0.0]), ("areaMax", &[8.0, 8.0])];
     assert!((run(1.1, area)[0][0] - run(1.1, &[])[0][0]).abs() < 1e-5);
 }
+
+#[test]
+fn a_wide_window_fetches_fewer_frames_and_still_evens_the_flicker() {
+    let w = window(15);
+    assert_eq!(w.len(), 18);
+    assert_eq!(w.iter().map(|x| x.1).sum::<f64>(), 30.0);
+    // Odd and even offsets weigh the same, so alternating flicker averages out.
+    assert_eq!(w.iter().filter(|x| x.0 % 2 == 0).map(|x| x.1).sum::<f64>(), 15.0);
+    for k in 1..=15 {
+        assert_eq!(window(k).iter().map(|x| x.1).sum::<f64>(), 2.0 * k as f64);
+    }
+    let bright = run(1.1, &[("frames", &[15.0])])[0][0];
+    let dark = run(1.2, &[("frames", &[15.0])])[0][0];
+    assert!((bright - dark).abs() < 0.012, "{bright} vs {dark}");
+}

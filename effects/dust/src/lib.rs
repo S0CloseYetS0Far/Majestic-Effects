@@ -41,10 +41,10 @@ pub const PARAMS: &[ParamDef] = &[
     slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
     slider("varyHue", "Vary Hue %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("varySat", "Vary Saturation %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
-    slider("varyBright", "Vary Brightness %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("varyBright", "Vary Brightness %", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("softness", "Softness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
-    slider("varySpeed", "Vary Drift Speed %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
-    slider("varyAngle", "Vary Drift Angle", 0.0, 0.0, 360.0, 0.0, 180.0, 1),
+    slider("varySpeed", "Vary Drift Speed %", 30.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("varyAngle", "Vary Drift Angle", 20.0, 0.0, 360.0, 0.0, 180.0, 1),
     // Depth ranges (far to near) per second.
     slider("depthDrift", "Depth Drift", 0.0, -10.0, 10.0, -1.0, 1.0, 3),
     slider("nearFade", "Near Fade %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
@@ -64,6 +64,8 @@ pub const PARAMS: &[ParamDef] = &[
     slider("monoNoise", "Mono Noise % (Static)", 0.0, 0.0, 200.0, 0.0, 50.0, 1),
     slider("colorNoise", "Color Noise % (Static)", 0.0, 0.0, 200.0, 0.0, 50.0, 1),
     color("staticTint", "Noise Color (Static)", [1.0, 1.0, 1.0, 1.0]),
+    slider("varyTurb", "Vary Turbulence %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("flickerOctaves", "Flicker Octaves", 1.0, 1.0, 6.0, 1.0, 4.0, 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -139,6 +141,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (turb_x, turb_y, octaves) = (pct("turbX"), pct("turbY"), p.f("turbOctaves") as f32);
     let (flicker, flicker_t, flicker_random) = (pct("flicker"), t * p.f("flickerSpeed") as f32, pct("flickerRandom"));
     let glint_amount = pct("glint");
+    let vary_turb = pct("varyTurb");
+    let flicks = p.f("flickerOctaves").round().clamp(1.0, 6.0) as u32;
     let (blur, focus, dof) = (pct("depthBlur"), pct("focus"), pct("dof"));
     let mut motes = Vec::with_capacity(n as usize);
     for i in 0..n {
@@ -159,6 +163,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let r = r * wider;
         let z = i as f32 * 0.37;
         let at = t * turb_speed * turb_scale + z;
+        let turb = turb * (1.0 + vary_turb * (unit(hash32(hh ^ 11)) * 2.0 - 1.0));
         let jx = noise.fbm(at, 0.5, z, octaves, 0.5) * turb * turb_x;
         let jy = noise.fbm(at, 7.5, z, octaves, 0.5) * turb * turb_y;
         let pad = r * 3.0 + turb * turb_x.max(turb_y);
@@ -177,7 +182,16 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         if flicker > 0.0 {
             let beat = sin_turns(flicker_t + unit(hash32(hh ^ 8)));
             let jumpy = unit(hash2(flicker_t.floor() as i64 as u32, i, seed ^ 0xf1)) * 2.0 - 1.0;
-            k *= 1.0 - flicker * (0.5 + 0.5 * (beat + (jumpy - beat) * flicker_random));
+            let mut wave = beat + (jumpy - beat) * flicker_random;
+            // Faster, weaker copies on top.
+            let mut total = 1.0f32;
+            for o in 1..flicks {
+                let amp = 0.5f32.powi(o as i32);
+                let fast_t = flicker_t * (1u32 << o) as f32;
+                wave += amp * (unit(hash2(fast_t.floor() as i64 as u32, i, seed ^ (0xf2 + o))) * 2.0 - 1.0);
+                total += amp;
+            }
+            k *= 1.0 - flicker * (0.5 + 0.5 * wave / total);
         }
         let tint = if colored {
             let turn = f64::from((unit(hash32(hh ^ 9)) - 0.5) * vary_hue) * 360.0;

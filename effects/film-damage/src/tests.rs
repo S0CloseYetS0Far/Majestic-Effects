@@ -37,7 +37,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_FilmDamage");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 89);
+    assert_eq!(flat_len(PARAMS), 89 + 14 + 2 * 4);
 }
 
 #[test]
@@ -212,4 +212,27 @@ fn hairs_grain_flicker_shake_defocus_vignette_and_tint() {
     let soft_px = |o: &Image| o.data.iter().filter(|p| p[0] > 0.05 && p[0] < 0.95).count();
     assert!(soft_px(&e(&[("shake", &[20.0]), ("shakeBlur", &[100.0])], 0.0)) > soft_px(&e(sh, 0.0)));
     assert!(soft_px(&e(&[("defocusRand", &[6.0])], 0.0)) > 0);
+}
+
+#[test]
+fn taper_stain_colour_border_grain_colour_gamma_and_glow() {
+    let go = |base: &[(&'static str, f64)], extra: &[(&'static str, f64)], t: f64| {
+        let mut all = base.to_vec();
+        all.extend_from_slice(extra);
+        let set = only(&all);
+        run(&grey(), &refs(&set), t)
+    };
+    let scratch: &[(&'static str, f64)] = &[("scratches", 8.0), ("scratchOpacity", 100.0)];
+    assert!(changed(&go(scratch, &[("scratchTaper", 100.0)], 2.0), &grey()) < changed(&go(scratch, &[], 2.0), &grey()));
+    let stains: &[(&'static str, f64)] = &[("stains", 100.0)];
+    assert_ne!(go(stains, &[("stainMix", 100.0)], 2.0), go(stains, &[], 2.0));
+    let border = go(&[("shake", 400.0)], &[("frameBorder", 20.0)], 1.0);
+    assert!(border.data.iter().any(|p| p[0] == 0.0));
+    let g = go(&[("grain", 100.0)], &[("grainRed", 0.0), ("grainColor", 100.0)], 1.0);
+    assert!(g.data.iter().all(|p| p[0] == 0.5) && g.data.iter().any(|p| p[1] != 0.5));
+    let held: &[(&'static str, f64)] = &[("grain", 100.0), ("grainHold", 1.0)];
+    assert_eq!(go(held, &[], 1.1), go(held, &[], 1.2));
+    assert!((go(&[], &[("gamma", 2.0)], 1.0).data[0][0] - 0.5f32.sqrt()).abs() < 1e-4);
+    let lit = go(&[], &[("glow", 100.0), ("glowThreshold", 20.0)], 1.0);
+    assert!(lit.data[0][0] > 0.55);
 }

@@ -20,7 +20,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Dissolve");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 26);
+    assert_eq!(flat_len(PARAMS), 36);
 }
 
 #[test]
@@ -123,6 +123,16 @@ fn every_style_setting_changes_its_style() {
         (14.0, "height", 300.0),
         (16.0, "height", 0.0),
         (17.0, "filmGamma", 4.0),
+        (1.0, "blurFilter", 2.0),
+        (6.0, "waveDisplace", 0.0),
+        (7.0, "vortexRotate", 90.0),
+        (8.0, "puddleInner", 30.0),
+        (8.0, "puddleOuter", 30.0),
+        (10.0, "shakeZoom", 50.0),
+        (10.0, "shakeTilt", 45.0),
+        (12.0, "sortBy", 3.0),
+        (12.0, "sortBy", 6.0),
+        (12.0, "sortLength", 4.0),
     ];
     for &(style, id, v) in cases {
         let val = [v];
@@ -138,6 +148,16 @@ fn wrap_no_leaves_holes_and_the_others_do_not() {
     let shaken = |w: f64| alpha(&run(&solid(), &[("style", &[10.0]), ("progress", &[20.0]), ("amount", &[200.0]), ("wrap", &[w])]));
     assert!(shaken(0.0) < 0.99);
     assert!((1..4).all(|w| shaken(f64::from(w)) > 0.9999));
+}
+
+#[test]
+fn ray_and_circle_sorts_can_be_limited() {
+    for shape in [1.0, 2.0] {
+        let sort = |id: &str, v: f64| run(&solid(), &[("style", &[12.0]), ("progress", &[20.0]), ("sortShape", &[shape]), (id, &[v])]);
+        let all = sort("sortSweep", 360.0);
+        assert!(sort("sortInner", 25.0) != all);
+        assert!(sort("sortSweep", 90.0) != all);
+    }
 }
 
 #[test]

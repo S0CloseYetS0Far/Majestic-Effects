@@ -52,7 +52,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_LayerMix");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 29 + 14);
+    assert_eq!(flat_len(PARAMS), 29 + 14 + 1);
 }
 
 #[test]

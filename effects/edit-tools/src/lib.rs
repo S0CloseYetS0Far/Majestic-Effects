@@ -37,16 +37,17 @@ use majestic_core::noise::{hash2, unit};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, popup, slider};
 use majestic_core::time::TimeHost;
 use majestic_core::{Error, Frame, MAX_PIXELS, Px, par};
+use std::rc::Rc;
 
 pub const MODES: &[&str] = &["Random Edits", "Reverse Edits", "Repair Frames", "Motion Detect", "Cut To Dissolve", "Field Remove"];
 
 pub const PARAMS: &[ParamDef] = &[
     popup("mode", "Edit", MODES, 0),
-    slider("segment", "Segment (frames)", 12.0, 1.0, 600.0, 1.0, 60.0, 0),
+    slider("segment", "Segment (frames)", 5.0, 1.0, 600.0, 1.0, 60.0, 0),
     slider("range", "Range (seconds)", 4.0, 0.0, 3600.0, 0.0, 30.0, 2),
     slider("threshold", "Threshold %", 12.0, 0.0, 100.0, 0.0, 50.0, 1),
-    slider("frames", "Frames (Dissolve)", 12.0, 2.0, 120.0, 2.0, 48.0, 0),
-    slider("gain", "Gain %", 400.0, 0.0, 5000.0, 0.0, 1000.0, 0),
+    slider("frames", "Frames (Dissolve)", 6.0, 2.0, 120.0, 2.0, 48.0, 0),
+    slider("gain", "Gain %", 100.0, 0.0, 5000.0, 0.0, 1000.0, 0),
     popup("motionOutput", "Motion Output", &["Matte", "Highlight", "Multiply", "Add", "Screen", "Difference", "Overlay", "Subtract"], 0),
     popup("field", "Field", &["Upper (even lines)", "Lower (odd lines)", "Both (rebuild moving areas)"], 0),
     slider("seed", "Random Seed", 0.0, 0.0, 1_000_000.0, 0.0, 1000.0, 0),
@@ -57,12 +58,14 @@ pub const PARAMS: &[ParamDef] = &[
     popup("repairWith", "Repair With", &["Cross Fade", "Motion"], 0),
     slider("delay", "Delay Frames (Motion)", 1.0, -600.0, 600.0, -12.0, 12.0, 0),
     popup("motionKind", "Motion", &["All", "Brighter", "Darker"], 0),
-    slider("motionSat", "Motion Color %", 0.0, 0.0, 400.0, 0.0, 200.0, 0),
+    slider("motionSat", "Motion Color %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
     slider("motionOffset", "Motion Offset Darks %", 0.0, -800.0, 200.0, -50.0, 50.0, 1),
     slider("cutFrame", "Cut Frame (0 = find)", 0.0, 0.0, 1_000_000.0, 0.0, 300.0, 0),
-    slider("ease", "Slow In and Out", 1.0, 0.1, 10.0, 0.5, 4.0, 2),
+    slider("ease", "Slow In and Out", 2.0, 0.1, 10.0, 0.5, 4.0, 2),
     slider("gamma", "Dissolve Gamma", 1.0, 0.1, 10.0, 0.5, 3.0, 2),
     slider("combThreshold", "Moving Threshold % (Field Both)", 5.0, 0.0, 100.0, 0.0, 30.0, 1),
+    popup("fieldSpeed", "Field Speed", &["Same Speed", "Half Speed (a frame per field)"], 0),
+    popup("fieldOrder", "Field Order (Half Speed)", &["Lower First", "Upper First"], 0),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -110,6 +113,19 @@ fn moved(a: &[Px], b: &[Px], t: f32, w: usize, h: usize) -> Vec<Px> {
     })
 }
 
+/// The even (or odd) lines of `src` kept, the others rebuilt from the lines above and below.
+fn one_field(src: &[Px], w: usize, h: usize, keep_even: bool) -> Vec<Px> {
+    par::map(w * h, |i| {
+        let (x, y) = (i % w, i / w);
+        if (y % 2 == 0) == keep_even || h < 2 {
+            return src[i];
+        }
+        let up = if y > 0 { src[(y - 1) * w + x] } else { src[(y + 1).min(h - 1) * w + x] };
+        let dn = if y + 1 < h { src[(y + 1) * w + x] } else { up };
+        [0, 1, 2, 3].map(|c| (up[c] + dn[c]) / 2.0)
+    })
+}
+
 pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
@@ -124,7 +140,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     let range = host.frame_range();
     let mut get = |t: f64| host.frame_at(t).filter(|v| v.len() == n);
     let thr = (fin(p.f("threshold"), 12.0).clamp(0.0, 100.0) / 100.0) as f32;
-    let seg = fin(p.f("segment"), 12.0).clamp(1.0, 600.0).round() / fps;
+    let seg = fin(p.f("segment"), 5.0).clamp(1.0, 600.0).round() / fps;
     let seed = fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32;
     let origin = range.map_or(0.0, |r| r.0);
     // Segments count from Edits Start.
@@ -184,10 +200,10 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         3 => {
             let delay = fin(p.f("delay"), 1.0).clamp(-600.0, 600.0).round();
             get(time - delay / fps).map(|prev| {
-                let gain = (fin(p.f("gain"), 400.0).max(0.0) / 100.0) as f32;
+                let gain = (fin(p.f("gain"), 100.0).max(0.0) / 100.0) as f32;
                 let output = p.e("motionOutput");
                 let kind = p.e("motionKind");
-                let sat = (fin(p.f("motionSat"), 0.0).clamp(0.0, 400.0) / 100.0) as f32;
+                let sat = (fin(p.f("motionSat"), 100.0).clamp(0.0, 400.0) / 100.0) as f32;
                 let offset = (fin(p.f("motionOffset"), 0.0).clamp(-800.0, 200.0) / 100.0) as f32;
                 let src: &[Px] = frame.pixels;
                 par::map(n, |i| {
@@ -221,46 +237,62 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             })
         }
         4 => {
-            let frames = fin(p.f("frames"), 12.0).clamp(2.0, 120.0).round() as i64;
+            let frames = fin(p.f("frames"), 6.0).clamp(2.0, 120.0).round() as i64;
             let half = frames / 2;
             // Consecutive frames around this one; find the biggest jump above the threshold.
             let ts: Vec<f64> = (-half..=half).map(|k| time + k as f64 / fps).collect();
-            let fs: Vec<Option<Vec<Px>>> = ts.iter().map(|t| if (*t - time).abs() < 1e-9 { Some(par::to_vec(frame.pixels)) } else { get(*t) }).collect();
-            let mut cut: Option<(usize, f32)> = None;
-            // A Cut Frame given: the first frame of the second shot.
+            let mut live = Some(frame.pixels.to_vec());
+            let mut read = |t: f64| if (t - time).abs() < 1e-9 { live.take() } else { get(t) };
+            // The pair either side of the cut: its index, how big the jump is, and both frames.
+            let mut cut: Option<(usize, f32, Rc<Vec<Px>>, Rc<Vec<Px>>)> = None;
+            // A Cut Frame given: the first frame of the second shot, and only its pair is read.
             let given = fin(p.f("cutFrame"), 0.0).clamp(0.0, 1e6).round();
             if given >= 1.0 {
                 let t = origin + given / fps;
-                cut = ts.iter().position(|v| (v - t).abs() < 0.5 / fps).filter(|i| *i > 0).map(|i| (i, 1.0));
-            }
-            for i in (1..fs.len()).filter(|_| given < 1.0) {
-                if let (Some(a), Some(b)) = (&fs[i - 1], &fs[i]) {
-                    let d = diff(a, b, w);
-                    if d > thr && cut.is_none_or(|(_, best)| d > best) {
-                        cut = Some((i, d));
+                if let Some(i) = ts.iter().position(|v| (v - t).abs() < 0.5 / fps).filter(|i| *i > 0)
+                    && let (Some(a), Some(b)) = (read(ts[i - 1]), read(ts[i]))
+                {
+                    cut = Some((i, 1.0, Rc::new(a), Rc::new(b)));
+                }
+            } else {
+                // Only the last frame and the best pair are held.
+                let mut before: Option<Rc<Vec<Px>>> = None;
+                for (i, t) in ts.iter().enumerate() {
+                    let here = read(*t).map(Rc::new);
+                    if let (Some(a), Some(b)) = (&before, &here) {
+                        let d = diff(a, b, w);
+                        if d > thr && cut.as_ref().is_none_or(|c| d > c.1) {
+                            cut = Some((i, d, a.clone(), b.clone()));
+                        }
                     }
+                    before = here;
                 }
             }
-            cut.and_then(|(i, _)| {
+            cut.map(|(i, _, before, after)| {
                 // Cut between ts[i-1] and ts[i]: dissolve across `frames` centred on it.
                 let cut_t = (ts[i - 1] + ts[i]) / 2.0;
                 let a = ((time - cut_t) * fps / frames as f64 + 0.5).clamp(0.0, 1.0) as f32;
                 // Slow In and Out: an S curve, then the gamma of the mix.
-                let ease = fin(p.f("ease"), 1.0).clamp(0.1, 10.0) as f32;
+                let ease = fin(p.f("ease"), 2.0).clamp(0.1, 10.0) as f32;
                 let gamma = fin(p.f("gamma"), 1.0).clamp(0.1, 10.0) as f32;
                 let a = if a <= 0.0 || a >= 1.0 || ease == 1.0 { a } else { a.powf(ease) / (a.powf(ease) + (1.0 - a).powf(ease)) };
                 let g = |v: f32| if gamma == 1.0 { v } else { v.max(0.0).powf(gamma) };
                 let back = |v: f32| if gamma == 1.0 { v } else { v.max(0.0).powf(1.0 / gamma) };
-                let before = fs[i - 1].as_ref()?;
-                let after = fs[i].as_ref()?;
                 // The side the current frame is on stays live; the other is held at the cut.
-                let (pre, post): (&[Px], &[Px]) = if time < cut_t { (frame.pixels, after) } else { (before, frame.pixels) };
-                Some(par::map(n, |i| {
+                let (pre, post): (&[Px], &[Px]) = if time < cut_t { (frame.pixels, &after) } else { (&before, frame.pixels) };
+                par::map(n, |i| {
                     let (x, y) = (pre[i], post[i]);
                     let mix = |c: usize| back(g(x[c]) + (g(y[c]) - g(x[c])) * a);
                     [mix(0), mix(1), mix(2), x[3] + (y[3] - x[3]) * a]
-                }))
+                })
             })
+        }
+        // Each field becomes a frame of its own: the clip at half speed, without the combing.
+        _ if p.e("fieldSpeed") == 1 => {
+            let n_out = ((time - origin) * fps + 1e-6).floor();
+            let second = n_out.rem_euclid(2.0) >= 1.0;
+            let upper = (p.e("fieldOrder") == 1) != second;
+            get(origin + (n_out / 2.0).floor() / fps).map(|src| one_field(&src, w, h, upper))
         }
         _ if p.e("field") == 2 => {
             let thr = (fin(p.f("combThreshold"), 5.0).clamp(0.0, 100.0) / 100.0) as f32;
@@ -277,19 +309,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
                 if a * b > 0.0 && a.abs().min(b.abs()) > thr { [0, 1, 2, 3].map(|j| (c[j] * 2.0 + up[j] + dn[j]) / 4.0) } else { c }
             }))
         }
-        _ => {
-            let keep_even = p.e("field") == 0;
-            let src: &[Px] = frame.pixels;
-            Some(par::map(n, |i| {
-                let (x, y) = (i % w, i / w);
-                if (y % 2 == 0) == keep_even {
-                    return src[i];
-                }
-                let up = if y > 0 { src[(y - 1) * w + x] } else { src[(y + 1).min(h - 1) * w + x] };
-                let dn = if y + 1 < h { src[(y + 1) * w + x] } else { up };
-                [0, 1, 2, 3].map(|c| (up[c] + dn[c]) / 2.0)
-            }))
-        }
+        _ => Some(one_field(frame.pixels, w, h, p.e("field") == 0)),
     };
     if let Some(o) = out {
         par::each(frame.pixels, |i, px| *px = o[i].map(|v| if v.is_finite() { v } else { 0.0 }));

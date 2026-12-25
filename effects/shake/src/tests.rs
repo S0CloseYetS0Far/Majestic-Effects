@@ -4,7 +4,9 @@ use majestic_core::params::{flat_len, manifest_json, validate, with};
 use majestic_core::testing::test_card;
 
 fn pose_at(set: &[(&str, &[f64])], t: f64) -> Pose {
-    let flat = with(PARAMS, [200.0, 100.0], set);
+    // Some rotation, at a pace 30 frames a second can follow.
+    let set = [&[("rotation", &[1.5][..]), ("frequency", &[6.0][..])], set].concat();
+    let flat = with(PARAMS, [200.0, 100.0], &set);
     pose(&Params::new(PARAMS, &flat), t, 1.0)
 }
 
@@ -22,7 +24,7 @@ fn manifest_is_what_effectcraft_accepts() {
     let v: serde_json::Value = serde_json::from_str(&manifest_json(&DEF)).unwrap();
     assert_eq!(v["name"], "M_Shake");
     assert_eq!(v["category"], "Majestic VFX");
-    assert_eq!(flat_len(PARAMS), 11 + 16);
+    assert_eq!(flat_len(PARAMS), 11 + 16 + 18);
 }
 
 #[test]
@@ -111,4 +113,28 @@ fn motion_blur_separation_and_edges() {
     };
     assert_ne!(edge(2.0), edge(1.0));
     assert_ne!(edge(3.0), edge(2.0));
+}
+
+#[test]
+fn per_axis_rates_drift_bias_distance_and_colors() {
+    let at = |set: &[(&str, &[f64])], t: f64| pose_at(set, t);
+    let base = at(&[], 0.7);
+    let x = at(&[("xFreq", &[300.0])], 0.7);
+    assert!(x.offset[0] != base.offset[0] && x.offset[1] == base.offset[1]);
+    assert_ne!(at(&[("drift", &[100.0])], 0.7).offset, base.offset);
+    let b = at(&[("centerBias", &[3.0])], 0.7);
+    assert!(b.offset[0].abs() < base.offset[0].abs());
+    assert!((at(&[("zDist", &[2.0])], 0.7).zoom - base.zoom / 2.0).abs() < 1e-5);
+    let still = |s: f64| (0..300).filter(|i| at(&[("style", &[1.0]), ("stillness", &[s])], f64::from(*i) / 30.0).offset == [0.0, 0.0]).count();
+    assert!(still(100.0) > still(50.0) && still(0.0) < still(50.0));
+    // Each colour's amount, time offset and wander pull the channels apart.
+    let card = test_card(false);
+    let split = |id: &'static str, v: f64| {
+        let v = [v];
+        let o = run(&card, &[(id, &v[..])], 0.7);
+        assert_ne!(o, run(&card, &[], 0.7), "{id}");
+    };
+    split("redAmp", 200.0);
+    split("bluePhase", 0.2);
+    split("rgbRandom", 100.0);
 }

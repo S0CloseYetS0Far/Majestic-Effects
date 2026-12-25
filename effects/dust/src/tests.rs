@@ -21,7 +21,7 @@ fn manifest_is_what_effectcraft_accepts() {
     assert_eq!(v["name"], "M_Dust");
     assert_eq!(v["category"], "Majestic VFX");
     // The first 15 values, then 23 more and the noise colour.
-    assert_eq!(flat_len(PARAMS), 15 + 23 + 4);
+    assert_eq!(flat_len(PARAMS), 15 + 25 + 4);
 }
 
 #[test]
@@ -83,4 +83,19 @@ fn each_later_control_changes_the_dust() {
     assert_ne!(noise(&[("monoNoise", &[20.0])]), dark());
     let tinted = noise(&[("colorNoise", &[20.0]), ("staticTint", &[1.0, 0.0, 0.0, 1.0])]);
     assert!(tinted.data.iter().any(|p| p[0] != 0.05) && tinted.data.iter().all(|p| p[1] == 0.05));
+}
+
+#[test]
+fn turbulence_and_flicker_vary() {
+    let img = Image { width: 120, height: 80, data: vec![[0.0, 0.0, 0.0, 1.0]; 120 * 80] };
+    let run = |set: &[(&str, &[f64])]| {
+        let flat = with(PARAMS, [120.0, 80.0], set);
+        let mut out = img.clone();
+        let mut frame = Frame { width: 120, height: 80, pixels: &mut out.data, scale: 1.0 };
+        render(&mut frame, &Params::new(PARAMS, &flat), 1.3).unwrap();
+        out
+    };
+    assert_ne!(run(&[("varyTurb", &[100.0])]), run(&[]));
+    let lit: [(&str, &[f64]); 1] = [("flicker", &[100.0])];
+    assert_ne!(run(&[lit[0], ("flickerOctaves", &[4.0])]), run(&lit));
 }

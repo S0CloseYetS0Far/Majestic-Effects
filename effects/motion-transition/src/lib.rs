@@ -27,7 +27,9 @@
 //! **Every style**: *Direction* (move the layer away, or bring it on), *Slow In* / *Slow Out*
 //! (100 % is the eased move, 0 % steady), *Amount* (how far it travels), *Blur* (motion blur).
 //! *Wrap* fills what the movement uncovers with the picture again (Parallax Strips, Hyper
-//! Push / Pull, Swish 3D). The other settings are named for the style they belong to or say what
+//! Push / Pull, Swish 3D). *Brightness* / *Mid Brightness* light the whole transition, and
+//! each style has a few finishing settings of its own (card shadow, film glow, flicker and
+//! shake, TV bars, colour stripes and jitter, lens distortion, swing scale and shear). The other settings are named for the style they belong to or say what
 //! they do: angle of the strips, order and size of the sliding strips, turns, direction, slide
 //! and shading of the card, frames and frame line of the film roll, spin, colour fringe, bright
 //! boost and camera shake of the zooms, the 3D swing, flicker rate and flashes, and the TV's
@@ -63,7 +65,7 @@ pub const PARAMS: &[ParamDef] = &[
     slider("slowIn", "Slow In %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("slowOut", "Slow Out %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
     slider("amount", "Amount %", 100.0, 0.0, 400.0, 0.0, 200.0, 0),
-    popup("wrap", "Wrap", WRAPS, 0),
+    popup("wrap", "Wrap", WRAPS, 2),
     slider("angle", "Strip Angle", 0.0, -36000.0, 36000.0, -180.0, 180.0, 1),
     popup("order", "Slide Order", &["Top Down", "Bottom Up", "Random", "Center Out", "Edges In"], 0),
     popup("slideMode", "Slide Ways", &["Alternate", "Same Way"], 0),
@@ -92,6 +94,28 @@ pub const PARAMS: &[ParamDef] = &[
     slider("tvRoll", "TV Vertical Roll %", 50.0, 0.0, 1000.0, 0.0, 200.0, 0),
     slider("tvTear", "TV Horizontal Tear %", 50.0, 0.0, 400.0, 0.0, 200.0, 0),
     slider("tvGhost", "TV Ghost %", 40.0, 0.0, 200.0, 0.0, 100.0, 0),
+    // 1.23.0
+    slider("brightness", "Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("midBrightness", "Mid Brightness %", 100.0, 0.0, 1000.0, 0.0, 300.0, 0),
+    slider("swingScale", "Swing Scale %", 100.0, 1.0, 1000.0, 10.0, 300.0, 0),
+    slider("swingShear", "Swing Shear %", 0.0, -400.0, 400.0, -100.0, 100.0, 0),
+    slider("lensDistort", "Zoom Lens Distortion %", 0.0, -400.0, 400.0, -100.0, 100.0, 0),
+    slider("shakeRate", "Camera Shake Rate", 30.0, 0.0, 1000.0, 1.0, 60.0, 1),
+    slider("boostThreshold", "Boost Threshold %", 50.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("darken", "Darken Darks %", 0.0, 0.0, 400.0, 0.0, 100.0, 0),
+    slider("cardShadow", "Card Shadow Opacity %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("cardShadowSoft", "Card Shadow Softness %", 4.0, 0.0, 100.0, 0.0, 30.0, 1),
+    slider("cardShadowX", "Card Shadow Shift X %", 3.0, -200.0, 200.0, -30.0, 30.0, 1),
+    slider("cardShadowY", "Card Shadow Shift Y %", 3.0, -200.0, 200.0, -30.0, 30.0, 1),
+    slider("filmGlow", "Film Glow %", 0.0, 0.0, 1000.0, 0.0, 200.0, 0),
+    slider("filmGlowWidth", "Film Glow Width %", 22.0, 0.0, 100.0, 0.0, 60.0, 1),
+    slider("filmFlicker", "Film Flicker %", 0.0, 0.0, 100.0, 0.0, 100.0, 0),
+    slider("filmShake", "Film Shake %", 0.0, 0.0, 400.0, 0.0, 100.0, 0),
+    slider("stripStagger", "Strip Stagger %", 40.0, 0.0, 95.0, 0.0, 95.0, 0),
+    slider("stripShift", "Strip Shift %", 0.0, -1000.0, 1000.0, -100.0, 100.0, 0),
+    slider("tvBars", "TV Bars %", 0.0, 0.0, 400.0, 0.0, 100.0, 0),
+    slider("tvStripes", "TV Color Stripes %", 0.0, 0.0, 400.0, 0.0, 100.0, 0),
+    slider("tvJitter", "TV Jitter", 0.0, 0.0, 1000.0, 0.0, 100.0, 1),
 ];
 
 pub const DEF: EffectDef = EffectDef {
@@ -127,6 +151,18 @@ fn fade_from(p: f32, from: f32) -> f32 {
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
+    draw(frame, p, time)?;
+    let pct = |id: &str| (p.f(id).clamp(0.0, 1000.0) / 100.0) as f32;
+    let (base, at_mid) = (pct("brightness"), pct("midBrightness"));
+    let env = (progress(p.f("progress")) * std::f32::consts::PI).sin().max(0.0);
+    let gain = base * (1.0 + (at_mid - 1.0) * env);
+    if gain.is_finite() && gain != 1.0 {
+        majestic_core::par::each(frame.pixels, |_, px| *px = [px[0] * gain, px[1] * gain, px[2] * gain, px[3]]);
+    }
+    Ok(())
+}
+
+fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
         return Err(Error::TooLarge);
@@ -157,7 +193,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let e = curve(pr, slow_in, slow_out);
     let before = |d: f32| curve(pr - d, slow_in, slow_out);
     let amount = pct("amount", 100.0, 400.0);
-    let wrap = Wrap::from_index(p.e("wrap").min(2));
+    // Only these styles read past the frame.
+    let wrap = if matches!(style, 4 | 5 | 6 | 8) { Wrap::from_index(p.e("wrap").min(2)) } else { Wrap::No };
     // Something of the picture may be left near the end when it does not travel the whole way
     // or wraps around: fade it out then.
     let leftover = if amount < 1.0 || wrap != Wrap::No { fade_from(pr, 0.6) } else { 1.0 };
@@ -195,13 +232,36 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let rolls = num("rolls", 1.0, 1.0, 100.0).round();
         let line = pct("frameLine", 10.0, 100.0);
         film_roll(frame.pixels, w, h, e, before(0.02), blur, line, rolls);
+        let flick = pct("filmFlicker", 0.0, 100.0);
+        let shake = pct("filmShake", 0.0, 400.0) * hf * 0.03 * mid;
+        let tick = (time * 24.0).floor() as i64 as u32;
+        let jump = |k: u32| (unit(hash2(tick, k, seed)) - 0.5) * 2.0;
+        film_finish(
+            frame.pixels,
+            w,
+            h,
+            pct("filmGlow", 0.0, 1000.0) * mid,
+            pct("filmGlowWidth", 22.0, 100.0) * wf,
+            1.0 + jump(0xf11c) * flick * 0.5 * (mid * 4.0).min(1.0),
+            [(jump(0x5a) * shake * 0.5).round() as isize, (jump(0x5b) * shake).round() as isize],
+        );
         return Ok(());
     }
     let src = Padded::of(w, h, frame.pixels, if wrap == Wrap::No { Edge::Transparent } else { Edge::Repeat });
     // Only the styles that wrap read past the frame through this.
-    let at = |x: f32, y: f32| src.at(wrap.fold(x, wf), wrap.fold(y, hf));
-    let edgeless = if wrap == Wrap::No { None } else { Some(Padded::of(w, h, frame.pixels, Edge::Transparent)) };
-    let plain = edgeless.as_ref().unwrap_or(&src);
+    // Most samples are inside the frame: they skip the fold (a library call on some processors).
+    // ([`Wrap::fold`] with the floor done in integers.)
+    let fold = |v: f32, n: f32| {
+        if (v >= 0.0 && v <= n) || wrap == Wrap::No {
+            return v;
+        }
+        let period = if wrap == Wrap::Tile { n } else { 2.0 * n };
+        let turns = v / period;
+        let whole = turns as i32 as f32;
+        let u = v - if whole > turns { whole - 1.0 } else { whole } * period;
+        if wrap == Wrap::Reflect && u > n { period - u } else { u }
+    };
+    let at = |x: f32, y: f32| src.at(fold(x, wf), fold(y, hf));
     // Motion-blur samples along the way: (offset fraction, weight).
     let speed_blur = |v: f32| ((v * blur / 3.0).ceil() as usize).clamp(1, 16);
 
@@ -240,6 +300,9 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let tv_tear = pct("tvTear", 50.0, 400.0) * wf * 0.08 * mid;
     let tv_ghost = pct("tvGhost", 40.0, 200.0) * mid;
     let frame_no = (time * 30.0).floor() as i64 as u32;
+    let tv_bars = pct("tvBars", 0.0, 400.0) * mid;
+    let tv_stripes = pct("tvStripes", 0.0, 400.0) * mid;
+    let tv_jitter = num("tvJitter", 0.0, 0.0, 1000.0) * s * mid;
 
     // Strips: `u` runs along them, `v` across, both measured from one corner of the turned frame.
     let along = (wf * acs).abs() + (hf * asn).abs();
@@ -247,6 +310,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let order = p.e("order").min(4);
     let vary = pct("sizeVary", 0.0, 90.0);
     let same_way = p.e("slideMode") == 1;
+    let stagger = pct("stripStagger", 40.0, 95.0).min(0.95);
+    let strip_shift = num("stripShift", 0.0, -1000.0, 1000.0) / 100.0 * strip;
     let speed_vary = pct("speedVary", 100.0, 200.0);
     let parallax_fade = fade_from(pr, 0.85);
 
@@ -255,12 +320,18 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (hx, hy) = (centre[0] as f32, centre[1] as f32);
     let boost = pct("boost", 30.0, 400.0) * mid;
     let jolt = pct("camShake", 0.0, 400.0) * diag * 0.03 * mid;
+    let shake_no = (time * f64::from(num("shakeRate", 30.0, 0.0, 1000.0))).floor() as i64 as u32;
     let jolt = [
-        (unit(hash2(frame_no, 0x51, seed)) - 0.5) * 2.0 * jolt,
-        (unit(hash2(frame_no, 0x52, seed)) - 0.5) * 2.0 * jolt,
+        (unit(hash2(shake_no, 0x51, seed)) - 0.5) * 2.0 * jolt,
+        (unit(hash2(shake_no, 0x52, seed)) - 0.5) * 2.0 * jolt,
     ];
-    // The taps of the zoom: (scale, sin, cos) along the motion since a moment ago.
-    let zoom: Vec<(f32, f32, f32)> = if style == 5 || style == 6 {
+    let threshold = pct("boostThreshold", 50.0, 100.0);
+    let darken = pct("darken", 0.0, 400.0) * mid;
+    let lens = num("lensDistort", 0.0, -400.0, 400.0) / 100.0 * 1.2 * mid / (diag * diag);
+    let swing_scale = 1.0 + (pct("swingScale", 100.0, 1000.0).max(0.01) - 1.0) * e * amount.min(1.0);
+    let shear = num("swingShear", 0.0, -400.0, 400.0) / 100.0 * e * amount;
+    // The taps of the zoom: (sin, cos) over the scale, along the motion since a moment ago.
+    let zoom: Vec<(f32, f32)> = if style == 5 || style == 6 {
         let sc = if style == 5 { (1.0 - e * 0.98 * amount).max(0.02) } else { 1.0 + e * e * 12.0 * amount };
         let vel = if style == 5 { 0.98 } else { 24.0 * e } * 0.05 * blur * amount;
         let spin = (e - before(0.03)) * rotate * blur;
@@ -269,7 +340,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             .map(|k| {
                 let t = (k as f32 + 0.5) / n as f32 - 0.5;
                 let (sn, cs) = (rotate * e + spin * t).sin_cos();
-                (sc * (1.0 + vel * t), sn, cs)
+                let near = 1.0 / (sc * (1.0 + vel * t));
+                (near * sn, near * cs)
             })
             .collect()
     } else {
@@ -280,7 +352,12 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     if style == 0 {
         // Its own loop: the default style stays as fast as it can.
         let card = Card { sin: flip_sin, cos: flip_cos, f: focal, centre: [cx, cy], upright, slide: flip_shift, shadow, fade: flip_fade };
-        card.draw(frame.pixels, w, plain);
+        card.draw(frame.pixels, w, &src);
+        let opacity = pct("cardShadow", 0.0, 100.0);
+        if opacity > 0.0 {
+            let shift = [num("cardShadowX", 3.0, -200.0, 200.0) / 100.0 * wf, num("cardShadowY", 3.0, -200.0, 200.0) / 100.0 * hf];
+            card_shadow(frame.pixels, w, h, opacity, pct("cardShadowSoft", 4.0, 100.0) * wf * 0.5, shift.map(|v| (v * e).round() as isize));
+        }
         return Ok(());
     }
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
@@ -300,20 +377,31 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                             let n = unit(hash2(row, frame_no, seed ^ 0x7ea4)) - 0.5;
                             qx += tv_tear * (n * n * n * 8.0 + 0.3 * sin_turns(y / hf * 3.0 + pr * 5.0));
                         }
+                        if tv_jitter > 0.0 {
+                            qx += tv_jitter * (unit(hash2((y / s.max(1.0)) as u32, frame_no, seed ^ 0x717)) - 0.5) * 2.0;
+                        }
                     }
-                    let mut q = plain.at(qx, qy);
+                    let mut q = src.at(qx, qy);
                     if tv_ghost > 0.0 {
-                        let g = plain.at(qx - wf * 0.06, qy);
+                        let g = src.at(qx - wf * 0.06, qy);
                         for c in 0..4 {
                             q[c] = (q[c] + g[c] * tv_ghost * 0.5) / (1.0 + tv_ghost * 0.5);
                         }
                     }
                     let glow = 1.0 + 2.0 * (pr / 0.6).min(1.0);
                     let n = (unit(hash2(i as u32 + y0 as u32 * w as u32, (pr * 997.0) as u32, seed)) - 0.5) * pr * tv_static;
-                    [(q[0] * glow + n * q[3]).max(0.0), (q[1] * glow + n * q[3]).max(0.0), (q[2] * glow + n * q[3]).max(0.0), q[3]]
+                    let mut out = [(q[0] * glow + n * q[3]).max(0.0), (q[1] * glow + n * q[3]).max(0.0), (q[2] * glow + n * q[3]).max(0.0), q[3]];
+                    if tv_bars > 0.0 || tv_stripes > 0.0 {
+                        let bar = 1.0 + tv_bars * 0.6 * sin_turns(y / hf * 2.0 - pr * 7.0);
+                        for (c, v) in out.iter_mut().take(3).enumerate() {
+                            let stripe = tv_stripes * 0.4 * sin_turns(y / hf * 9.0 + pr * 4.0 + c as f32 / 3.0);
+                            *v = (*v * bar + stripe * q[3]).max(0.0);
+                        }
+                    }
+                    out
                 }
                 3 => {
-                    let v = -dx * asn + dy * acs + across / 2.0;
+                    let v = -dx * asn + dy * acs + across / 2.0 + strip_shift;
                     let mut row = (v / strip).floor();
                     if vary > 0.0 {
                         let edge = |k: f32| (k + (unit(hash2(k as i32 as u32, 0x3e, seed)) - 0.5) * vary) * strip;
@@ -331,7 +419,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         4 => 1.0 - (2.0 * d - 1.0).abs(),
                         _ => d,
                     };
-                    let t = ((pr - d * 0.4) / 0.6).clamp(0.0, 1.0);
+                    let t = ((pr - d * stagger) / (1.0 - stagger)).clamp(0.0, 1.0);
                     let way = if same_way || (row as i64).rem_euclid(2) == 0 { 1.0 } else { -1.0 };
                     let reach = along * 1.05 * way * amount;
                     let off = curve(t, slow_in, slow_out) * reach;
@@ -340,7 +428,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     let mut acc = [0.0f32; 4];
                     for k in 0..n {
                         let back = off - moved * blur.min(2.0) * 0.5 * k as f32 / n as f32;
-                        let q = plain.at(x - back * acs, y - back * asn);
+                        let q = src.at(x - back * acs, y - back * asn);
                         for c in 0..4 {
                             acc[c] += q[c];
                         }
@@ -370,12 +458,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     let mut acc = [0.0f32; 4];
                     for pose in &poses {
                         if let Some((a, b, shade)) = pose.map_fast(dx, dy, focal) {
-                            let mut q = at(cx + a, cy + b);
-                            if fringe > 0.0 {
-                                let k = fringe * 0.08 * mid;
-                                q[0] = at(cx + a * (1.0 + k), cy + b * (1.0 + k))[0];
-                                q[2] = at(cx + a * (1.0 - k), cy + b * (1.0 - k))[2];
-                            }
+                            let (a, b) = if swing_scale == 1.0 && shear == 0.0 { (a, b) } else { ((a - shear * b) / swing_scale, b / swing_scale) };
+                            let q = at(cx + a, cy + b);
                             acc = [acc[0] + q[0] * shade, acc[1] + q[1] * shade, acc[2] + q[2] * shade, acc[3] + q[3]];
                         }
                     }
@@ -384,25 +468,24 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 }
                 _ => {
                     // Push: shrink to nothing; Pull: grow past the camera.
-                    let (rx, ry) = (x - hx + jolt[0], y - hy + jolt[1]);
+                    let (mut rx, mut ry) = (x - hx + jolt[0], y - hy + jolt[1]);
+                    if lens != 0.0 {
+                        let bend = (1.0 + lens * (rx * rx + ry * ry)).max(0.05);
+                        (rx, ry) = (rx * bend, ry * bend);
+                    }
                     let mut acc = [0.0f32; 4];
-                    for &(sc, sn, cs) in &zoom {
-                        let (qx, qy) = ((rx * cs + ry * sn) / sc, (ry * cs - rx * sn) / sc);
-                        let mut q = at(hx + qx, hy + qy);
-                        if fringe > 0.0 {
-                            let k = fringe * 0.08 * mid;
-                            q[0] = at(hx + qx * (1.0 - k), hy + qy * (1.0 - k))[0];
-                            q[2] = at(hx + qx * (1.0 + k), hy + qy * (1.0 + k))[2];
-                        }
+                    for &(sn, cs) in &zoom {
+                        let (qx, qy) = (rx * cs + ry * sn, ry * cs - rx * sn);
+                        let q = at(hx + qx, hy + qy);
                         for c in 0..4 {
                             acc[c] += q[c];
                         }
                     }
                     let k = zoom_fade / zoom.len().max(1) as f32;
                     let mut q = acc.map(|v| v * k);
-                    if boost > 0.0 && q[3] > 1e-6 {
+                    if (boost > 0.0 || darken > 0.0) && q[3] > 1e-6 {
                         let l = (0.2126 * q[0] + 0.7152 * q[1] + 0.0722 * q[2]) / q[3];
-                        let gain = 1.0 + boost * 4.0 * (l - 0.5).max(0.0);
+                        let gain = (1.0 + boost * 4.0 * (l - threshold).max(0.0)) * (1.0 - darken * 2.0 * (threshold - l).max(0.0)).max(0.0);
                         for v in q.iter_mut().take(3) {
                             *v *= gain;
                         }
@@ -413,7 +496,78 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             *o = px.map(|v| if v.is_finite() { v } else { 0.0 });
         }
     });
+    // The colour fringe: red and blue scaled about the centre of the movement, once, after the
+    // blur (the same picture as fringing every blur sample, a third of the samples).
+    let k = fringe * 0.08 * mid;
+    if k > 0.0 && (style == 5 || style == 6) {
+        colour_fringe(frame.pixels, w, h, [hx, hy], 1.0 - k, 1.0 + k);
+    }
+    if k > 0.0 && style == 8
+        && let Some(pose) = poses.last() {
+            let near = focal / (focal + pose.c[2]).max(focal * 0.05);
+            colour_fringe(frame.pixels, w, h, [cx + pose.c[0] * near, cy + pose.c[1] * near], 1.0 + k, 1.0 - k);
+        }
     Ok(())
+}
+
+/// Red read `red` times as far from `c`, blue `blue` times.
+fn colour_fringe(px: &mut [Px], w: usize, h: usize, c: [f32; 2], red: f32, blue: f32) {
+    let src = Padded::of(w, h, px, Edge::Repeat);
+    majestic_core::par::rows(px, w, |y0, band| {
+        for (i, o) in band.iter_mut().enumerate() {
+            let (dx, dy) = ((i % w) as f32 + 0.5 - c[0], (y0 + i / w) as f32 + 0.5 - c[1]);
+            o[0] = src.at(c[0] + dx * red, c[1] + dy * red)[0];
+            o[2] = src.at(c[0] + dx * blue, c[1] + dy * blue)[2];
+        }
+    });
+}
+
+/// A black shadow of the card, moved by `shift` px and softened, laid under it.
+fn card_shadow(px: &mut [Px], w: usize, h: usize, opacity: f32, soft: f32, shift: [isize; 2]) {
+    let mut a = vec![0.0f32; w * h];
+    majestic_core::par::each(&mut a, |i, v| {
+        let (x, y) = ((i % w) as isize - shift[0], (i / w) as isize - shift[1]);
+        if (0..w as isize).contains(&x) && (0..h as isize).contains(&y) {
+            *v = px[y as usize * w + x as usize][3];
+        }
+    });
+    majestic_core::blur::gaussian1(&mut a, w, h, f64::from(soft) / 2.0, f64::from(soft) / 2.0);
+    majestic_core::par::each(px, |i, p| p[3] += a[i] * opacity * (1.0 - p[3]).max(0.0));
+}
+
+/// The film's glow around its brights, its flicker (`gain`) and its shake (`jump` px).
+fn film_finish(px: &mut [Px], w: usize, h: usize, glow: f32, width: f32, gain: f32, jump: [isize; 2]) {
+    if glow > 0.0 {
+        // Glow is soft: a quarter-size copy is enough.
+        let (half, hw, hh) = majestic_core::stylize::halve(px, w, h);
+        let (mut small, sw, sh) = majestic_core::stylize::halve(&half, hw, hh);
+        for v in &mut small {
+            let l = 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+            let k = (l - 0.5).max(0.0) * 2.0 / l.max(1e-6);
+            *v = [v[0] * k, v[1] * k, v[2] * k, 0.0];
+        }
+        let mut img = majestic_core::Image { width: sw, height: sh, data: small };
+        let sigma = f64::from(width) / 16.0;
+        majestic_core::blur::gaussian(&mut img, sigma, sigma);
+        let src = Padded::new(&img, Edge::Repeat);
+        majestic_core::par::each(px, |i, p| {
+            let g = src.at(((i % w) as f32 + 0.5) / 4.0, ((i / w) as f32 + 0.5) / 4.0);
+            for c in 0..3 {
+                p[c] += g[c] * glow;
+            }
+        });
+    }
+    if gain != 1.0 {
+        majestic_core::par::each(px, |_, p| *p = [p[0] * gain, p[1] * gain, p[2] * gain, p[3]]);
+    }
+    if jump != [0, 0] {
+        let src = majestic_core::par::to_vec(px);
+        majestic_core::par::each(px, |i, p| {
+            let x = ((i % w) as isize + jump[0]).clamp(0, w as isize - 1) as usize;
+            let y = ((i / w) as isize + jump[1]).clamp(0, h as isize - 1) as usize;
+            *p = src[y * w + x];
+        });
+    }
 }
 
 /// Card Flip's turned card.
