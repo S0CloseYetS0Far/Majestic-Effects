@@ -32,7 +32,7 @@
 use majestic_core::color::LUMA_709;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, layer, popup, slider};
 use majestic_core::time::TimeHost;
-use majestic_core::{Error, Frame, MAX_PIXELS, Px};
+use majestic_core::{Error, Frame, MAX_PIXELS, Px, par};
 
 pub const PARAMS: &[ParamDef] = &[
     popup("mode", "Mode", &["Remove", "Match", "Match Layer"], 0),
@@ -85,6 +85,14 @@ pub fn weighted_means(px: &[Px], w: usize, matte: Option<&[f32]>) -> [f64; 4] {
     s.map(|v| v / n.max(1.0))
 }
 
+fn apply(pixels: &mut [Px], g: [f32; 3]) {
+    par::each(pixels, |_, px| {
+        for c in 0..3 {
+            px[c] = (px[c] * g[c]).max(0.0);
+        }
+    });
+}
+
 pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost) -> Result<(), Error> {
     let (w, h) = (frame.width, frame.height);
     if w.saturating_mul(h) > MAX_PIXELS {
@@ -106,14 +114,11 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             return None;
         }
         let m = host.layer_at("matte", t).filter(|v| v.len() == n)?;
-        Some(
-            m.iter()
-                .map(|q| {
-                    let v = if use_luma { (LUMA_709[0] * q[0] + LUMA_709[1] * q[1] + LUMA_709[2] * q[2]).clamp(0.0, 1.0) } else { q[3].clamp(0.0, 1.0) };
-                    if invert { 1.0 - v } else { v }
-                })
-                .collect(),
-        )
+        Some(par::map(m.len(), |i| {
+            let q = m[i];
+            let v = if use_luma { (LUMA_709[0] * q[0] + LUMA_709[1] * q[1] + LUMA_709[2] * q[2]).clamp(0.0, 1.0) } else { q[3].clamp(0.0, 1.0) };
+            if invert { 1.0 - v } else { v }
+        }))
     };
     let mode = p.e("mode").min(2);
     if mode == 2 {
@@ -127,11 +132,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         let gain = |c: usize| (mm[c] / level) as f32;
         let g = if p.b("perChannel") { [gain(0), gain(1), gain(2)] } else { [gain(3); 3] };
         let g = g.map(|v| 1.0 + (v.clamp(0.0, 8.0) - 1.0) * strength);
-        for px in frame.pixels.iter_mut() {
-            for c in 0..3 {
-                px[c] = (px[c] * g[c]).max(0.0);
-            }
-        }
+        apply(frame.pixels, g);
         return Ok(());
     }
     let mt = matte_at(host, time);
@@ -165,11 +166,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     let gain = |c: usize| if here[c] > 1e-6 { (target[c] / here[c]) as f32 } else { 1.0 };
     let g = if p.b("perChannel") { [gain(0), gain(1), gain(2)] } else { [gain(3); 3] };
     let g = g.map(|v| 1.0 + (v.clamp(0.0, 8.0) - 1.0) * strength);
-    for px in frame.pixels.iter_mut() {
-        for c in 0..3 {
-            px[c] = (px[c] * g[c]).max(0.0);
-        }
-    }
+    apply(frame.pixels, g);
     Ok(())
 }
 

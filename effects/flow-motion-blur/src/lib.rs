@@ -282,7 +282,7 @@ pub fn blur(
     let img = Image::from_pixels(w, h, frame.pixels);
     let samples = p.f("samples").round().clamp(2.0, 128.0) as usize;
     let out = flow::path_blur(&img, &ahead, &behind, shutter, samples, edge);
-    frame.pixels.copy_from_slice(&out);
+    majestic_core::par::copy(frame.pixels, &out);
     Ok(())
 }
 

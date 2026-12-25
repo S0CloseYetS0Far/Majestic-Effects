@@ -11,51 +11,38 @@ fn luma(c: [f32; 3]) -> f32 {
 /// Box means of (r, g, b, luma, luma²) over the `k × k` window whose top-left corner is each
 /// pixel (edges repeated), from running sums along rows then columns.
 pub fn box_means(c: &[[f32; 3]], w: usize, h: usize, k: usize) -> Vec<[f32; 5]> {
-    let vals: Vec<[f32; 5]> = c.iter().map(|v| {
-        let l = luma(*v);
+    let vals = crate::par::map(w * h, |i| {
+        let v = c[i];
+        let l = luma(v);
         [v[0], v[1], v[2], l, l * l]
-    }).collect();
-    let at = |v: &Vec<[f32; 5]>, x: usize, y: usize| v.get(y.min(h - 1) * w + x.min(w - 1)).copied().unwrap_or([0.0; 5]);
-    // Rows: mean of x .. x + k.
-    let mut rows = vec![[0.0f32; 5]; w * h];
-    for y in 0..h {
-        let mut acc = [0.0f64; 5];
-        for x in 0..k {
-            let v = at(&vals, x, y);
-            for c in 0..5 {
-                acc[c] += f64::from(v[c]);
+    });
+    // Rows, then columns as the rows of the transpose.
+    let rows = crate::blur::transposed(&line_means(&vals, w, k), w, h);
+    crate::blur::transposed(&line_means(&rows, h, k), h, w)
+}
+
+/// The mean of `x .. x + k` at every `x` of every line (`len` long, the last value repeated).
+fn line_means(src: &[[f32; 5]], len: usize, k: usize) -> Vec<[f32; 5]> {
+    let mut out = vec![[0.0f32; 5]; src.len()];
+    crate::par::rows(&mut out, len, |y0, band| {
+        for (i, row) in band.chunks_exact_mut(len).enumerate() {
+            let line = &src[(y0 + i) * len..(y0 + i + 1) * len];
+            let mut acc = [0.0f64; 5];
+            for x in 0..k {
+                let v = line[x.min(len - 1)];
+                for c in 0..5 {
+                    acc[c] += f64::from(v[c]);
+                }
             }
-        }
-        for x in 0..w {
-            if let Some(o) = rows.get_mut(y * w + x) {
+            for (x, o) in row.iter_mut().enumerate() {
                 *o = acc.map(|a| (a / k as f64) as f32);
-            }
-            let (add, sub) = (at(&vals, x + k, y), at(&vals, x, y));
-            for c in 0..5 {
-                acc[c] += f64::from(add[c]) - f64::from(sub[c]);
-            }
-        }
-    }
-    // Columns.
-    let mut out = vec![[0.0f32; 5]; w * h];
-    for x in 0..w {
-        let mut acc = [0.0f64; 5];
-        for y in 0..k {
-            let v = at(&rows, x, y);
-            for c in 0..5 {
-                acc[c] += f64::from(v[c]);
+                let (add, sub) = (line[(x + k).min(len - 1)], line[x]);
+                for c in 0..5 {
+                    acc[c] += f64::from(add[c]) - f64::from(sub[c]);
+                }
             }
         }
-        for y in 0..h {
-            if let Some(o) = out.get_mut(y * w + x) {
-                *o = acc.map(|a| (a / k as f64) as f32);
-            }
-            let (add, sub) = (at(&rows, x, y + k), at(&rows, x, y));
-            for c in 0..5 {
-                acc[c] += f64::from(add[c]) - f64::from(sub[c]);
-            }
-        }
-    }
+    });
     out
 }
 
@@ -67,8 +54,7 @@ pub fn kuwahara(c: &[[f32; 3]], w: usize, h: usize, r: usize) -> Vec<[f32; 3]> {
         let (x, y) = (x.clamp(0, w as isize - 1) as usize, y.clamp(0, h as isize - 1) as usize);
         m.get(y * w + x).copied().unwrap_or([0.0; 5])
     };
-    (0..w * h)
-        .map(|i| {
+    crate::par::map(w * h, |i| {
             let (x, y) = ((i % w) as isize, (i / w) as isize);
             let r = r as isize;
             let mut best = ([0.0f32; 3], f32::INFINITY);
@@ -81,7 +67,6 @@ pub fn kuwahara(c: &[[f32; 3]], w: usize, h: usize, r: usize) -> Vec<[f32; 3]> {
             }
             best.0
         })
-        .collect()
 }
 
 fn straight(p: &Px) -> [f32; 3] {
@@ -158,53 +143,52 @@ pub fn sort_line(line: &mut [Px], lo: f32, hi: f32, which: usize, max_len: usize
 /// `r` px each way (three passes), which steadies the direction in flat or noisy areas.
 pub fn orientation(l: &[f32], w: usize, h: usize, r: usize) -> Vec<[f32; 2]> {
     let at = |x: isize, y: isize| l.get(y.clamp(0, h as isize - 1) as usize * w + x.clamp(0, w as isize - 1) as usize).copied().unwrap_or(0.0);
-    let mut t: Vec<[f32; 3]> = (0..w * h)
-        .map(|i| {
+    let mut t: Vec<[f32; 3]> = crate::par::map(w * h, |i| {
             let (x, y) = ((i % w) as isize, (i / w) as isize);
             let (gx, gy) = ((at(x + 1, y) - at(x - 1, y)) * 0.5, (at(x, y + 1) - at(x, y - 1)) * 0.5);
             [gx * gx, gy * gy, gx * gy]
-        })
-        .collect();
+        });
     let r = r.max(1);
     for _ in 0..3 {
         t = box3(&t, w, h, r);
     }
-    t.iter()
-        .map(|m| {
+    crate::par::map(t.len(), |i| {
+            let m = t[i];
             // Main eigenvector angle of [[a, c], [c, b]]: ½·atan2(2c, a − b); the tangent is
             // 90° from it.
             let ang = 0.5 * (2.0 * m[2]).atan2(m[0] - m[1]) + std::f32::consts::FRAC_PI_2;
             [ang.cos(), ang.sin()]
         })
-        .collect()
 }
 
 /// A box average of `src` over `(2r + 1)²`, edges repeated (running sums, any radius).
 fn box3(src: &[[f32; 3]], w: usize, h: usize, r: usize) -> Vec<[f32; 3]> {
-    let pass = |inp: &[[f32; 3]], len: usize, lines: usize, idx: &dyn Fn(usize, usize) -> usize| -> Vec<[f32; 3]> {
+    let pass = |inp: &[[f32; 3]], len: usize| -> Vec<[f32; 3]> {
         let mut out = vec![[0.0f32; 3]; inp.len()];
         let n = (2 * r + 1) as f32;
-        for line in 0..lines {
-            let get = |i: isize| inp[idx(line, i.clamp(0, len as isize - 1) as usize)];
-            let mut acc = [0.0f32; 3];
-            for i in -(r as isize)..=(r as isize) {
-                let v = get(i);
-                for c in 0..3 {
-                    acc[c] += v[c];
+        crate::par::rows(&mut out, len, |y0, band| {
+            for (j, row) in band.chunks_exact_mut(len).enumerate() {
+                let line = &inp[(y0 + j) * len..(y0 + j + 1) * len];
+                let mut acc = [0.0f32; 3];
+                for i in -(r as isize)..=(r as isize) {
+                    let v = line[i.clamp(0, len as isize - 1) as usize];
+                    for c in 0..3 {
+                        acc[c] += v[c];
+                    }
+                }
+                for (i, o) in row.iter_mut().enumerate() {
+                    *o = acc.map(|v| v / n);
+                    let (add, sub) = (line[(i + r + 1).min(len - 1)], line[i.saturating_sub(r)]);
+                    for c in 0..3 {
+                        acc[c] += add[c] - sub[c];
+                    }
                 }
             }
-            for i in 0..len {
-                out[idx(line, i)] = acc.map(|v| v / n);
-                let (add, sub) = (get(i as isize + r as isize + 1), get(i as isize - r as isize));
-                for c in 0..3 {
-                    acc[c] += add[c] - sub[c];
-                }
-            }
-        }
+        });
         out
     };
-    let a = pass(src, w, h, &|line, i| line * w + i);
-    pass(&a, h, w, &|line, i| i * w + line)
+    let a = crate::blur::transposed(&pass(src, w), w, h);
+    crate::blur::transposed(&pass(&a, h), h, w)
 }
 
 /// Line-integral smearing: each pixel of `img` (`w × h`, any `N` channels) averaged along its
@@ -270,8 +254,9 @@ mod stroke_tests {
 pub fn halve<const N: usize>(img: &[[f32; N]], w: usize, h: usize) -> (Vec<[f32; N]>, usize, usize) {
     let (sw, sh) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
     let mut out = vec![[0.0f32; N]; sw * sh];
-    for y in 0..sh {
-        for x in 0..sw {
+    crate::par::rows(&mut out, sw, |y0, band| {
+        for (i, o) in band.iter_mut().enumerate() {
+            let (x, y) = (i % sw, y0 + i / sw);
             let mut acc = [0.0f32; N];
             for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                 let (xx, yy) = ((2 * x + dx).min(w - 1), (2 * y + dy).min(h - 1));
@@ -280,9 +265,9 @@ pub fn halve<const N: usize>(img: &[[f32; N]], w: usize, h: usize) -> (Vec<[f32;
                     acc[c] += v[c];
                 }
             }
-            out[y * sw + x] = acc.map(|v| v * 0.25);
+            *o = acc.map(|v| v * 0.25);
         }
-    }
+    });
     (out, sw, sh)
 }
 

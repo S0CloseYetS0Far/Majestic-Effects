@@ -136,7 +136,11 @@ pub struct Padded {
 
 impl Padded {
     pub fn new(img: &Image, edge: Edge) -> Padded {
-        let (w, h) = (img.width, img.height);
+        Padded::of(img.width, img.height, &img.data, edge)
+    }
+
+    /// [`Padded::new`] straight from a frame's pixels (`w × h`): one copy instead of two.
+    pub fn of(w: usize, h: usize, pixels: &[Px], edge: Edge) -> Padded {
         let (pw, ph) = (w + 2, h + 2);
         let mut data = vec![[0.0f32; 4]; pw * ph];
         if w > 0 && h > 0 {
@@ -151,7 +155,7 @@ impl Padded {
                         continue;
                     }
                     let y = py.saturating_sub(1).min(h - 1);
-                    let Some(src) = img.data.get(y * w..y * w + w) else {
+                    let Some(src) = pixels.get(y * w..y * w + w) else {
                         continue;
                     };
                     if let Some(mid) = dst.get_mut(1..=w) {

@@ -498,7 +498,7 @@ pub fn render(
         }
     }
     if out.data.len() == frame.pixels.len() {
-        frame.pixels.copy_from_slice(&out.data);
+        majestic_core::par::copy(frame.pixels, &out.data);
     }
     Ok(())
 }

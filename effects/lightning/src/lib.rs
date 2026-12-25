@@ -29,7 +29,7 @@
 use majestic_core::glow::{glow, layer_sigmas, layer_weights, levels};
 use majestic_core::noise::{hash2, hash32, unit};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, point, popup, slider};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS, par};
 
 pub const PARAMS: &[ParamDef] = &[
     point("start", "Start", [0.2, 0.3]),
@@ -124,28 +124,31 @@ pub fn segments(start: [f32; 2], end: [f32; 2], detail: u32, wiggle: f32, branch
 /// The segments drawn as anti-aliased lines (the brightest wins where they overlap).
 pub fn draw(segs: &[Seg], w: usize, h: usize) -> Vec<f32> {
     let mut img = vec![0.0f32; w * h];
-    for s in segs {
-        let r = s.width / 2.0;
-        let (x0, x1) = ((s.a[0].min(s.b[0]) - r - 1.0).floor().max(0.0), (s.a[0].max(s.b[0]) + r + 1.0).ceil().min(w as f32));
-        let (y0, y1) = ((s.a[1].min(s.b[1]) - r - 1.0).floor().max(0.0), (s.a[1].max(s.b[1]) + r + 1.0).ceil().min(h as f32));
-        if x1 <= x0 || y1 <= y0 {
-            continue;
-        }
-        let (dx, dy) = (s.b[0] - s.a[0], s.b[1] - s.a[1]);
-        let l2 = (dx * dx + dy * dy).max(1e-9);
-        for y in y0 as usize..y1 as usize {
-            for x in x0 as usize..x1 as usize {
-                let (px, py) = (x as f32 + 0.5 - s.a[0], y as f32 + 0.5 - s.a[1]);
-                let t = ((px * dx + py * dy) / l2).clamp(0.0, 1.0);
-                let d = ((px - t * dx).powi(2) + (py - t * dy).powi(2)).sqrt();
-                // Lines thinner than a pixel get dimmer instead of thinner.
-                let cover = (r.max(0.5) + 0.5 - d).clamp(0.0, 1.0) * (s.width.min(1.0));
-                if let Some(o) = img.get_mut(y * w + x) {
-                    *o = o.max(cover * s.level);
+    par::rows(&mut img, w, |by, band| {
+        let end = by + band.len() / w;
+        for s in segs {
+            let r = s.width / 2.0;
+            let (x0, x1) = ((s.a[0].min(s.b[0]) - r - 1.0).floor().max(0.0), (s.a[0].max(s.b[0]) + r + 1.0).ceil().min(w as f32));
+            let (y0, y1) = ((s.a[1].min(s.b[1]) - r - 1.0).floor().max(0.0), (s.a[1].max(s.b[1]) + r + 1.0).ceil().min(h as f32));
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let (dx, dy) = (s.b[0] - s.a[0], s.b[1] - s.a[1]);
+            let l2 = (dx * dx + dy * dy).max(1e-9);
+            for y in (y0 as usize).max(by)..(y1 as usize).min(end) {
+                for x in x0 as usize..x1 as usize {
+                    let (px, py) = (x as f32 + 0.5 - s.a[0], y as f32 + 0.5 - s.a[1]);
+                    let t = ((px * dx + py * dy) / l2).clamp(0.0, 1.0);
+                    let d = ((px - t * dx).powi(2) + (py - t * dy).powi(2)).sqrt();
+                    // Lines thinner than a pixel get dimmer instead of thinner.
+                    let cover = (r.max(0.5) + 0.5 - d).clamp(0.0, 1.0) * (s.width.min(1.0));
+                    if let Some(o) = band.get_mut((y - by) * w + x) {
+                        *o = o.max(cover * s.level);
+                    }
                 }
             }
         }
-    }
+    });
     img
 }
 
@@ -192,9 +195,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let flicker = (fin(p.f("flicker"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
     if flicker > 0.0 {
         let k = 1.0 - flicker * unit(hash2(slot, 0xf11c, 0x33));
-        for v in &mut core {
-            *v *= k;
-        }
+        par::each(&mut core, |_, v| *v *= k);
     }
     let cc = p.color("coreColor");
     let gc = p.color("glowColor");
@@ -202,9 +203,10 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let gs = (fin(p.f("glowStrength"), 100.0).max(0.0) / 100.0) as f32;
     let glow_img = if radius > 0.5 && gs > 0.0 {
         let mut base = Image::new(w, h);
-        for (o, v) in base.data.iter_mut().zip(&core) {
+        par::each(&mut base.data, |i, o| {
+            let v = core[i];
             *o = [v * gc[0], v * gc[1], v * gc[2], 0.0];
-        }
+        });
         let sig = layer_sigmas(radius, 4);
         let lv = levels(&sig, w, h);
         Some(glow(base, 0, &sig, &layer_weights(4, 0.8), &lv))
@@ -212,7 +214,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         None
     };
     let only = p.e("output") == 1;
-    for (i, px) in frame.pixels.iter_mut().enumerate() {
+    par::each(frame.pixels, |i, px| {
         let c = core.get(i).copied().unwrap_or(0.0);
         let g = glow_img.as_ref().and_then(|g| g.data.get(i)).copied().unwrap_or([0.0; 4]);
         let light = [0, 1, 2].map(|k| c * cc[k] + g[k] * gs);
@@ -225,7 +227,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             }
             px[3] = px[3].max(a);
         }
-    }
+    });
     Ok(())
 }
 

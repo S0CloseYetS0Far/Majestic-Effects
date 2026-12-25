@@ -5,10 +5,10 @@ Majestic VFX effects for EffectCraft
 INSTALL
   1. Close EffectCraft.
   2. Double-click "Install Majestic VFX.cmd".
-  3. Press 1 (Standard) and Enter. That's it: start EffectCraft.
+  3. Press Enter (Fast). That's it: start EffectCraft.
 
   Or always start EffectCraft with "Start EffectCraft with Majestic VFX.cmd": it updates Majestic VFX
-  first (no questions, in the mode you installed) and then opens EffectCraft.
+  first (in the mode you installed; from Standard it offers Fast) and then opens EffectCraft.
   If EffectCraft is open, NOTHING is installed (the installer says so in red): close it first.
 
   All 78 effects are in Effects & Presets under "Majestic VFX" (M_BloomGlow, M_FlowMotionBlur,
@@ -42,7 +42,7 @@ STANDARD OR FAST?
                helper (effectcraft-helper-majestic-time.exe) for just those fourteen.
                Slower: the sandbox runs code several times slower than the CPU.
   2  Fast      All 78 effects, as one native program (a "helper") that uses every
-               processor core: about 8x faster renders, same pictures (except that
+               processor core: about 20x faster renders, same pictures (except that
                glows and streaks can spread past a layer's edge). Recommended.
   EffectCraft starts helpers when it opens only if the Windows user environment variable
   EFFECTCRAFT_HELPERS=1 is set, so the installer sets it. It starts every helper you have

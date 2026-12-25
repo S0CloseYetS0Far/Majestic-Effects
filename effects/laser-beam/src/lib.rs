@@ -23,7 +23,7 @@
 
 use majestic_core::noise::Gradient;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, point, popup, slider};
-use majestic_core::{Error, Frame, MAX_PIXELS, fast};
+use majestic_core::{Error, Frame, MAX_PIXELS, fast, par};
 
 pub const SHAPES: &[&str] = &["Smooth", "Spear", "Forward", "Backward"];
 
@@ -133,8 +133,9 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     }
     let core_k = 1.0 - balance * 0.5;
     let edge_k = 0.5 + balance;
-    for y in y0..y1 {
-        let Some(row) = frame.pixels.get_mut(y * w + x0..y * w + x1) else { continue };
+    let Some(area) = frame.pixels.get_mut(y0 * w..y1 * w) else { return Ok(()) };
+    par::rows(area, w, |by, band| for (y, full) in band.chunks_exact_mut(w).enumerate().map(|(i, r)| (y0 + by + i, r)) {
+        let Some(row) = full.get_mut(x0..x1) else { continue };
         for (i, px) in row.iter_mut().enumerate() {
             let (qx, qy) = ((x0 + i) as f32 + 0.5 - p0x, y as f32 + 0.5 - p0y);
             let along = qx * ux + qy * uy;
@@ -180,7 +181,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             }
             px[3] = fast::max(px[3], fast::clamp(fast::max(fast::max(l[0], l[1]), l[2]), 0.0, 1.0));
         }
-    }
+    });
     Ok(())
 }
 

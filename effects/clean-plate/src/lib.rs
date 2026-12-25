@@ -78,34 +78,33 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     let fps = host.frame_rate();
     let dt = if fps.is_finite() && fps > 0.0 { step / fps } else { step / 25.0 };
     let first = host.frame_range().map(|r| r.0);
-    let mut best: Vec<f32> = frame.pixels.iter().map(|q| distance(straight(q), target, k)).collect();
+    // The pixel chosen so far and its distance.
+    let src: &[Px] = frame.pixels;
+    let mut best: Vec<(Px, f32)> = par::map(src.len(), |i| (src[i], distance(straight(&src[i]), target, k)));
     for n in 1..frames {
         let t = time - dt * n as f64;
         if first.is_some_and(|f| t < f - 1e-9) {
             break;
         }
         let Some(other) = host.frame_at(t).filter(|o| o.len() == w * h) else { continue };
-        let pixels = &mut *frame.pixels;
-        par::rows(pixels, w, |y0, band| {
-            let off = y0 * w;
-            for (i, px) in band.iter_mut().enumerate() {
-                let (Some(q), Some(b)) = (other.get(off + i), best.get(off + i)) else { continue };
-                let d = distance(straight(q), target, k);
-                if d < *b {
-                    *px = *q;
-                }
+        par::each(&mut best, |i, (px, b)| {
+            let q = other[i];
+            let d = distance(straight(&q), target, k);
+            if d < *b {
+                *px = q;
             }
+            *b = b.min(d);
         });
-        for (b, q) in best.iter_mut().zip(&other) {
-            *b = b.min(distance(straight(q), target, k));
-        }
     }
-    if !keep_alpha {
-        for px in frame.pixels.iter_mut() {
-            let c = straight(px);
-            *px = [c[0], c[1], c[2], 1.0];
-        }
-    }
+    par::each(frame.pixels, |i, px| {
+        let q = best[i].0;
+        *px = if keep_alpha {
+            q
+        } else {
+            let c = straight(&q);
+            [c[0], c[1], c[2], 1.0]
+        };
+    });
     Ok(())
 }
 

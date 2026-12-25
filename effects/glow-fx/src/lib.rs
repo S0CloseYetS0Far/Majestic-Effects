@@ -43,7 +43,7 @@ use majestic_core::color::{Brightness, soft_threshold};
 use majestic_core::glow::{glow, layer_sigmas, levels};
 use majestic_core::noise::Gradient;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, popup, slider};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px, par};
 
 pub const MODES: &[&str] = &["Rainbow", "Rings", "Darks", "Noise", "Orthicon", "Distance", "Aura", "Ultra", "Halation"];
 
@@ -96,7 +96,15 @@ pub fn spectrum(t: f32) -> [f32; 3] {
 
 fn blurred(base: &Image, sigmas: &[f64]) -> Image {
     let lv = levels(sigmas, base.width, base.height);
-    glow(base.clone(), 0, sigmas, &vec![1.0; sigmas.len()], &lv)
+    let copy = Image { width: base.width, height: base.height, data: par::to_vec(&base.data) };
+    glow(copy, 0, sigmas, &vec![1.0; sigmas.len()], &lv)
+}
+
+/// The strongest glow (mean of red, green, blue) in the frame, at least 1e-6.
+fn strongest(img: &Image) -> f32 {
+    let top = |band: &[Px]| band.iter().map(|o| (o[0] + o[1] + o[2]) / 3.0).fold(0.0f32, f32::max);
+    let chunks: Vec<&[Px]> = img.data.chunks(64 * 1024).collect();
+    par::jobs(chunks.len(), |i| top(chunks[i])).into_iter().fold(0.0f32, f32::max).max(1e-6)
 }
 
 pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
@@ -118,40 +126,41 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
 
     // The light (or, for Darks, the darkness) to spread.
     let mut base = Image::new(w, h);
-    for (o, px) in base.data.iter_mut().zip(frame.pixels.iter()) {
-        let a = px[3];
-        if a <= 1e-6 {
-            continue;
+    par::rows(&mut base.data, w, |y0, band| {
+        for (o, px) in band.iter_mut().zip(&frame.pixels[y0 * w..]) {
+            let a = px[3];
+            if a <= 1e-6 {
+                continue;
+            }
+            let rgb = [px[0] / a, px[1] / a, px[2] / a];
+            let b = Brightness::MaxChannel.of(rgb);
+            if mode == 2 {
+                let d = (1.0 - b).max(0.0);
+                let k = soft_threshold(d, thr, 0.1) * a;
+                *o = [k, k, k, 0.0];
+            } else {
+                let k = if b > 0.0 { soft_threshold(b, thr, 0.1) / b } else { 0.0 };
+                *o = [px[0] * k, px[1] * k, px[2] * k, 0.0];
+            }
         }
-        let rgb = [px[0] / a, px[1] / a, px[2] / a];
-        let b = Brightness::MaxChannel.of(rgb);
-        if mode == 2 {
-            let d = (1.0 - b).max(0.0);
-            let k = soft_threshold(d, thr, 0.1) * a;
-            *o = [k, k, k, 0.0];
-        } else {
-            let k = if b > 0.0 { soft_threshold(b, thr, 0.1) / b } else { 0.0 };
-            *o = [px[0] * k, px[1] * k, px[2] * k, 0.0];
-        }
-    }
+    });
 
     let sig = layer_sigmas(radius, 4);
-    let mut g = match mode {
+    let g = match mode {
         0 => {
             // The glow coloured by its own strength: strong (near a light) red, fading through
             // the spectrum to violet where it is faint (the edge of the haze).
             let mut sum = blurred(&base, &sig);
             // Relative to the strongest glow in the frame, so the colours don't depend on how
             // bright the lights are.
-            let top = sum.data.iter().map(|o| (o[0] + o[1] + o[2]) / 3.0).fold(0.0f32, f32::max).max(1e-6);
-            let k = 0.15 * top;
-            for o in &mut sum.data {
+            let k = 0.15 * strongest(&sum);
+            par::each(&mut sum.data, |_, o| {
                 let l = (o[0] + o[1] + o[2]) / 3.0;
                 let c = spectrum(1.0 - l / (l + k));
                 for ch in 0..3 {
                     o[ch] = l * c[ch] * 1.5;
                 }
-            }
+            });
             sum
         }
         1 => {
@@ -161,26 +170,26 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let a = blurred(&base, &[outer]);
             let b = blurred(&base, &[inner]);
             let mut r = a;
-            for (o, q) in r.data.iter_mut().zip(&b.data) {
+            par::each(&mut r.data, |i, o| {
+                let q = &b.data[i];
                 for ch in 0..3 {
                     o[ch] = (o[ch] - q[ch]).max(0.0) * 4.0 * tint[ch];
                 }
-            }
+            });
             r
         }
         6 => {
             // Aura: tint near the light, aura colour at the fringe.
             let mut sum = blurred(&base, &sig);
-            let top = sum.data.iter().map(|o| (o[0] + o[1] + o[2]) / 3.0).fold(0.0f32, f32::max).max(1e-6);
-            let k = 0.15 * top;
+            let k = 0.15 * strongest(&sum);
             let outer = p.color("auraColor");
-            for o in &mut sum.data {
+            par::each(&mut sum.data, |_, o| {
                 let l = (o[0] + o[1] + o[2]) / 3.0;
                 let t = l / (l + k);
                 for ch in 0..3 {
                     o[ch] = l * 1.4 * (outer[ch] + (tint[ch] - outer[ch]) * t);
                 }
-            }
+            });
             sum
         }
         7 => {
@@ -207,7 +216,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 let pad = majestic_core::sample::Padded::new(&small, majestic_core::sample::Edge::Transparent);
                 let inv = 1.0 / f as f32;
                 let mut out = Image::new(w, h);
-                majestic_core::par::rows(&mut out.data, w, |y0, band| {
+                par::rows(&mut out.data, w, |y0, band| {
                     for (i, o) in band.iter_mut().enumerate() {
                         let (x, y) = ((i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
                         *o = pad.at(x * inv, y * inv);
@@ -221,20 +230,21 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     return;
                 }
                 let b = soft_blur(sxx, syy);
-                for (o, q) in g.data.iter_mut().zip(&b.data) {
+                par::each(&mut g.data, |i, o| {
+                    let q = &b.data[i];
                     for ch in 0..3 {
                         o[ch] += q[ch] * k;
                     }
-                }
+                });
             };
             add(&mut g, r * sx * 2.5, r * sy * 2.5, after);
             add(&mut g, radius * 2.0, 0.6, streaks * 3.0);
             add(&mut g, 0.6, radius * 2.0, streaks * 3.0);
-            for o in &mut g.data {
+            par::each(&mut g.data, |_, o| {
                 for ch in 0..3 {
                     o[ch] *= tint[ch] * 1.3;
                 }
-            }
+            });
             g
         }
         8 => {
@@ -242,10 +252,11 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let hc = p.color("halColor");
             let b = blurred(&base, &[radius / 6.0]);
             let mut out = Image::new(w, h);
-            for ((o, q), l) in out.data.iter_mut().zip(&b.data).zip(&base.data) {
+            par::each(&mut out.data, |i, o| {
+                let (q, l) = (&b.data[i], &base.data[i]);
                 let v = ((q[0] + q[1] + q[2]) - (l[0] + l[1] + l[2])).max(0.0) / 3.0 * 3.0;
                 *o = [v * hc[0], v * hc[1], v * hc[2], 0.0];
-            }
+            });
             out
         }
         5 => {
@@ -256,9 +267,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             for ch in 0..3 {
                 let wide = radius / 3.0 * f64::from(1.0 + 0.2 * fringe * ch as f32);
                 let b = blurred(&base, &[wide]);
-                for ((o, q), l) in out.data.iter_mut().zip(&b.data).zip(&base.data) {
-                    o[ch] = (q[ch] - l[ch]).max(0.0) * 2.5 * tint[ch];
-                }
+                par::each(&mut out.data, |i, o| o[ch] = (b.data[i][ch] - base.data[i][ch]).max(0.0) * 2.5 * tint[ch]);
             }
             out
         }
@@ -268,11 +277,12 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let tight = blurred(&base, &sig[..2]);
             let wide = blurred(&base, &sig[2..]);
             let mut o = tight;
-            for (q, wd) in o.data.iter_mut().zip(&wide.data) {
+            par::each(&mut o.data, |i, q| {
+                let wd = &wide.data[i];
                 for ch in 0..3 {
                     q[ch] = q[ch] * 1.3 * tint[ch] - (wd[ch] * 1.6).min(0.6);
                 }
-            }
+            });
             o
         }
         _ => {
@@ -281,7 +291,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 let size = (fin(p.f("noiseSize"), 120.0).max(2.0) * s) as f32;
                 let z = (fin(time, 0.0) * fin(p.f("noiseSpeed"), 0.5)) as f32;
                 let noise = Gradient::new(fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32);
-                majestic_core::par::rows(&mut g.data, w, |y0, band| {
+                par::rows(&mut g.data, w, |y0, band| {
                     for (i, o) in band.iter_mut().enumerate() {
                         let (x, y) = ((i % w) as f32 / size, (y0 + i / w) as f32 / size);
                         let n = (0.5 + noise.fbm(x, y, z, 3.0, 0.5) * 1.4).clamp(0.0, 1.5);
@@ -292,44 +302,42 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 });
             }
             if mode != 2 {
-                for o in &mut g.data {
+                par::each(&mut g.data, |_, o| {
                     for ch in 0..3 {
                         o[ch] *= tint[ch];
                     }
-                }
+                });
             }
             g
         }
     };
-    for o in &mut g.data {
-        for v in o.iter_mut().take(3) {
-            *v *= strength;
-        }
-    }
     let add = p.e("blend") == 1;
-    for (px, q) in frame.pixels.iter_mut().zip(&g.data) {
-        if mode == 2 {
-            let d = q[0].clamp(0.0, 1.0);
-            if only {
-                *px = [0.0, 0.0, 0.0, d];
-            } else {
-                for v in px.iter_mut().take(3) {
-                    *v *= 1.0 - d;
+    par::rows(frame.pixels, w, |y0, band| {
+        for (px, q) in band.iter_mut().zip(&g.data[y0 * w..]) {
+            let q = [q[0] * strength, q[1] * strength, q[2] * strength];
+            if mode == 2 {
+                let d = q[0].clamp(0.0, 1.0);
+                if only {
+                    *px = [0.0, 0.0, 0.0, d];
+                } else {
+                    for v in px.iter_mut().take(3) {
+                        *v *= 1.0 - d;
+                    }
                 }
+                continue;
             }
-            continue;
+            if only {
+                let a = q[0].max(q[1]).max(q[2]).clamp(0.0, 1.0);
+                *px = [q[0], q[1], q[2], a];
+                continue;
+            }
+            for c in 0..3 {
+                let v = if add { px[c] + q[c] } else { px[c] + q[c] - px[c] * q[c].min(1.0) };
+                px[c] = if v.is_finite() { v.max(0.0) } else { 0.0 };
+            }
+            px[3] = px[3].max(q[0].max(q[1]).max(q[2]).clamp(0.0, 1.0));
         }
-        if only {
-            let a = q[0].max(q[1]).max(q[2]).clamp(0.0, 1.0);
-            *px = [q[0], q[1], q[2], a];
-            continue;
-        }
-        for c in 0..3 {
-            let v = if add { px[c] + q[c] } else { px[c] + q[c] - px[c] * q[c].min(1.0) };
-            px[c] = if v.is_finite() { v.max(0.0) } else { 0.0 };
-        }
-        px[3] = px[3].max(q[0].max(q[1]).max(q[2]).clamp(0.0, 1.0));
-    }
+    });
     Ok(())
 }
 

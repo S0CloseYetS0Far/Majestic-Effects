@@ -27,7 +27,7 @@
 use majestic_core::color::{Brightness, soft_threshold};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider};
 use majestic_core::sample::{Edge, Padded};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS, fast};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS, fast, par};
 
 pub const PARAMS: &[ParamDef] = &[
     popup("mode", "Mode", &["Single", "Linear", "Radial"], 1),
@@ -134,26 +134,29 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
 
     // The light to reflect.
     let mut light = Image::new(w, h);
-    for (o, q) in light.data.iter_mut().zip(frame.pixels.iter()) {
+    let px = &*frame.pixels;
+    par::each(&mut light.data, |i, o| {
+        let q = px[i];
         let a = q[3];
         if a <= 1e-6 {
-            continue;
+            return;
         }
         let b = Brightness::MaxChannel.of([q[0] / a, q[1] / a, q[2] / a]);
         let k = soft_threshold(b, thr, 0.1) * bright;
         *o = [q[0] * k, q[1] * k, q[2] * k, 0.0];
-    }
+    });
     let light = Padded::new(&light, Edge::Transparent);
     let mut acc = vec![[0.0f32; 3]; w * h];
-    for f in &facets {
+    par::rows(&mut acc, w, |by, band| for f in &facets {
+        let end = by + band.len() / w;
         let x0 = (f.cx - f.r - 1.0).floor().clamp(0.0, wf) as usize;
         let x1 = (f.cx + f.r + 1.0).ceil().clamp(0.0, wf) as usize;
         let y0 = (f.cy - f.r - 1.0).floor().clamp(0.0, hf) as usize;
         let y1 = (f.cy + f.r + 1.0).ceil().clamp(0.0, hf) as usize;
         let feather = (soft * f.r).max(1.0);
         let shift = chroma / f.r;
-        for y in y0..y1 {
-            let row = acc.get_mut(y * w..y * w + w).unwrap_or_default();
+        for y in y0.max(by)..y1.min(end) {
+            let row = band.get_mut((y - by) * w..(y - by) * w + w).unwrap_or_default();
             for (x, o) in row.iter_mut().enumerate().take(x1).skip(x0) {
                 let (dx, dy) = (x as f32 + 0.5 - f.cx, y as f32 + 0.5 - f.cy);
                 // Into the facet's own frame.
@@ -174,8 +177,9 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 o[2] += bb[2] * m;
             }
         }
-    }
-    for (px, g) in frame.pixels.iter_mut().zip(&acc) {
+    });
+    par::each(frame.pixels, |i, px| {
+        let g = acc[i];
         let ga = fast::clamp(fast::max(fast::max(g[0], g[1]), g[2]), 0.0, 1.0);
         match combine {
             2 => *px = [g[0], g[1], g[2], ga],
@@ -192,7 +196,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 px[3] = fast::max(px[3], ga);
             }
         }
-    }
+    });
     Ok(())
 }
 

@@ -7,10 +7,10 @@
 #                                       WebAssembly plug-ins, and a small helper
 #                                       for the 4 helper-only effects
 #   .\install.ps1 -Mode Fast            all 78 effects in the native helper + presets + panel
-#                                       (recommended: about 8x faster renders or more)
+#                                       (recommended: about 20x faster renders)
 #   .\install.ps1 -Uninstall            remove everything Majestic VFX installed
 #   .\install.ps1 -List                 the table of effects and what each is closest to
-#   .\install.ps1 -Update -Launch       update in the mode already installed (no questions),
+#   .\install.ps1 -Update -Launch       update in the mode already installed (from Standard, it offers Fast),
 #                                       then start EffectCraft: "Start EffectCraft with
 #                                       Majestic VFX.cmd" does this
 #
@@ -63,8 +63,8 @@ param(
     [switch]$NoPause,
     # Only print the table of effects (nothing is installed).
     [switch]$List,
-    # Install again in the mode that is installed now (Fast if the Fast helper is there, else
-    # Standard), without the menu.
+    # Install again in the mode that is installed now (Fast when there is none), without the
+    # menu; from Standard it offers to switch to Fast.
     [switch]$Update,
     # Start EffectCraft after a successful install (and don't wait for Enter).
     [switch]$Launch,
@@ -76,7 +76,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Version = '1.20.2'
+$Version = '1.21.0'
 $HelperExe = 'effectcraft-helper-majestic.exe'
 $TimeExe = 'effectcraft-helper-majestic-time.exe'
 # What 1.5.0 installed that this version does differently: the retime-only helper (now the time
@@ -395,11 +395,17 @@ if ($List) {
     exit 0
 }
 
-# -Update: the mode that is installed now.
+# -Update: the mode that is installed now (Fast when there is none). From Standard it offers
+# Fast; -NoPause (scripts) asks nothing and stays.
 if ($Update -and -not $Mode -and -not $Uninstall) {
-    $hd = Join-Path (Get-SettingsDir) 'helpers'
-    $fast = Test-Path (Join-Path $hd $HelperExe)
-    $Mode = if ($fast) { 'Fast' } else { 'Standard' }
+    $standard = @($Effects | Where-Object { Test-Path (Join-Path (Get-SettingsDir) "Plug-ins\$_.wasm") }).Count
+    $Mode = if ($standard) { 'Standard' } else { 'Fast' }
+    if ($standard -and -not $NoPause) {
+        Write-Host ''
+        Write-Host '  You have the Standard install, which runs the effects in a slow sandbox.' -ForegroundColor Yellow
+        Write-Host '  Fast runs the same effects as a native program on all processor cores.'
+        if ((Read-Answer '  Press Enter to switch to Fast, or type N to stay on Standard') -notlike 'N*') { $Mode = 'Fast' }
+    }
 }
 
 # --- menu when nothing was asked for
@@ -409,13 +415,14 @@ if (-not $Mode -and -not $Uninstall) {
     Write-Host '  ------------------------------'
     Write-Host '  1  Standard  all 78 effects: WebAssembly plug-ins (slower), plus a small'
     Write-Host "               helper program for $TimeEffects"
-    Write-Host '  2  Fast      all 78 effects in the native helper, 8x faster or more (recommended)'
+    Write-Host '  2  Fast      all 78 effects in the native helper, much faster (recommended)'
     Write-Host '               (both also install the presets, the M_Looks looks and the'
     Write-Host '               M_EaseGraph curve panel)'
     Write-Host '  3  Uninstall Majestic VFX'
     Write-Host '  Q  Quit'
     Write-Host ''
-    switch (Read-Answer '  Choose 1, 2, 3 or Q') {
+    switch (Read-Answer '  Choose 1, 2, 3 or Q (Enter = 2)') {
+        '' { $Mode = 'Fast' }
         '1' { $Mode = 'Standard' }
         '2' { $Mode = 'Fast' }
         '3' { $Uninstall = $true }

@@ -43,6 +43,7 @@ use majestic_core::blur::gaussian_edges;
 use majestic_core::color::LUMA_709;
 use majestic_core::fast::sin_turns;
 use majestic_core::noise::{Gradient, hash2, hash32, unit};
+use majestic_core::par;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, point, popup, slider};
 use majestic_core::sample::{Edge, Padded};
 use majestic_core::transition::{PROGRESS, keep, progress, threshold};
@@ -115,9 +116,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
 
     match style {
         0 => {
-            for px in frame.pixels.iter_mut() {
-                *px = px.map(|v| v * (1.0 - pr));
-            }
+            par::each(frame.pixels, |_, px| *px = px.map(|v| v * (1.0 - pr)));
         }
         17 => {
             // Film: exposure falls off in density (gamma), a mid-transition dip, warm cast,
@@ -128,7 +127,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let gamma = 1.0 + 0.8 * mid;
             let grain = (amount / 60.0).min(4.0) * 0.12 * mid;
             let warm = [1.0 + 0.06 * mid, 1.0, 1.0 - 0.1 * mid];
-            majestic_core::par::rows(frame.pixels, w, |y0, band| {
+            par::rows(frame.pixels, w, |y0, band| {
                 for (i, px) in band.iter_mut().enumerate() {
                     let a = px[3];
                     if a <= 1e-6 {
@@ -152,7 +151,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let lights = p.e("lumaOrder") == 1;
             let cell = amount.max(1.0);
             let noise = Gradient::new(seed);
-            for (i, px) in frame.pixels.iter_mut().enumerate() {
+            par::each(frame.pixels, |i, px| {
                 let sv = if style == 2 {
                     let l = luma(px).clamp(0.0, 1.0);
                     if lights { 1.0 - l } else { l }
@@ -165,7 +164,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 };
                 let k = keep(sv - th, soft);
                 *px = px.map(|v| v * k);
-            }
+            });
         }
         _ => {
             let src = Image::from_pixels(w, h, frame.pixels);
@@ -173,31 +172,35 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let out: Vec<Px> = match style {
                 12 => {
                     // Rows sorted by brightness over a range that widens from the middle.
-                    let mut o = src.data.clone();
+                    let mut o = par::to_vec(&src.data);
                     let (lo, hi) = (0.5 - 0.5 * e, 0.5 + 0.5 * e);
-                    for row in o.chunks_exact_mut(w) {
-                        majestic_core::stylize::sort_line(row, lo, hi, 0, 0, false);
-                    }
+                    par::rows(&mut o, w, |_, band| {
+                        for row in band.chunks_exact_mut(w) {
+                            majestic_core::stylize::sort_line(row, lo, hi, 0, 0, false);
+                        }
+                    });
                     o
                 }
                 15 => {
                     // Paint: a Kuwahara filter whose strokes grow.
                     let r = (e * amount / 4.0).round().max(1.0) as usize;
-                    let col: Vec<[f32; 3]> = src
-                        .data
-                        .iter()
-                        .map(|p| if p[3] > 1e-6 { [p[0] / p[3], p[1] / p[3], p[2] / p[3]] } else { [0.0; 3] })
-                        .collect();
+                    let col: Vec<[f32; 3]> = par::map(w * h, |i| {
+                        let p = src.data[i];
+                        if p[3] > 1e-6 { [p[0] / p[3], p[1] / p[3], p[2] / p[3]] } else { [0.0; 3] }
+                    });
                     let k = majestic_core::stylize::kuwahara(&col, w, h, r);
-                    k.iter().zip(&src.data).map(|(c, p)| [c[0] * p[3], c[1] * p[3], c[2] * p[3], p[3]]).collect()
+                    par::map(w * h, |i| {
+                        let (c, p) = (k[i], src.data[i]);
+                        [c[0] * p[3], c[1] * p[3], c[2] * p[3], p[3]]
+                    })
                 }
                 1 => {
                     let sg = f64::from(e * amount / 2.0);
                     gaussian_edges(&src, sg, sg, edge).data
                 }
                 4 => {
-                    let mut o = src.data.clone();
-                    for (i, px) in o.iter_mut().enumerate() {
+                    let mut o = par::to_vec(&src.data);
+                    par::each(&mut o, |i, px| {
                         let n = unit(hash2(i as u32, fr, seed)) - 0.5;
                         let a = px[3];
                         // Towards noise around mid grey as the static takes over.
@@ -205,20 +208,18 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         for v in px.iter_mut().take(3) {
                             *v = (*v * (1.0 - 0.5 * e) + g).max(0.0);
                         }
-                    }
+                    });
                     o
                 }
                 5 => {
                     let block = (1.0 + e * amount).max(1.0);
                     let pad = Padded::new(&src, edge);
-                    (0..w * h)
-                        .map(|i| {
-                            let (x, y) = ((i % w) as f32, (i / w) as f32);
-                            let bx = ((x - cx) / block).floor() * block + cx + block / 2.0;
-                            let by = ((y - cy) / block).floor() * block + cy + block / 2.0;
-                            pad.at(bx, by)
-                        })
-                        .collect()
+                    par::map(w * h, |i| {
+                        let (x, y) = ((i % w) as f32, (i / w) as f32);
+                        let bx = ((x - cx) / block).floor() * block + cx + block / 2.0;
+                        let by = ((y - cy) / block).floor() * block + cy + block / 2.0;
+                        pad.at(bx, by)
+                    })
                 }
                 _ => {
                     let pad = Padded::new(&src, edge);
@@ -233,12 +234,10 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     // is worked out every 4 px and interpolated between.
                     let (gw, gh) = (w / 4 + 2, h / 4 + 2);
                     let field: Vec<[f32; 2]> = if style == 9 {
-                        (0..gw * gh)
-                            .map(|k| {
-                                let (x, y) = ((k % gw) as f32 * 4.0, (k / gw) as f32 * 4.0);
-                                [noise.fbm(x / wl, y / wl, 0.3, 3.0, 0.5), noise.fbm(x / wl, y / wl, 7.7, 3.0, 0.5)]
-                            })
-                            .collect()
+                        par::map(gw * gh, |k| {
+                            let (x, y) = ((k % gw) as f32 * 4.0, (k / gw) as f32 * 4.0);
+                            [noise.fbm(x / wl, y / wl, 0.3, 3.0, 0.5), noise.fbm(x / wl, y / wl, 7.7, 3.0, 0.5)]
+                        })
                     } else {
                         Vec::new()
                     };
@@ -251,7 +250,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         [0, 1].map(|c| (p00[c] * (1.0 - tx) + p10[c] * tx) * (1.0 - ty) + (p01[c] * (1.0 - tx) + p11[c] * tx) * ty)
                     };
                     let mut o = vec![[0.0f32; 4]; w * h];
-                    majestic_core::par::rows(&mut o, w, |y0, band| {
+                    par::rows(&mut o, w, |y0, band| {
                         for (i, px) in band.iter_mut().enumerate() {
                             let (x, y) = ((i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
                             let (dx, dy) = (x - cx, y - cy);
@@ -323,9 +322,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     o
                 }
             };
-            for (px, q) in frame.pixels.iter_mut().zip(&out) {
-                *px = q.map(|v| if v.is_finite() { v * op } else { 0.0 });
-            }
+            par::each(frame.pixels, |i, px| *px = out[i].map(|v| if v.is_finite() { v * op } else { 0.0 }));
         }
     }
     Ok(())

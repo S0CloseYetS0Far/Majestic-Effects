@@ -120,21 +120,27 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     };
     let mut avg: Vec<Px> = Vec::new();
     if mode == 0 {
-        let mut sum = vec![[0.0f64; 5]; cols * rows];
-        for y in 0..h {
-            for x in 0..w {
-                let (cx, cy) = cell_of(x as f32 + 0.5, y as f32 + 0.5);
-                if let (Some(s), Some(px)) = (sum.get_mut(cy * cols + cx), orig.data.get(y * w + x)) {
-                    for k in 0..4 {
-                        s[k] += f64::from(px[k]);
+        // A row of cells per job: each cell's sum keeps its row-major order of additions.
+        avg = majestic_core::par::jobs(rows, |row| {
+            let mut sum = vec![[0.0f64; 5]; cols];
+            for y in (0..h).filter(|&y| cell_of(0.0, y as f32 + 0.5).1 == row) {
+                for x in 0..w {
+                    let (cx, _) = cell_of(x as f32 + 0.5, y as f32 + 0.5);
+                    if let (Some(s), Some(px)) = (sum.get_mut(cx), orig.data.get(y * w + x)) {
+                        for k in 0..4 {
+                            s[k] += f64::from(px[k]);
+                        }
+                        s[4] += 1.0;
                     }
-                    s[4] += 1.0;
                 }
             }
-        }
-        avg = sum.iter().map(|s| if s[4] > 0.0 { [0, 1, 2, 3].map(|k| (s[k] / s[4]) as f32) } else { [0.0; 4] }).collect();
+            sum.iter().map(|s| if s[4] > 0.0 { [0, 1, 2, 3].map(|k| (s[k] / s[4]) as f32) } else { [0.0; 4] }).collect::<Vec<Px>>()
+        })
+        .concat();
     }
-    let src = Padded::new(&orig, Edge::Repeat);
+    // Squares only read the cell averages.
+    let src = (mode != 0).then(|| Padded::new(&orig, Edge::Repeat));
+    let at = |x: f32, y: f32| src.as_ref().map_or([0.0; 4], |s| s.at(x, y));
     majestic_core::par::rows(frame.pixels, w, |yb, band| {
         for (i, px) in band.iter_mut().enumerate() {
             let (x, y) = ((i % w) as f32 + 0.5, (yb + i / w) as f32 + 0.5);
@@ -150,13 +156,13 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                     let (c, d) = hex_cell([x - ox, y - oy], size);
                     let (cx, cy) = (c[0] + ox, c[1] + oy);
                     if mode == 3 {
-                        (src.at(cx + (x - cx) * lens, cy + (y - cy) * lens), d)
+                        (at(cx + (x - cx) * lens, cy + (y - cy) * lens), d)
                     } else {
                         let r = size * 0.3;
-                        let mut acc = src.at(cx, cy);
+                        let mut acc = at(cx, cy);
                         for k in 0..6 {
                             let a = k as f32 * std::f32::consts::FRAC_PI_3;
-                            let q = src.at(cx + r * a.cos(), cy + r * a.sin());
+                            let q = at(cx + r * a.cos(), cy + r * a.sin());
                             for j in 0..4 {
                                 acc[j] += q[j];
                             }
@@ -174,7 +180,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                     } else {
                         size / 2.0 - dx.abs().max(dy.abs())
                     };
-                    (src.at(ccx + dx * lens, ccy + dy * lens), d)
+                    (at(ccx + dx * lens, ccy + dy * lens), d)
                 }
             };
             // Grout (and the corners of circles).
@@ -210,7 +216,7 @@ fn roman(frame: &mut Frame, p: &Params, size: f32, gap: f32, gap_px: Px, mix: f3
     let seed = fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32;
     let a = fin(p.f("light"), 315.0).to_radians();
     let ld = [a.sin() as f32, -a.cos() as f32];
-    let src = Padded::new(&Image::from_pixels(w, h, frame.pixels), Edge::Repeat);
+    let src = Padded::of(w, h, frame.pixels, Edge::Repeat);
     // Every tile's centre and colour, worked out once (cells −1 … cols, −1 … rows).
     let (gc, gr) = ((w as f32 / size).ceil() as i32 + 2, (h as f32 / size).ceil() as i32 + 2);
     let gidx = |i: i32, j: i32| ((j + 1).clamp(0, gr) as usize) * (gc + 1) as usize + (i + 1).clamp(0, gc) as usize;

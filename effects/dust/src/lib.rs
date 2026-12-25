@@ -92,7 +92,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let bright = (fin(p.f("brightness"), 70.0).max(0.0) / 100.0) as f32;
     let col = p.color("color");
     let noise = Gradient::new(seed);
-    let mut light = vec![0.0f32; w * h];
+    let mut motes = Vec::with_capacity(n as usize);
     for i in 0..n {
         let hh = hash2(i, 0xd057, seed);
         let depth = unit(hash32(hh ^ 1)); // 0 far … 1 near
@@ -111,25 +111,33 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let rr = r * (1.0 + soft);
         let (x0, x1) = ((cx - rr).floor().max(0.0) as usize, ((cx + rr).ceil().max(0.0) as usize).min(w));
         let (y0, y1) = ((cy - rr).floor().max(0.0) as usize, ((cy + rr).ceil().max(0.0) as usize).min(h));
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
-                let v = ((rr - d) / (rr - r * (1.0 - soft)).max(0.5)).clamp(0.0, 1.0);
-                if let Some(o) = light.get_mut(y * w + x) {
-                    *o += v * v * k;
+        motes.push((cx, cy, r, rr, soft, k, x0, x1, y0, y1));
+    }
+    // Each band of rows draws its own rows of every mote, in the same order.
+    majestic_core::par::rows(frame.pixels, w, |b0, band| {
+        let b1 = b0 + band.len() / w;
+        let mut light = vec![0.0f32; band.len()];
+        for &(cx, cy, r, rr, soft, k, x0, x1, y0, y1) in &motes {
+            for y in y0.max(b0)..y1.min(b1) {
+                for x in x0..x1 {
+                    let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+                    let v = ((rr - d) / (rr - r * (1.0 - soft)).max(0.5)).clamp(0.0, 1.0);
+                    if let Some(o) = light.get_mut((y - b0) * w + x) {
+                        *o += v * v * k;
+                    }
                 }
             }
         }
-    }
-    for (px, l) in frame.pixels.iter_mut().zip(&light) {
-        if *l <= 0.0 {
-            continue;
+        for (px, l) in band.iter_mut().zip(&light) {
+            if *l <= 0.0 {
+                continue;
+            }
+            for c in 0..3 {
+                px[c] += l * col[c];
+            }
+            px[3] = px[3].max(l.min(1.0));
         }
-        for c in 0..3 {
-            px[c] += l * col[c];
-        }
-        px[3] = px[3].max(l.min(1.0));
-    }
+    });
     Ok(())
 }
 

@@ -38,6 +38,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use majestic_core::noise::{Gradient, hash2, hash32, unit};
+use majestic_core::par;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, popup, slider};
 use majestic_core::sample::{Edge, Padded};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS};
@@ -126,19 +127,19 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (dx, dy) = (g.fbm(t as f32 * 2.0, 0.5, 0.0, 2.0, 0.5) * 1.6 * weave, g.fbm(t as f32 * 2.0, 7.5, 0.0, 2.0, 0.5) * 1.6 * weave);
     let flick = 1.0 + (rnd(fr, 1, seed) - 0.5) * 2.0 * (fin(p.f("flicker"), 6.0).clamp(0.0, 100.0) as f32 / 100.0) * amount;
     if dx != 0.0 || dy != 0.0 {
-        let src = Padded::new(&Image::from_pixels(w, h, frame.pixels), Edge::Repeat);
-        majestic_core::par::rows(frame.pixels, w, |y0, band| {
+        let src = Padded::of(w, h, frame.pixels, Edge::Repeat);
+        par::rows(frame.pixels, w, |y0, band| {
             for (i, px) in band.iter_mut().enumerate() {
                 *px = src.at((i % w) as f32 + 0.5 - dx, (y0 + i / w) as f32 + 0.5 - dy);
             }
         });
     }
     if flick != 1.0 {
-        for px in frame.pixels.iter_mut() {
+        par::each(frame.pixels, |_, px| {
             for v in px.iter_mut().take(3) {
                 *v = (*v * flick).max(0.0);
             }
-        }
+        });
     }
 
     // The film look: fade, softness, vignette.
@@ -146,16 +147,16 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let soft = fin(p.f("softness"), 0.0).clamp(0.0, 50.0) * f64::from(s);
     if soft > 0.05 {
         let b = majestic_core::blur::gaussian_edges(&Image::from_pixels(w, h, frame.pixels), soft, soft, Edge::Repeat);
-        frame.pixels.copy_from_slice(&b.data);
+        par::copy(frame.pixels, &b.data);
     }
     let (fade, vig) = (pc("fade").min(1.0) * amount, pc("vignette").min(1.0) * amount);
     if fade > 0.0 || vig > 0.0 {
         let (cx, cy) = (wf / 2.0, hf / 2.0);
         let r2 = cx * cx + cy * cy;
-        for (i, px) in frame.pixels.iter_mut().enumerate() {
+        par::each(frame.pixels, |i, px| {
             let a = px[3];
             if a <= 1e-6 {
-                continue;
+                return;
             }
             let mut c = [px[0] / a, px[1] / a, px[2] / a];
             if fade > 0.0 {
@@ -175,7 +176,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             for k in 0..3 {
                 px[k] = c[k].max(0.0) * a;
             }
-        }
+        });
     }
     // Stains: brownish blotches, a new set about every second.
     let stains = pc("stains").min(1.0) * amount;
@@ -186,7 +187,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let field = majestic_core::fill::coarse_field(w, h, majestic_core::fill::grid_step(size / 3.0), |x, y| {
             [ns.fbm(x / size, y / size, 0.0, 4.0, 0.55), 0.0, 0.0, 0.0]
         });
-        for (px, f) in frame.pixels.iter_mut().zip(&field) {
+        par::each(frame.pixels, |i, px| {
+            let f = field[i];
             let k = ((f[0] - (0.45 - 0.25 * stains)) * 6.0).clamp(0.0, 1.0) * 0.55 * stains;
             if k > 0.0 {
                 let st = [0.42, 0.3, 0.16];
@@ -194,12 +196,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     px[c] *= 1.0 - k * (1.0 - st[c]);
                 }
             }
-        }
+        });
     }
 
     // Scratches: each holds its place for a stretch of about 2 s.
     let n_scr = fin(p.f("scratches"), 4.0).clamp(0.0, 50.0).round() as u32;
     let scr_op = fin(p.f("scratchOpacity"), 50.0).clamp(0.0, 100.0) as f32 / 100.0 * amount;
+    // Each band of rows draws its own rows of every mark, in the same order.
+    let mut scratches = Vec::new();
     for i in 0..n_scr {
         let stretch = ((t * 0.5) + f64::from(rnd(i, 2, seed))).floor() as i64 as u32;
         let id = hash2(i, stretch, seed);
@@ -219,20 +223,27 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         };
         let x0 = (x - width - 1.0).floor().max(0.0) as usize;
         let x1 = ((x + width + 1.0).ceil() as usize).min(w);
-        for y in (y_a as usize)..(y_b as usize).min(h) {
-            for xx in x0..x1 {
-                let d = ((xx as f32 + 0.5) - x).abs();
-                let k = ((width / 2.0 + 0.5 - d).clamp(0.0, 1.0)) * op;
-                if let Some(px) = frame.pixels.get_mut(y * w + xx) {
-                    paint(px, v, k);
+        scratches.push((x, width, op, v, x0, x1, y_a as usize, (y_b as usize).min(h)));
+    }
+    par::rows(frame.pixels, w, |b0, band| {
+        let b1 = b0 + band.len() / w;
+        for &(x, width, op, v, x0, x1, y_a, y_b) in &scratches {
+            for y in y_a.max(b0)..y_b.min(b1) {
+                for xx in x0..x1 {
+                    let d = ((xx as f32 + 0.5) - x).abs();
+                    let k = ((width / 2.0 + 0.5 - d).clamp(0.0, 1.0)) * op;
+                    if let Some(px) = band.get_mut((y - b0) * w + xx) {
+                        paint(px, v, k);
+                    }
                 }
             }
         }
-    }
+    });
 
     // Dust specks.
     let n_dust = (fin(p.f("dust"), 30.0).clamp(0.0, 2000.0) as f32 * amount).round() as u32;
     let dsize = fin(p.f("dustSize"), 3.0).clamp(0.5, 50.0) as f32 * s;
+    let mut specks = Vec::new();
     for i in 0..n_dust {
         let id = hash2(i, fr, seed ^ 0xd057);
         let (cx, cy) = (unit(id) * wf, unit(hash32(id ^ 1)) * hf);
@@ -242,15 +253,21 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let op = 0.6 + 0.4 * unit(hash32(id ^ 4));
         let (x0, x1) = ((cx - r - 1.0).max(0.0) as usize, ((cx + r + 1.0) as usize).min(w));
         let (y0, y1) = ((cy - r - 1.0).max(0.0) as usize, ((cy + r + 1.0) as usize).min(h));
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
-                if let Some(px) = frame.pixels.get_mut(y * w + x) {
-                    paint(px, v, (r + 0.5 - d).clamp(0.0, 1.0) * op);
+        specks.push((cx, cy, r, v, op, x0, x1, y0, y1));
+    }
+    par::rows(frame.pixels, w, |b0, band| {
+        let b1 = b0 + band.len() / w;
+        for &(cx, cy, r, v, op, x0, x1, y0, y1) in &specks {
+            for y in y0.max(b0)..y1.min(b1) {
+                for x in x0..x1 {
+                    let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+                    if let Some(px) = band.get_mut((y - b0) * w + x) {
+                        paint(px, v, (r + 0.5 - d).clamp(0.0, 1.0) * op);
+                    }
                 }
             }
         }
-    }
+    });
 
     // A hair: a curve stamped as a thin line.
     let chance = fin(p.f("hair"), 10.0).clamp(0.0, 100.0) as f32 / 100.0 * amount;
@@ -303,7 +320,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     ([x, y], hf.max(wf) * (0.35 + 0.15 * k as f32))
                 })
                 .collect();
-            for (i, px) in frame.pixels.iter_mut().enumerate() {
+            par::each(frame.pixels, |i, px| {
                 let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
                 let mut l = [0.0f32; 3];
                 for (c, r) in &blobs {
@@ -318,7 +335,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 for ch in 0..3 {
                     px[ch] += l[ch].min(1.0) * (1.0 - px[ch]).max(0.0);
                 }
-            }
+            });
         }
     }
     // Sprockets: dark film edges with rounded holes, the holes moving with the weave.
@@ -326,9 +343,9 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let edge = wf * 0.06;
         let pitch = hf / 4.0;
         let (hw, hh) = (edge * 0.45, pitch * 0.42);
-        for (i, px) in frame.pixels.iter_mut().enumerate() {
+        par::each(frame.pixels, |i, px| {
             let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
-            let xe = if x < edge { x } else if x > wf - edge { wf - x } else { continue };
+            let xe = if x < edge { x } else if x > wf - edge { wf - x } else { return };
             // The hole: a rounded rectangle centred in the strip.
             let yy = (y - dy).rem_euclid(pitch) - pitch / 2.0;
             let qx = ((xe - edge / 2.0).abs() - hw / 2.0).max(0.0);
@@ -339,24 +356,24 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 px[c] = base[c] + (0.92 - base[c]) * inside;
             }
             px[3] = 1.0;
-        }
+        });
     }
     // Leader marks: a punched sync hole in the top-right corner on about 1 frame in 25.
     if p.b("leader") && rnd(fr, 0x1ead, seed) < 0.04 {
         let (cx, cy, r) = (wf * 0.88, hf * 0.12, hf.min(wf) * 0.035);
-        for (i, px) in frame.pixels.iter_mut().enumerate() {
+        par::each(frame.pixels, |i, px| {
             let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
             let d = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
             let k = (r + 0.5 - d).clamp(0.0, 1.0);
             if k > 0.0 {
                 paint(px, 1.0, k);
             }
-        }
+        });
     }
     // Grain, last: fresh every frame, strongest in the mid-tones.
     let grain = pc("grain").min(1.0) * amount;
     if grain > 0.0 {
-        majestic_core::par::rows(frame.pixels, w, |y0, band| {
+        par::rows(frame.pixels, w, |y0, band| {
             for (i, px) in band.iter_mut().enumerate() {
                 let (x, y) = ((i % w) as u32, (y0 + i / w) as u32);
                 let n = majestic_core::noise::white_gauss(x, y, fr ^ seed ^ 0x6a1);

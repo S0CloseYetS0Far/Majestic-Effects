@@ -24,7 +24,7 @@
 use majestic_core::noise::{Gradient, hash2, unit};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, color, popup, slider};
 use majestic_core::pyramid::up2;
-use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS, par};
 
 pub const PARAMS: &[ParamDef] = &[
     slider("intensity", "Intensity %", 80.0, 0.0, 1000.0, 0.0, 200.0, 0),
@@ -117,7 +117,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (w2, h2) = (w.div_ceil(2), h.div_ceil(2));
     let (w4, h4) = (w2.div_ceil(2), h2.div_ceil(2));
     let mut small = Image::new(w4, h4);
-    for (i, o) in small.data.iter_mut().enumerate() {
+    par::each(&mut small.data, |i, o| {
         let (x, y) = (((i % w4) as f32 + 0.5) * 4.0, ((i / w4) as f32 + 0.5) * 4.0);
         let mut acc = [0.0f32; 3];
         for b in &bl {
@@ -129,20 +129,22 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             }
         }
         *o = [acc[0] * intensity, acc[1] * intensity, acc[2] * intensity, 0.0];
-    }
+    });
     let big = up2(&up2(&small, w2, h2), w, h);
     let add = p.e("blend") == 1;
-    for (px, l) in frame.pixels.iter_mut().zip(&big.data) {
-        let a = l[0].max(l[1]).max(l[2]).clamp(0.0, 1.0);
-        if only {
-            *px = [l[0], l[1], l[2], a];
-            continue;
+    par::rows(frame.pixels, w, |y0, band| {
+        for (px, l) in band.iter_mut().zip(&big.data[y0 * w..]) {
+            let a = l[0].max(l[1]).max(l[2]).clamp(0.0, 1.0);
+            if only {
+                *px = [l[0], l[1], l[2], a];
+                continue;
+            }
+            for j in 0..3 {
+                px[j] = if add { px[j] + l[j] } else { px[j] + l[j] - px[j] * l[j].min(1.0) };
+            }
+            px[3] = px[3].max(a);
         }
-        for j in 0..3 {
-            px[j] = if add { px[j] + l[j] } else { px[j] + l[j] - px[j] * l[j].min(1.0) };
-        }
-        px[3] = px[3].max(a);
-    }
+    });
     Ok(())
 }
 

@@ -108,15 +108,17 @@ impl Plane {
                 LUMA_709[0] * p[0] + LUMA_709[1] * p[1] + LUMA_709[2] * p[2]
             }
         };
-        for py in 0..ph {
-            let y = py.saturating_sub(1).min(h.saturating_sub(1));
-            for px_ in 0..pw {
-                let x = px_.saturating_sub(1).min(w.saturating_sub(1));
-                if let (Some(p), Some(o)) = (px.get(y * w + x), data.get_mut(py * pw + px_)) {
-                    *o = l(p);
+        majestic_core::par::rows(&mut data, pw, |py0, band| {
+            for (r, row) in band.chunks_exact_mut(pw).enumerate() {
+                let y = (py0 + r).saturating_sub(1).min(h.saturating_sub(1));
+                for (px_, o) in row.iter_mut().enumerate() {
+                    let x = px_.saturating_sub(1).min(w.saturating_sub(1));
+                    if let Some(p) = px.get(y * w + x) {
+                        *o = l(p);
+                    }
                 }
             }
-        }
+        });
         Plane { pw, ph, data }
     }
 
@@ -245,7 +247,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         let base = if base_level == 1 {
             down2(&lines)
         } else {
-            lines.clone()
+            Image { width: w, height: h, data: majestic_core::par::to_vec(&lines.data) }
         };
         Some(glow(base, base_level, &sigmas, &weights, &lv))
     } else {

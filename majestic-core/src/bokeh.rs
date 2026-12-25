@@ -35,9 +35,9 @@ pub fn iris(img: &Image, radius: f32, blades: u32, turn: f32, boost: f32, thr: f
     }
     let mut lit = img.clone();
     if boost > 0.0 {
-        for px in &mut lit.data {
+        par::each(&mut lit.data, |_, px| {
             if px[3] <= 1e-6 {
-                continue;
+                return;
             }
             let l = (LUMA_709[0] * px[0] + LUMA_709[1] * px[1] + LUMA_709[2] * px[2]) / px[3];
             let t = ((l - thr) / (1.0 - thr).max(0.05)).clamp(0.0, 1.0);
@@ -45,7 +45,7 @@ pub fn iris(img: &Image, radius: f32, blades: u32, turn: f32, boost: f32, thr: f
             for v in px.iter_mut().take(3) {
                 *v *= k;
             }
-        }
+        });
     }
     let mut level = 0u32;
     while level < 4 && radius / (1u32 << level) as f32 > 6.0 && (w >> (level + 1)) >= 8 && (h >> (level + 1)) >= 8 {

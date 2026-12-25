@@ -167,7 +167,7 @@ fn blur_frame(frame: &mut Frame, sigma: f64) {
             }
         });
     } else if blurred.data.len() == frame.pixels.len() {
-        frame.pixels.copy_from_slice(&blurred.data);
+        majestic_core::par::copy(frame.pixels, &blurred.data);
     }
 }
 
@@ -204,7 +204,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             let boost = (fin(p.f("irisBoost"), 200.0).clamp(0.0, 2000.0) / 100.0) as f32 * f;
             let o = majestic_core::bokeh::iris(&Image::from_pixels(w, h, frame.pixels), r, blades, turn, boost, 0.75);
             if o.data.len() == frame.pixels.len() {
-                frame.pixels.copy_from_slice(&o.data);
+                majestic_core::par::copy(frame.pixels, &o.data);
             }
         } else if sigma > MIN_SIGMA {
             blur_frame(frame, sigma);
@@ -239,7 +239,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 Image {
                     width: w,
                     height: h,
-                    data: frame.pixels.iter().map(|px| excess(*px)).collect(),
+                    data: majestic_core::par::map(w * h, |i| excess(frame.pixels[i])),
                 }
             };
             (
@@ -289,9 +289,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
 
     // 3. Fade.
     if fade < 1.0 {
-        for o in frame.pixels.iter_mut() {
-            *o = [o[0] * fade, o[1] * fade, o[2] * fade, o[3] * fade];
-        }
+        majestic_core::par::each(frame.pixels, |_, o| *o = [o[0] * fade, o[1] * fade, o[2] * fade, o[3] * fade]);
     }
     Ok(())
 }

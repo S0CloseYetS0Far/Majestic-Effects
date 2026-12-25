@@ -38,6 +38,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use majestic_core::color::LUMA_709;
+use majestic_core::par;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, popup, slider};
 use majestic_core::pyramid::{down_to, up2};
 use majestic_core::sample::{Edge, Padded};
@@ -118,9 +119,9 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     // Highlights boosted (premultiplied colour times 1 + boost · smoothstep).
     let mut lit = Image::from_pixels(w, h, frame.pixels);
     if boost > 0.0 {
-        for px in &mut lit.data {
+        par::each(&mut lit.data, |_, px| {
             if px[3] <= 1e-6 {
-                continue;
+                return;
             }
             let l = (LUMA_709[0] * px[0] + LUMA_709[1] * px[1] + LUMA_709[2] * px[2]) / px[3];
             let t = ((l - thr) / (1.0 - thr).max(0.05)).clamp(0.0, 1.0);
@@ -128,7 +129,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             for v in px.iter_mut().take(3) {
                 *v *= k;
             }
-        }
+        });
     }
     // Down to where samples are about 8 px apart.
     let widest = radius * (1.0 + prism);
@@ -160,7 +161,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let src = Padded::new(&small, Edge::Repeat);
     let ks = [1.0 + prism, 1.0, 1.0 - prism];
     let mut out = Image::new(sw, sh);
-    majestic_core::par::rows(&mut out.data, sw, |y0, band| {
+    par::rows(&mut out.data, sw, |y0, band| {
         for (i, o) in band.iter_mut().enumerate() {
             let (x, y) = ((i % sw) as f32 + 0.5, (y0 + i / sw) as f32 + 0.5);
             // Tilt-shift: the radius grows with the distance from the focus band.
@@ -197,7 +198,8 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     }
     let leak = if focus_mode == 2 { (fin(p.f("leak"), 40.0).clamp(0.0, 400.0) / 100.0) as f32 } else { 0.0 };
     let lc = p.color("leakColor");
-    for (i, (px, q)) in frame.pixels.iter_mut().zip(&big.data).enumerate() {
+    par::each(frame.pixels, |i, px| {
+        let q = &big.data[i];
         // Tilt-shift: the focus band comes straight from the picture (no resampling there).
         let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
         let k = if tilt {
@@ -219,7 +221,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 px[c] += (lc[c] * l).min(1.0) * (1.0 - px[c]).max(0.0);
             }
         }
-    }
+    });
     Ok(())
 }
 

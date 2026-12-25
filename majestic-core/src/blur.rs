@@ -104,58 +104,73 @@ fn box_line(src: &[Px], dst: &mut [Px], r: usize, alpha: f32, norm: f64) {
     }
 }
 
-/// `passes` extended boxes along every row of `img`.
-fn blur_rows(img: &mut Image, variance: f64, passes: usize) {
-    let w = img.width;
-    let (r, alpha) = extended_box(variance);
-    if w == 0 || (r == 0 && alpha <= 0.0) {
+/// Blurs each line (`len` long) of `lines` by `variance`: 3-tap passes for a small blur, else
+/// [`PASSES`] extended boxes. All passes over a line happen in two short scratch lines.
+fn blur_lines(lines: &mut [Px], len: usize, variance: f64) {
+    if len == 0 {
         return;
     }
+    if variance <= SMALL_PASSES as f64 * SMALL_VARIANCE {
+        let passes = small_passes(variance);
+        let (a, mid) = three_tap_weights(variance / passes as f64);
+        // A transparent pixel at each end, never written.
+        let mut from = vec![[0.0f32; 4]; len + 2];
+        let mut to = from.clone();
+        for row in lines.chunks_exact_mut(len) {
+            from[1..=len].copy_from_slice(row);
+            for _ in 0..passes {
+                for (o, win) in to[1..=len].iter_mut().zip(from.windows(3)) {
+                    if let [l, m, r] = win {
+                        for c in 0..4 {
+                            o[c] = mid * m[c] + a * (l[c] + r[c]);
+                        }
+                    }
+                }
+                std::mem::swap(&mut from, &mut to);
+            }
+            row.copy_from_slice(&from[1..=len]);
+        }
+        return;
+    }
+    let (r, alpha) = extended_box(variance / PASSES as f64);
     let norm = 1.0 / (2.0 * r as f64 + 1.0 + 2.0 * alpha);
     // A window wider than the line sees only the line (the rest is transparent), so clamping
     // the radius changes nothing but keeps the scratch lines short. Past the line the end taps
     // read the transparent padding.
-    let r = r.min(w);
+    let r = r.min(len);
     let pad = r + 1;
-    // Rows are independent: bands of them run in parallel in the native helper.
-    crate::par::rows(&mut img.data, w, |_, band| {
-        let mut a = vec![[0.0f32; 4]; w + 2 * pad];
-        let mut b = a.clone();
-        for row in band.chunks_exact_mut(w) {
-            let Some(inner) = a.get_mut(pad..pad + w) else {
-                return;
-            };
-            inner.copy_from_slice(row);
-            // Ping-pong between two padded lines; their padding is never written, so it stays 0.
-            for _ in 0..passes {
-                let Some(out) = b.get_mut(pad..pad + w) else {
-                    return;
-                };
-                box_line(&a, out, r, alpha as f32, norm);
-                std::mem::swap(&mut a, &mut b);
-            }
-            if let Some(inner) = a.get(pad..pad + w) {
-                row.copy_from_slice(inner);
-            }
+    let mut a = vec![[0.0f32; 4]; len + 2 * pad];
+    let mut b = a.clone();
+    for row in lines.chunks_exact_mut(len) {
+        a[pad..pad + len].copy_from_slice(row);
+        // Ping-pong between two padded lines; their padding is never written, so it stays 0.
+        for _ in 0..PASSES {
+            box_line(&a, &mut b[pad..pad + len], r, alpha as f32, norm);
+            std::mem::swap(&mut a, &mut b);
         }
-    });
+        row.copy_from_slice(&a[pad..pad + len]);
+    }
 }
 
 /// The transpose of `img` (rows become columns), so a vertical blur can run as a fast
 /// horizontal one.
 pub fn transpose(img: &Image) -> Image {
-    let (w, h) = (img.width, img.height);
-    let mut out = Image::new(h, w);
-    if w == 0 {
+    Image { width: img.height, height: img.width, data: transposed(&img.data, img.width, img.height) }
+}
+
+/// The transpose of `src` (`w × h`, row-major). Works in blocks of eight source rows, so the
+/// neighbouring values of a cache line are used while it is still in the cache.
+pub fn transposed<T: Copy + Default + Send + Sync>(src: &[T], w: usize, h: usize) -> Vec<T> {
+    let mut out = vec![T::default(); w * h];
+    if w == 0 || h == 0 || src.len() < w * h {
         return out;
     }
     // Output row x is input column x: bands of output rows in parallel.
-    let src = &img.data;
-    crate::par::rows(&mut out.data, h, |x0, band| {
-        for (i, orow) in band.chunks_exact_mut(h).enumerate() {
-            let x = x0 + i;
-            for (y, o) in orow.iter_mut().enumerate() {
-                if let Some(p) = src.get(y * w + x) {
+    crate::par::rows(&mut out, h, |x0, band| {
+        for y0 in (0..h).step_by(8) {
+            let y1 = (y0 + 8).min(h);
+            for (i, orow) in band.chunks_exact_mut(h).enumerate() {
+                for (o, p) in orow[y0..y1].iter_mut().zip(src[y0 * w + x0 + i..].iter().step_by(w)) {
                     *o = *p;
                 }
             }
@@ -172,25 +187,12 @@ pub const PASSES: usize = 3;
 pub fn gaussian(img: &mut Image, sigma_x: f64, sigma_y: f64) {
     let var = |s: f64| if s.is_finite() && s > 0.0 { s * s } else { 0.0 };
     let (vx, vy) = (var(sigma_x), var(sigma_y));
+    let (w, h) = (img.width, img.height);
     if vx > 0.0 {
-        if vx <= SMALL_PASSES as f64 * SMALL_VARIANCE {
-            for _ in 0..small_passes(vx) {
-                three_tap_rows(img, vx / small_passes(vx) as f64);
-            }
-        } else {
-            blur_rows(img, vx / PASSES as f64, PASSES);
-        }
+        crate::par::rows(&mut img.data, w, |_, band| blur_lines(band, w, vx));
     }
-    if vy > 0.0 && img.height > 1 {
-        if vy <= SMALL_PASSES as f64 * SMALL_VARIANCE {
-            for _ in 0..small_passes(vy) {
-                three_tap_columns(img, vy / small_passes(vy) as f64);
-            }
-        } else {
-            let mut t = transpose(img);
-            blur_rows(&mut t, vy / PASSES as f64, PASSES);
-            *img = transpose(&t);
-        }
+    if vy > 0.0 && h > 1 {
+        crate::par::columns(&mut img.data, w, |lines| blur_lines(lines, h, vy));
     }
 }
 
@@ -211,63 +213,6 @@ fn small_passes(variance: f64) -> usize {
 fn three_tap_weights(variance: f64) -> (f32, f32) {
     let a = (variance.clamp(0.0, SMALL_VARIANCE) / 2.0) as f32;
     (a, 1.0 - 2.0 * a)
-}
-
-/// One 3-tap pass along the rows. Pixels outside the frame are transparent.
-fn three_tap_rows(img: &mut Image, variance: f64) {
-    let (a, mid) = three_tap_weights(variance);
-    let w = img.width;
-    if w == 0 {
-        return;
-    }
-    crate::par::rows(&mut img.data, w, |_, band| {
-        // A copy of the row with a transparent pixel at each end, read in windows of three.
-        let mut line = vec![[0.0f32; 4]; w + 2];
-        for row in band.chunks_exact_mut(w) {
-            if let Some(inner) = line.get_mut(1..=w) {
-                inner.copy_from_slice(row);
-            }
-            for (o, win) in row.iter_mut().zip(line.windows(3)) {
-                if let [l, m, r] = win {
-                    for c in 0..4 {
-                        o[c] = mid * m[c] + a * (l[c] + r[c]);
-                    }
-                }
-            }
-        }
-    });
-}
-
-/// One 3-tap pass along the columns: each row becomes a mix of itself and the rows above and
-/// below (transparent past the top and bottom). Works top to bottom in place, keeping a copy of
-/// the original row above.
-fn three_tap_columns(img: &mut Image, variance: f64) {
-    let (a, mid) = three_tap_weights(variance);
-    let (w, h) = (img.width, img.height);
-    if w == 0 || h == 0 {
-        return;
-    }
-    let mut above = vec![[0.0f32; 4]; w];
-    let mut this = vec![[0.0f32; 4]; w];
-    let zero = vec![[0.0f32; 4]; w];
-    for y in 0..h {
-        let Some(row) = img.data.get(y * w..y * w + w) else {
-            return;
-        };
-        this.copy_from_slice(row);
-        // The row below is still the original: rows are only written once we are past them.
-        let (head, tail) = img.data.split_at_mut((y + 1) * w);
-        let below: &[Px] = tail.get(..w).unwrap_or(&zero);
-        let Some(out) = head.get_mut(y * w..) else {
-            return;
-        };
-        for (((o, u), m), d) in out.iter_mut().zip(&above).zip(&this).zip(below) {
-            for c in 0..4 {
-                o[c] = mid * m[c] + a * (u[c] + d[c]);
-            }
-        }
-        std::mem::swap(&mut above, &mut this);
-    }
 }
 
 /// How far (pixels) a Gaussian of `sigma` visibly reaches: 3σ holds 99.7 % of its weight.
@@ -431,21 +376,10 @@ pub fn gaussian1(v: &mut [f32], w: usize, h: usize, sigma_x: f64, sigma_y: f64) 
     let var = |s: f64| if s.is_finite() && s > 0.0 { s * s } else { 0.0 };
     let (vx, vy) = (var(sigma_x), var(sigma_y));
     if vx > 0.0 {
-        lines1(v, w, vx);
+        crate::par::rows(v, w, |_, band| lines1(band, w, vx));
     }
     if vy > 0.0 && h > 1 {
-        let mut t = vec![0.0f32; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                t[x * h + y] = v[y * w + x];
-            }
-        }
-        lines1(&mut t, h, vy);
-        for y in 0..h {
-            for x in 0..w {
-                v[y * w + x] = t[x * h + y];
-            }
-        }
+        crate::par::columns(v, w, |lines| lines1(lines, h, vy));
     }
 }
 
@@ -454,17 +388,15 @@ fn lines1(v: &mut [f32], len: usize, variance: f64) {
     if variance <= SMALL_PASSES as f64 * SMALL_VARIANCE {
         let passes = small_passes(variance);
         let (a, mid) = three_tap_weights(variance / passes as f64);
-        crate::par::rows(v, len, |_, band| {
-            let mut line = vec![0.0f32; len + 2];
-            for row in band.chunks_exact_mut(len) {
-                for _ in 0..passes {
-                    line[1..=len].copy_from_slice(row);
-                    for (o, win) in row.iter_mut().zip(line.windows(3)) {
-                        *o = mid * win[1] + a * (win[0] + win[2]);
-                    }
+        let mut line = vec![0.0f32; len + 2];
+        for row in v.chunks_exact_mut(len) {
+            for _ in 0..passes {
+                line[1..=len].copy_from_slice(row);
+                for (o, win) in row.iter_mut().zip(line.windows(3)) {
+                    *o = mid * win[1] + a * (win[0] + win[2]);
                 }
             }
-        });
+        }
         return;
     }
     let (r, alpha) = extended_box(variance / PASSES as f64);
@@ -472,23 +404,21 @@ fn lines1(v: &mut [f32], len: usize, variance: f64) {
     let r = r.min(len);
     let pad = r + 1;
     let alpha = alpha as f32;
-    crate::par::rows(v, len, |_, band| {
-        let mut a = vec![0.0f32; len + 2 * pad];
-        let mut b = a.clone();
-        for row in band.chunks_exact_mut(len) {
-            a[pad..pad + len].copy_from_slice(row);
-            for _ in 0..PASSES {
-                // Running sum over the window, plus the fractional end taps.
-                let mut s: f64 = a[1..2 * r + 2].iter().map(|x| f64::from(*x)).sum();
-                for i in 0..len {
-                    b[pad + i] = ((s + f64::from(alpha * (a[i] + a[i + 2 * r + 2]))) * norm) as f32;
-                    s += f64::from(a[i + 2 * r + 2] - a[i + 1]);
-                }
-                std::mem::swap(&mut a, &mut b);
+    let mut a = vec![0.0f32; len + 2 * pad];
+    let mut b = a.clone();
+    for row in v.chunks_exact_mut(len) {
+        a[pad..pad + len].copy_from_slice(row);
+        for _ in 0..PASSES {
+            // Running sum over the window, plus the fractional end taps.
+            let mut s: f64 = a[1..2 * r + 2].iter().map(|x| f64::from(*x)).sum();
+            for i in 0..len {
+                b[pad + i] = ((s + f64::from(alpha * (a[i] + a[i + 2 * r + 2]))) * norm) as f32;
+                s += f64::from(a[i + 2 * r + 2] - a[i + 1]);
             }
-            row.copy_from_slice(&a[pad..pad + len]);
+            std::mem::swap(&mut a, &mut b);
         }
-    });
+        row.copy_from_slice(&a[pad..pad + len]);
+    }
 }
 
 #[cfg(test)]

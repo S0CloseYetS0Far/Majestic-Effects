@@ -66,7 +66,7 @@ fn img_ref(offset: u64) -> Value {
 fn every_effect_is_described() {
     let replies = converse(&[json!({"op": "describe"})]);
     let list = replies[0]["effects"].as_array().unwrap();
-    assert_eq!(list.len(), 65);
+    assert_eq!(list.len(), 78);
     let names: Vec<&str> = list
         .iter()
         .map(|e| e["manifest"]["name"].as_str().unwrap())
@@ -241,11 +241,12 @@ fn the_time_only_copy_serves_just_the_time_effects() {
     };
     assert_eq!(
         names(Some("effectcraft-helper-majestic-time")),
-        ["M_FlowMotionBlur", "M_GlitchJitter", "M_FlowRetime", "M_TimeTools", "M_Deflicker", "M_Feedback", "M_EditTools", "M_Looks"]
+        ["M_FlowMotionBlur", "M_GlitchJitter", "M_FlowRetime", "M_TimeTools", "M_Deflicker", "M_Feedback", "M_EditTools", "M_LayerMix",
+         "M_MoCurves", "M_CleanPlate", "M_TrackedWhip", "M_DepthFX", "M_LutStack", "M_Looks"]
     );
-    assert_eq!(names(Some("EFFECTCRAFT-HELPER-MAJESTIC-TIME")).len(), 8);
-    assert_eq!(names(Some("effectcraft-helper-majestic")).len(), 65);
-    assert_eq!(names(None).len(), 65);
+    assert_eq!(names(Some("EFFECTCRAFT-HELPER-MAJESTIC-TIME")).len(), 14);
+    assert_eq!(names(Some("effectcraft-helper-majestic")).len(), 78);
+    assert_eq!(names(None).len(), 78);
 }
 
 #[test]

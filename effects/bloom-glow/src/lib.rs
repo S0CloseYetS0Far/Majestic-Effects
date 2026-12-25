@@ -133,9 +133,11 @@ pub fn bright_pass(
     from: Brightness,
 ) -> Image {
     let mut out = Image::new(width, height);
-    for (o, p) in out.data.iter_mut().zip(src) {
-        *o = bright_px(*p, thr, knee, from);
-    }
+    majestic_core::par::rows(&mut out.data, width.max(1), |y0, band| {
+        for (o, p) in band.iter_mut().zip(&src[y0 * width..]) {
+            *o = bright_px(*p, thr, knee, from);
+        }
+    });
     out
 }
 

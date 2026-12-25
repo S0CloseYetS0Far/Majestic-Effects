@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.21.0 — 2026-12-25
+
+**Fast mode renders about 20× faster than Standard.** Inside EffectCraft, one 1080p frame of each
+of the 64 effects that run in both modes takes 3.6 s in all, against 72 s (heavy effects 20–65×).
+
+* **Fast** is quicker than it was: 5.2 s → 3.6 s for those 64 effects inside EffectCraft, and
+  3.4 s → 1.5 s of computing for all 78. Every effect now runs all its steps on every core, the
+  helper works on the frame where EffectCraft put it instead of copying it in and out, large
+  blocks of memory are reused, and blurs go through the picture in cache-sized strips.
+* The pictures are the same as in 1.20.2: of 92 test frames 88 are identical, M_FlowMotionBlur,
+  M_FlowRetime and Pixel Mosh differ by 1/255 at most, and M_TrackedWhip by 7/255 at most (it
+  now tracks the motion on a smaller copy of the frame).
+* The installer's Enter key picks **Fast**, and updating a Standard install offers to switch.
+* **Standard** stays about as slow as it was: M_Mosaic and M_VideoDamage take a third less work,
+  M_BokehLights and M_SwishPan a fifth less; M_Sharpen, M_EmulsionGrain and M_LaserBeam take
+  11–16 % more; the rest are close to before.
+* New for developers: `--check` in the helper, and `tools/bench_effectcraft.py`.
+
 ## 1.20.2 — 2026-12-18
 
 * **M_GlitchJitter** twitches on every frame: new **Twitch Every Frame** (on by default) gives

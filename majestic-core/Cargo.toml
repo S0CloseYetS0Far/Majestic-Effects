@@ -10,3 +10,7 @@ publish.workspace = true
 
 [dev-dependencies]
 serde_json = { workspace = true }
+
+# The native helper's thread pool (the WebAssembly plug-ins have no threads and don't link it).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon-core = "1"

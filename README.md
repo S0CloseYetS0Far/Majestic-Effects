@@ -92,11 +92,11 @@ Product names are trademarks of their owners and are named only for comparison. 
 
 You need Windows and EffectCraft 0.24 or newer.
 
-1. Download `MajesticVFX-1.20.2-Windows.zip` from [Releases](../../releases) and unzip it.
+1. Download `MajesticVFX-1.21.0-Windows.zip` from [Releases](../../releases) and unzip it.
 2. Close EffectCraft.
 3. Double-click **Install Majestic VFX.cmd** and pick a mode:
    * **1 Standard**: the effects run inside EffectCraft's plug-in sandbox (slower).
-   * **2 Fast** (recommended): all effects as one native program, 8× faster or more.
+   * **2 Fast** (recommended): all effects as one native program, about 20× faster.
 4. Start EffectCraft. The effects are under **Effects & Presets ▸ Majestic VFX**, the presets
    under **Animation Presets**, and the curve editor under **Window ▸ Majestic VFX ▸ M_EaseGraph**.
 
@@ -104,7 +104,7 @@ To update, run the installer of the new version the same way. To remove everythi
 **Uninstall Majestic VFX.cmd**.
 
 **Build from source** (needs [Rust](https://rustup.rs)): run `.\build.ps1 -Package` in PowerShell;
-the installer is then in `dist\MajesticVFX-1.20.2-Windows`.
+the installer is then in `dist\MajesticVFX-1.21.0-Windows`.
 
 Every effect's settings are described in [docs/GUIDE.md](docs/GUIDE.md).
 

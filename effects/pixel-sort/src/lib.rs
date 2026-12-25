@@ -64,7 +64,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale } else { 1.0 };
     let max_len = (fin(p.f("maxLength"), 0.0).max(0.0) * s).round() as usize;
     let dir = p.e("direction").min(3);
-    let orig: Vec<Px> = frame.pixels.to_vec();
+    let orig: Vec<Px> = majestic_core::par::to_vec(frame.pixels);
     if dir < 2 {
         majestic_core::par::rows(frame.pixels, w, |_, band| {
             for row in band.chunks_exact_mut(w) {
@@ -72,23 +72,24 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             }
         });
     } else {
-        let mut col = vec![[0.0f32; 4]; h];
-        for x in 0..w {
-            for (y, c) in col.iter_mut().enumerate() {
-                *c = frame.pixels[y * w + x];
+        // Columns as rows of a transposed copy, sorted at once, then transposed back.
+        let mut cols = vec![[0.0f32; 4]; w * h];
+        majestic_core::par::rows(&mut cols, h, |x0, band| {
+            for (i, col) in band.chunks_exact_mut(h).enumerate() {
+                for (y, c) in col.iter_mut().enumerate() {
+                    *c = orig[y * w + x0 + i];
+                }
+                sort_line(col, lo, hi, which, max_len, dir == 3);
             }
-            sort_line(&mut col, lo, hi, which, max_len, dir == 3);
-            for (y, c) in col.iter().enumerate() {
-                frame.pixels[y * w + x] = *c;
-            }
-        }
+        });
+        majestic_core::par::each(frame.pixels, |i, px| *px = cols[(i % w) * h + i / w]);
     }
     if mix < 1.0 {
-        for (px, o) in frame.pixels.iter_mut().zip(&orig) {
+        majestic_core::par::each(frame.pixels, |i, px| {
             for c in 0..4 {
-                px[c] = o[c] + (px[c] - o[c]) * mix;
+                px[c] = orig[i][c] + (px[c] - orig[i][c]) * mix;
             }
-        }
+        });
     }
     Ok(())
 }

@@ -30,7 +30,7 @@ use majestic_core::color::LUMA_709;
 use majestic_core::noise::{hash2, unit};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, popup, slider};
 use majestic_core::time::TimeHost;
-use majestic_core::{Error, Frame, MAX_PIXELS, Px};
+use majestic_core::{Error, Frame, MAX_PIXELS, Px, par};
 
 pub const MODES: &[&str] = &["Random Edits", "Reverse Edits", "Repair Frames", "Motion Detect", "Cut To Dissolve", "Field Remove"];
 
@@ -114,7 +114,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
                 (Some(a), Some(b)) => {
                     let (da, db, dab) = (diff(frame.pixels, &a, w), diff(frame.pixels, &b, w), diff(&a, &b, w));
                     if da > thr && db > thr && dab < thr * 0.5 {
-                        Some(a.iter().zip(&b).map(|(x, y)| [0, 1, 2, 3].map(|c| (x[c] + y[c]) / 2.0)).collect())
+                        Some(par::map(n, |i| [0, 1, 2, 3].map(|c| (a[i][c] + b[i][c]) / 2.0)))
                     } else {
                         None
                     }
@@ -125,26 +125,23 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         3 => get(time - 1.0 / fps).map(|prev| {
             let gain = (fin(p.f("gain"), 400.0).max(0.0) / 100.0) as f32;
             let highlight = p.e("motionOutput") == 1;
-            frame
-                .pixels
-                .iter()
-                .zip(&prev)
-                .map(|(c, q)| {
-                    let m = ((c[0] - q[0]).abs().max((c[1] - q[1]).abs()).max((c[2] - q[2]).abs()) * gain).min(1.0);
-                    if highlight {
-                        [c[0] * (0.35 + 0.65 * m) + m * 0.6, c[1] * (0.35 + 0.65 * m), c[2] * (0.35 + 0.65 * m), c[3]]
-                    } else {
-                        [m, m, m, 1.0]
-                    }
-                })
-                .collect()
+            let src: &[Px] = frame.pixels;
+            par::map(n, |i| {
+                let (c, q) = (src[i], prev[i]);
+                let m = ((c[0] - q[0]).abs().max((c[1] - q[1]).abs()).max((c[2] - q[2]).abs()) * gain).min(1.0);
+                if highlight {
+                    [c[0] * (0.35 + 0.65 * m) + m * 0.6, c[1] * (0.35 + 0.65 * m), c[2] * (0.35 + 0.65 * m), c[3]]
+                } else {
+                    [m, m, m, 1.0]
+                }
+            })
         }),
         4 => {
             let frames = fin(p.f("frames"), 12.0).clamp(2.0, 120.0).round() as i64;
             let half = frames / 2;
             // Consecutive frames around this one; find the biggest jump above the threshold.
             let ts: Vec<f64> = (-half..=half).map(|k| time + k as f64 / fps).collect();
-            let fs: Vec<Option<Vec<Px>>> = ts.iter().map(|t| if (*t - time).abs() < 1e-9 { Some(frame.pixels.to_vec()) } else { get(*t) }).collect();
+            let fs: Vec<Option<Vec<Px>>> = ts.iter().map(|t| if (*t - time).abs() < 1e-9 { Some(par::to_vec(frame.pixels)) } else { get(*t) }).collect();
             let mut cut: Option<(usize, f32)> = None;
             for i in 1..fs.len() {
                 if let (Some(a), Some(b)) = (&fs[i - 1], &fs[i]) {
@@ -162,31 +159,25 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
                 let after = fs[i].as_ref()?;
                 // The side the current frame is on stays live; the other is held at the cut.
                 let (pre, post): (&[Px], &[Px]) = if time < cut_t { (frame.pixels, after) } else { (before, frame.pixels) };
-                Some(pre.iter().zip(post).map(|(x, y)| [0, 1, 2, 3].map(|c| x[c] + (y[c] - x[c]) * a)).collect())
+                Some(par::map(n, |i| [0, 1, 2, 3].map(|c| pre[i][c] + (post[i][c] - pre[i][c]) * a)))
             })
         }
         _ => {
             let keep_even = p.e("field") == 0;
-            let src = frame.pixels.to_vec();
-            Some(
-                (0..n)
-                    .map(|i| {
-                        let (x, y) = (i % w, i / w);
-                        if (y % 2 == 0) == keep_even {
-                            return src[i];
-                        }
-                        let up = if y > 0 { src[(y - 1) * w + x] } else { src[(y + 1).min(h - 1) * w + x] };
-                        let dn = if y + 1 < h { src[(y + 1) * w + x] } else { up };
-                        [0, 1, 2, 3].map(|c| (up[c] + dn[c]) / 2.0)
-                    })
-                    .collect(),
-            )
+            let src: &[Px] = frame.pixels;
+            Some(par::map(n, |i| {
+                let (x, y) = (i % w, i / w);
+                if (y % 2 == 0) == keep_even {
+                    return src[i];
+                }
+                let up = if y > 0 { src[(y - 1) * w + x] } else { src[(y + 1).min(h - 1) * w + x] };
+                let dn = if y + 1 < h { src[(y + 1) * w + x] } else { up };
+                [0, 1, 2, 3].map(|c| (up[c] + dn[c]) / 2.0)
+            }))
         }
     };
     if let Some(o) = out {
-        for (px, q) in frame.pixels.iter_mut().zip(&o) {
-            *px = q.map(|v| if v.is_finite() { v } else { 0.0 });
-        }
+        par::each(frame.pixels, |i, px| *px = o[i].map(|v| if v.is_finite() { v } else { 0.0 }));
     }
     Ok(())
 }

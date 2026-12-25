@@ -19,7 +19,7 @@
 
 use majestic_core::noise::{hash2, hash32, unit};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, point, popup, slider};
-use majestic_core::{Error, Frame, MAX_PIXELS};
+use majestic_core::{Error, Frame, MAX_PIXELS, par};
 
 pub const PARAMS: &[ParamDef] = &[
     point("position", "Position", [0.3, 0.5]),
@@ -99,7 +99,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     if only {
         frame.pixels.fill([0.0; 4]);
     }
-    for y in y0..y1 {
+    let Some(area) = frame.pixels.get_mut(y0 * w..y1.max(y0) * w) else { return Ok(()) };
+    par::rows(area, w, |by, band| for (y, row) in band.chunks_exact_mut(w).enumerate().map(|(i, r)| (y0 + by + i, r)) {
         for x in x0..x1 {
             let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
             let r2 = (dx * dx + dy * dy) / (size * size);
@@ -121,14 +122,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             // White when strong, flame colour when weaker.
             let hot = (v - 1.0).clamp(0.0, 1.0);
             let col = [0, 1, 2].map(|c| (flame[c] + (1.0 - flame[c]) * hot) * v.min(3.0));
-            if let Some(px) = frame.pixels.get_mut(y * w + x) {
+            if let Some(px) = row.get_mut(x) {
                 for c in 0..3 {
                     px[c] += col[c];
                 }
                 px[3] = px[3].max(v.min(1.0));
             }
         }
-    }
+    });
     Ok(())
 }
 

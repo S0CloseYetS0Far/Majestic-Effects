@@ -173,6 +173,9 @@ Assert-Complete
 if ($Test) {
     cargo test
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    # The helper is its own workspace, with the protocol tests.
+    cargo test --manifest-path helper\Cargo.toml
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
 cargo build --release --target wasm32-unknown-unknown

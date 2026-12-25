@@ -232,64 +232,59 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale } else { 1.0 };
     let px_of = |id: &str, fb: f64| fin(p.f(id), fb) * s;
     let pct = |id: &str, fb: f64| (fin(p.f(id), fb) / 100.0) as f32;
-    let orig = frame.pixels.to_vec();
-    let (a, b): (Vec<Px>, Vec<Px>) = if p.b("swap") { (other, orig.clone()) } else { (orig.clone(), other) };
+    let orig: &[Px] = frame.pixels;
+    let (a, b): (&[Px], &[Px]) = if p.b("swap") { (&other, orig) } else { (orig, &other) };
     let mode = p.e("mode").min(MODES.len() - 1);
     let out: Vec<Px> = match mode {
         0 => {
             let (bm, op) = (p.e("blend").min(BLENDS.len() - 1), pct("fgOpacity", 100.0).clamp(0.0, 1.0));
-            a.iter().zip(&b).map(|(s, d)| over(s.map(|v| v * op), *d, bm)).collect()
+            par::map(a.len(), |i| over(a[i].map(|v| v * op), b[i], bm))
         }
         1 => {
             let op = p.e("op").min(OPS.len() - 1);
-            a.iter()
-                .zip(&b)
-                .map(|(x, y)| {
-                    let (sx, sy) = (straight(*x), straight(*y));
-                    let al = x[3].max(y[3]);
-                    let c = [0, 1, 2].map(|c| math(op, sx[c], sy[c]).max(0.0) * al);
-                    [c[0], c[1], c[2], al]
-                })
-                .collect()
+            par::map(a.len(), |i| {
+                let (x, y) = (&a[i], &b[i]);
+                let (sx, sy) = (straight(*x), straight(*y));
+                let al = x[3].max(y[3]);
+                let c = [0, 1, 2].map(|c| math(op, sx[c], sy[c]).max(0.0) * al);
+                [c[0], c[1], c[2], al]
+            })
         }
         2 => {
             let sigma = px_of("wrapWidth", 30.0).max(0.0) / 2.0;
             let (amt, back) = (pct("wrapAmount", 80.0).max(0.0), pct("flashBack", 0.0).max(0.0));
-            let bl = blurred(&b, w, h, sigma);
-            let al = blurred(&a, w, h, sigma);
+            let bl = blurred(b, w, h, sigma);
+            let al = blurred(a, w, h, sigma);
             let only = p.e("wrapOut") == 1;
-            a.iter()
-                .zip(&b)
-                .zip(bl.data.iter().zip(&al.data))
-                .map(|((fa, fb), (lb, la))| {
-                    // B's light over A's edge: where A is solid but its blurred coverage dips.
-                    let k = (1.0 - la[3]).clamp(0.0, 1.0) * fa[3] * amt;
-                    let mut fg = *fa;
-                    for c in 0..3 {
-                        fg[c] += lb[c] * k * (1.0 - fg[c] / fa[3].max(1e-6)).clamp(0.0, 1.0);
-                    }
-                    if only {
-                        return fg;
-                    }
-                    // A's light onto B around A.
-                    let mut bg = *fb;
-                    let kb = (1.0 - fa[3]) * back;
-                    for c in 0..3 {
-                        bg[c] += la[c] * kb;
-                    }
-                    over(fg, bg, 0)
-                })
-                .collect()
+            par::map(a.len(), |i| {
+                let (fa, fb, lb, la) = (&a[i], &b[i], &bl.data[i], &al.data[i]);
+                // B's light over A's edge: where A is solid but its blurred coverage dips.
+                let k = (1.0 - la[3]).clamp(0.0, 1.0) * fa[3] * amt;
+                let mut fg = *fa;
+                for c in 0..3 {
+                    fg[c] += lb[c] * k * (1.0 - fg[c] / fa[3].max(1e-6)).clamp(0.0, 1.0);
+                }
+                if only {
+                    return fg;
+                }
+                // A's light onto B around A.
+                let mut bg = *fb;
+                let kb = (1.0 - fa[3]) * back;
+                for c in 0..3 {
+                    bg[c] += la[c] * kb;
+                }
+                over(fg, bg, 0)
+            })
         }
         3 => {
             let smooth = px_of("lensSmooth", 8.0).max(0.5);
-            let lens = blurred(&b.iter().map(|q| { let l = luma(straight(*q)) * q[3]; [l, l, l, 1.0] }).collect::<Vec<_>>(), w, h, smooth);
+            let lens = blurred(&par::map(b.len(), |i| { let l = luma(straight(b[i])) * b[i][3]; [l, l, l, 1.0] }), w, h, smooth);
             let (len_max, warp) = (px_of("lensBlur", 30.0).max(0.0) as f32, px_of("lensWarp", 0.0) as f32);
             let (sn, cs) = fin(p.f("lensAngle"), 0.0).to_radians().sin_cos();
             let (sn, cs) = (sn as f32, cs as f32);
             let gain = (smooth * 2.5) as f32;
             let chroma = (fin(p.f("lensChroma"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
-            let src = Padded::new(&Image::from_pixels(w, h, &a), Edge::Repeat);
+            let src = Padded::of(w, h, a, Edge::Repeat);
             let mut out = vec![[0.0f32; 4]; w * h];
             par::rows(&mut out, w, |y0, band| {
                 for (i, o) in band.iter_mut().enumerate() {
@@ -331,10 +326,11 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         4 => {
             let from = p.e("matteFrom").min(3);
             let mut m = Image::new(w, h);
-            for (o, q) in m.data.iter_mut().zip(&b) {
-                let v = if from % 2 == 1 { luma(straight(*q)).clamp(0.0, 1.0) * q[3] } else { q[3] };
+            par::each(&mut m.data, |i, o| {
+                let q = b[i];
+                let v = if from % 2 == 1 { luma(straight(q)).clamp(0.0, 1.0) * q[3] } else { q[3] };
                 *o = [0.0, 0.0, 0.0, if from >= 2 { 1.0 - v } else { v }];
-            }
+            });
             let r = Refine {
                 grow: px_of("matteGrow", 0.0) as f32,
                 softness: px_of("matteSoft", 0.0).max(0.0) as f32,
@@ -344,23 +340,24 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
                 ..Refine::default()
             };
             let (mm, _) = refine(&m, &r);
-            a.iter().zip(&mm).map(|(q, k)| q.map(|v| v * k)).collect()
+            par::map(a.len(), |i| a[i].map(|v| v * mm[i]))
         }
         5 => {
             let r = pct("rack", 0.0).clamp(0.0, 1.0) as f64;
             let sigma = px_of("rackBlur", 20.0).max(0.0) / 2.0;
-            let fa = blurred(&a, w, h, sigma * r);
-            let fb = blurred(&b, w, h, sigma * (1.0 - r));
-            fa.data.iter().zip(&fb.data).map(|(x, y)| over(*x, *y, 0)).collect()
+            let fa = blurred(a, w, h, sigma * r);
+            let fb = blurred(b, w, h, sigma * (1.0 - r));
+            par::map(a.len(), |i| over(fa.data[i], fb.data[i], 0))
         }
-        _ => convolve(&a, &b, w, h, p, s)?,
+        _ => convolve(a, b, w, h, p, s)?,
     };
-    for ((px, o), q) in frame.pixels.iter_mut().zip(&out).zip(&orig) {
+    par::each(frame.pixels, |i, px| {
+        let (o, q) = (out[i], *px);
         for c in 0..4 {
             let v = q[c] + (o[c] - q[c]) * mix;
             px[c] = if v.is_finite() { v } else { 0.0 };
         }
-    }
+    });
     Ok(())
 }
 
@@ -432,13 +429,13 @@ fn convolve(a: &[Px], b: &[Px], w: usize, h: usize, p: &Params, s: f64) -> Resul
     let thr = (fin(p.f("hiThreshold"), 80.0).clamp(0.0, 100.0) / 100.0) as f32;
     let boost = (fin(p.f("boost"), 200.0).clamp(0.0, 5000.0) / 100.0) as f32;
     let mut lit = Image::from_pixels(w, h, a);
-    for q in &mut lit.data {
+    par::each(&mut lit.data, |_, q| {
         let bri = Brightness::MaxChannel.of(straight(*q));
         let g = 1.0 + soft_threshold(bri, thr, 0.05) * boost;
         for c in 0..3 {
             q[c] *= g;
         }
-    }
+    });
     let small = pyramid::down_levels(&lit, level);
     let (sw, sh) = (small.width, small.height);
     let r = (k / 2) as isize;
@@ -464,7 +461,7 @@ fn convolve(a: &[Px], b: &[Px], w: usize, h: usize, p: &Params, s: f64) -> Resul
     let conv = Image { width: sw, height: sh, data: conv };
     let f = f64::from(1u32 << level);
     let combine = p.e("convCombine").min(2);
-    let mut out = a.to_vec();
+    let mut out = par::to_vec(a);
     par::rows(&mut out, w, |y0, band| {
         for (i, o) in band.iter_mut().enumerate() {
             let (x, y) = ((i % w) as f64 + 0.5, (y0 + i / w) as f64 + 0.5);

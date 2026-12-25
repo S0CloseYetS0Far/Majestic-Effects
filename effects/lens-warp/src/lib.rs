@@ -40,7 +40,7 @@ use majestic_core::fast::{atan2_turns, sin_turns};
 use majestic_core::noise::{hash2, unit};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider};
 use majestic_core::sample::{Edge, Padded};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const MODES: &[&str] = &["Bubble", "Vortex", "Fish-Eye", "Polar", "Waves", "Ripples", "Magnify", "Waves 2", "Puddle"];
 
@@ -241,7 +241,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         return Ok(());
     }
     let edge = if p.e("edges") == 1 { Edge::Repeat } else { Edge::Transparent };
-    let src = Padded::new(&Image::from_pixels(w, h, frame.pixels), edge);
+    let src = Padded::of(w, h, frame.pixels, edge);
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (i, px) in band.iter_mut().enumerate() {
             let (x, y) = ((i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);

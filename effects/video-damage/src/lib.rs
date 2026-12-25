@@ -31,7 +31,7 @@
 use majestic_core::color::LUMA_709;
 use majestic_core::noise::{hash2, hash32, unit};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, popup, slider};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px, par};
 
 pub const MODES: &[&str] = &["VHS", "TV", "Scan Lines", "JPEG", "Digital Damage"];
 
@@ -163,9 +163,10 @@ fn jpeg(img: &Image, quality: f32, factor: usize) -> Image {
     // Work on a copy averaged over factor × factor (bigger blocks).
     let (sw, sh) = (w.div_ceil(factor), h.div_ceil(factor));
     let (bw, bh) = (sw.div_ceil(8) * 8, sh.div_ceil(8) * 8);
-    let mut planes = vec![vec![0.0f32; bw * bh]; 3];
-    for y in 0..bh {
-        for x in 0..bw {
+    // Y, Cb, Cr together.
+    let mut planes = vec![[0.0f32; 3]; bw * bh];
+    par::each(&mut planes, |i, o| {
+            let (x, y) = (i % bw, i / bw);
             let (mut acc, mut n) = ([0.0f32; 3], 0.0f32);
             for dy in 0..factor {
                 for dx in 0..factor {
@@ -182,11 +183,8 @@ fn jpeg(img: &Image, quality: f32, factor: usize) -> Image {
                     }
                 }
             }
-            for c in 0..3 {
-                planes[c][y * bw + x] = acc[c] / n.max(1.0) - 128.0;
-            }
-        }
-    }
+            *o = acc.map(|v| v / n.max(1.0) - 128.0);
+    });
     let mut cos = [[0.0f32; 8]; 8];
     for (x, row) in cos.iter_mut().enumerate() {
         for (u, v) in row.iter_mut().enumerate() {
@@ -194,35 +192,34 @@ fn jpeg(img: &Image, quality: f32, factor: usize) -> Image {
         }
     }
     let (qy, qc) = (scaled_table(&QY, quality), scaled_table(&QC, quality));
-    for (c, plane) in planes.iter_mut().enumerate() {
-        let q = if c == 0 { &qy } else { &qc };
-        for by in (0..bh).step_by(8) {
-            for bx in (0..bw).step_by(8) {
-                let mut b = [0.0f32; 64];
-                for k in 0..64 {
-                    b[k] = plane[(by + k / 8) * bw + bx + k % 8];
-                }
-                jpeg_block(&mut b, q, &cos);
-                for k in 0..64 {
-                    plane[(by + k / 8) * bw + bx + k % 8] = b[k];
-                }
-            }
-        }
-    }
-    let mut out = img.clone();
-    for y in 0..h {
-        for x in 0..w {
-            let i = (y / factor) * bw + x / factor;
-            let (yy, cb, cr) = (planes[0][i] + 128.0, planes[1][i], planes[2][i]);
-            let rgb = [yy + 1.402 * cr, yy - 0.344_136 * cb - 0.714_136 * cr, yy + 1.772 * cb];
-            if let Some(o) = out.data.get_mut(y * w + x) {
-                let a = o[3];
-                for c in 0..3 {
-                    o[c] = (rgb[c] / 255.0).clamp(0.0, 1.0) * a;
+    // One row of blocks per row of the split.
+    par::rows(&mut planes, bw * 8, |_, band| {
+        for strip in band.chunks_exact_mut(bw * 8) {
+            for c in 0..3 {
+                let q = if c == 0 { &qy } else { &qc };
+                for bx in (0..bw).step_by(8) {
+                    let mut b = [0.0f32; 64];
+                    for k in 0..64 {
+                        b[k] = strip[k / 8 * bw + bx + k % 8][c];
+                    }
+                    jpeg_block(&mut b, q, &cos);
+                    for k in 0..64 {
+                        strip[k / 8 * bw + bx + k % 8][c] = b[k];
+                    }
                 }
             }
         }
-    }
+    });
+    let mut out = Image::from_pixels(w, h, &img.data);
+    par::each(&mut out.data, |i, o| {
+        let p = planes[(i / w / factor) * bw + i % w / factor];
+        let (yy, cb, cr) = (p[0] + 128.0, p[1], p[2]);
+        let rgb = [yy + 1.402 * cr, yy - 0.344_136 * cb - 0.714_136 * cr, yy + 1.772 * cb];
+        let a = o[3];
+        for c in 0..3 {
+            o[c] = (rgb[c] / 255.0).clamp(0.0, 1.0) * a;
+        }
+    });
     out
 }
 
@@ -247,7 +244,7 @@ fn digital(frame: &mut Frame, p: &Params, amount: f32, s: f32, t: f64, seed: u32
     if kinds.is_empty() {
         return;
     }
-    let src = majestic_core::sample::Padded::new(&Image::from_pixels(w, h, frame.pixels), majestic_core::sample::Edge::Repeat);
+    let src = majestic_core::sample::Padded::of(w, h, frame.pixels, majestic_core::sample::Edge::Repeat);
     // Bands of blocks: rows of damage are more common than lone blocks.
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (i, px) in band.iter_mut().enumerate() {
@@ -312,7 +309,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let factor = [1, 2, 4][p.e("block").min(2)];
         jpeg(&src, fin(p.f("quality"), 15.0) as f32, factor)
     } else {
-        src.clone()
+        Image::from_pixels(w, h, &src.data)
     };
     let spacing = (fin(p.f("spacing"), 3.0).max(1.0) as f32 * s).max(1.0);
     let lines = pct("lines", 30.0);
@@ -333,7 +330,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             })
             .collect();
         let r = (bleed / 2.0).round() as isize;
-        for y in 0..h {
+        par::rows(&mut out.data, w, |y0, band| for (y, line) in band.chunks_exact_mut(w).enumerate().map(|(i, r)| (y0 + i, r)) {
             let Some(row) = src.data.get(y * w..y * w + w) else { continue };
             let mut shift = (rnd(y as u32, fr, seed ^ 0x77) - 0.5) * 1.5 * s;
             let mut in_band = false;
@@ -379,18 +376,18 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 for c in v.iter_mut() {
                     *c = ((*c + nz) * dip).max(0.0);
                 }
-                if let Some(o) = out.data.get_mut(y * w + x) {
+                if let Some(o) = line.get_mut(x) {
                     *o = [v[0], v[1], v[2], base[3]];
                 }
             }
-        }
+        });
     } else if mode == 1 {
         // TV: ghost, static, rolling bar, scan lines.
         let roll = fin(p.f("roll"), 0.3) as f32;
         let bar_y = ((t as f32 * roll).rem_euclid(1.0)) * h as f32;
         let bar_h = h as f32 / 6.0;
         let ghost = (4.0 * s).round() as usize;
-        for y in 0..h {
+        par::rows(&mut out.data, w, |y0, band| for (y, line) in band.chunks_exact_mut(w).enumerate().map(|(i, r)| (y0 + i, r)) {
             let d = ((y as f32 - bar_y).abs()).min(h as f32 - (y as f32 - bar_y).abs());
             let bar = 0.18 * (-(d / bar_h).powi(2)).exp();
             for x in 0..w {
@@ -402,39 +399,39 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 for c in 0..3 {
                     v[c] = ((o[c] * 0.85 + g[c] * 0.15 + nz + bar * o[3]) * dip).max(0.0);
                 }
-                if let Some(px) = out.data.get_mut(y * w + x) {
+                if let Some(px) = line.get_mut(x) {
                     *px = [v[0], v[1], v[2], o[3]];
                 }
             }
-        }
+        });
     } else if mode == 2 {
-        for y in 0..h {
+        par::rows(&mut out.data, w, |y0, band| for (y, line) in band.chunks_exact_mut(w).enumerate().map(|(i, r)| (y0 + i, r)) {
             let dip = 1.0 - lines * line_dip(y, spacing);
-            for x in 0..w {
-                if let Some(o) = out.data.get_mut(y * w + x) {
-                    if mono {
-                        let l = luma(o);
-                        *o = [l, l, l, o[3]];
-                    }
-                    for c in o.iter_mut().take(3) {
-                        *c *= dip;
-                    }
+            for o in line {
+                if mono {
+                    let l = luma(o);
+                    *o = [l, l, l, o[3]];
+                }
+                for c in o.iter_mut().take(3) {
+                    *c *= dip;
                 }
             }
-        }
+        });
     }
     if mono && mode != 2 {
-        for o in &mut out.data {
+        par::each(&mut out.data, |_, o| {
             let l = luma(o);
             *o = [l, l, l, o[3]];
-        }
+        });
     }
-    for (px, q) in frame.pixels.iter_mut().zip(&out.data) {
-        for c in 0..4 {
-            let v = px[c] + (q[c] - px[c]) * amount;
-            px[c] = if v.is_finite() { v } else { 0.0 };
+    par::rows(frame.pixels, w, |y0, band| {
+        for (px, q) in band.iter_mut().zip(&out.data[y0 * w..]) {
+            for c in 0..4 {
+                let v = px[c] + (q[c] - px[c]) * amount;
+                px[c] = if v.is_finite() { v } else { 0.0 };
+            }
         }
-    }
+    });
     Ok(())
 }
 

@@ -23,7 +23,7 @@
 use majestic_core::color::luma;
 use majestic_core::matte::{Refine, colour, refine};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, popup, slider};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS, par};
 
 pub const PARAMS: &[ParamDef] = &[
     popup("matte", "Matte From", &["Alpha", "Luminance"], 0),
@@ -84,7 +84,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     // The matte goes in alpha, with the colour premultiplied by it (so a grown edge can take
     // the colour spread out from the solid pixels).
     let mut src = Image::from_pixels(w, h, frame.pixels);
-    for px in src.data.iter_mut() {
+    par::each(&mut src.data, |_, px| {
         let a = px[3];
         let rgb = if a > 1e-6 { [px[0] / a, px[1] / a, px[2] / a] } else { [0.0; 3] };
         let mut m = if lum { luma(rgb).clamp(0.0, 1.0) * a } else { a };
@@ -92,12 +92,13 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             m = 1.0 - m;
         }
         *px = [rgb[0] * m, rgb[1] * m, rgb[2] * m, m];
-    }
+    });
     let (m, blurred) = refine(&src, &r);
-    for (i, (px, m)) in frame.pixels.iter_mut().zip(&m).enumerate() {
+    par::each(frame.pixels, |i, px| {
+        let Some(m) = m.get(i) else { return };
         if matte_only {
             *px = [*m, *m, *m, 1.0];
-            continue;
+            return;
         }
         let c = if lum || invert {
             // The colour of the layer itself (its own alpha, not the matte's).
@@ -107,7 +108,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             colour(&src.data, blurred.as_ref(), i)
         };
         *px = [c[0] * m, c[1] * m, c[2] * m, *m];
-    }
+    });
     Ok(())
 }
 

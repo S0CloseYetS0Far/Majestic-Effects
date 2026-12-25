@@ -29,6 +29,7 @@
 
 use majestic_core::blur::gaussian_edges;
 use majestic_core::color::LUMA_709;
+use majestic_core::par;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, popup, slider};
 use majestic_core::sample::Edge;
 use majestic_core::{Error, Frame, Image, MAX_PIXELS};
@@ -85,17 +86,17 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             if sz.iter().all(|v| *v <= 0.0) {
                 return Ok(());
             }
-            let mut out = src.clone();
+            let mut out = Image { width: w, height: h, data: par::to_vec(&src.data) };
             let widest = sz.iter().copied().fold(0.0, f64::max);
             for (c, &sg) in sz.iter().enumerate() {
                 if sg > 0.0 {
                     let b = gaussian_edges(&src, sg, sg, edge);
-                    for (o, q) in out.data.iter_mut().zip(&b.data) {
-                        o[c] = q[c];
+                    par::each(&mut out.data, |i, o| {
+                        o[c] = b.data[i][c];
                         if sg == widest {
-                            o[3] = q[3];
+                            o[3] = b.data[i][3];
                         }
-                    }
+                    });
                 }
             }
             out
@@ -106,21 +107,22 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                 return Ok(());
             }
             // Colour difference (RGB − Y), blurred; Y stays.
-            let mut diff = src.clone();
-            for px in &mut diff.data {
+            let mut diff = Image { width: w, height: h, data: par::to_vec(&src.data) };
+            par::each(&mut diff.data, |_, px| {
                 let y = LUMA_709[0] * px[0] + LUMA_709[1] * px[1] + LUMA_709[2] * px[2];
                 *px = [px[0] - y, px[1] - y, px[2] - y, px[3]];
-            }
+            });
             let b = gaussian_edges(&diff, sg, sg, edge);
-            let mut out = src.clone();
-            for (o, q) in out.data.iter_mut().zip(&b.data) {
+            let mut out = Image { width: w, height: h, data: par::to_vec(&src.data) };
+            par::each(&mut out.data, |i, o| {
+                let q = &b.data[i];
                 let y = LUMA_709[0] * o[0] + LUMA_709[1] * o[1] + LUMA_709[2] * o[2];
                 // The blurred difference is per the blurred coverage: rescale it to this pixel's.
                 let k = if q[3] > 1e-6 { o[3] / q[3] } else { 0.0 };
                 for c in 0..3 {
                     o[c] = (y + q[c] * k).max(0.0);
                 }
-            }
+            });
             out
         }
         mode => {
@@ -137,23 +139,25 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                     (if v.is_finite() { v } else { fb } / 100.0) as f32
                 };
                 let (amt, br, off) = (pc("softAmount", 50.0).clamp(0.0, 1.0), pc("softBright", 110.0).clamp(0.0, 4.0), pc("offsetDarks", 0.0).clamp(-1.0, 1.0));
-                for (o, q) in b.data.iter_mut().zip(&src.data) {
+                par::each(&mut b.data, |i, o| {
+                    let q = &src.data[i];
                     for c in 0..3 {
                         let soft = (o[c] * br + off * o[3]).max(0.0);
                         o[c] = q[c] + (soft - q[c]) * amt;
                     }
                     o[3] = q[3] + (o[3] - q[3]) * amt;
-                }
+                });
             }
             b
         }
     };
-    for (o, q) in frame.pixels.iter_mut().zip(&out.data) {
+    par::each(frame.pixels, |i, o| {
+        let q = &out.data[i];
         for c in 0..4 {
             let v = o[c] + (q[c] - o[c]) * mix;
             o[c] = if v.is_finite() { v } else { 0.0 };
         }
-    }
+    });
     Ok(())
 }
 

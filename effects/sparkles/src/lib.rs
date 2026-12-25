@@ -26,7 +26,7 @@ use majestic_core::color::LUMA_709;
 use majestic_core::fast::sin_turns;
 use majestic_core::noise::{hash2, hash32, unit};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, popup, slider};
-use majestic_core::{Error, Frame, MAX_PIXELS};
+use majestic_core::{Error, Frame, MAX_PIXELS, par};
 
 pub const PARAMS: &[ParamDef] = &[
     slider("count", "Count", 120.0, 0.0, 5000.0, 0.0, 600.0, 0),
@@ -101,7 +101,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             if q[3] <= 1e-6 { 0.0 } else { (LUMA_709[0] * q[0] + LUMA_709[1] * q[1] + LUMA_709[2] * q[2]) / q[3] }
         })
     };
-    let mut light = vec![[0.0f32; 3]; w * h];
+    // The sparkles to draw: centre, radius, brightness, colour, spike directions.
+    let mut sparkles = Vec::new();
     for i in 0..count {
         let id = hash2(i, 0x5a, seed);
         // Position: for Bright Areas, the first of 8 tries that lands on a highlight.
@@ -132,32 +133,41 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let tt = turn + j as f32 / spikes as f32 * 0.5;
             [sin_turns(tt + 0.25), sin_turns(tt)]
         }).collect();
-        let core = (r * 0.12).max(0.6);
-        let thin = (r * 0.04).max(0.5);
-        let (x0, x1) = ((cx - r).floor().max(0.0) as usize, ((cx + r).ceil() as usize).min(w));
-        let (y0, y1) = ((cy - r).floor().max(0.0) as usize, ((cy + r).ceil() as usize).min(h));
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-                let d2 = dx * dx + dy * dy;
-                let mut v = (-d2 / (2.0 * core * core)).exp();
-                for d in &dirs {
-                    // Each direction is a ray both ways (a spike pair).
-                    let along = (dx * d[0] + dy * d[1]).abs();
-                    let across = dx * d[1] - dy * d[0];
-                    let f = (1.0 - along / r).max(0.0);
-                    v += f * f * (-(across / thin).powi(2)).exp() * 0.8;
-                }
-                if let Some(o) = light.get_mut(y * w + x) {
-                    for j in 0..3 {
-                        o[j] += v * k * c[j];
+        sparkles.push((cx, cy, r, k, c, dirs));
+    }
+    let mut light = vec![[0.0f32; 3]; w * h];
+    par::rows(&mut light, w, |by, band| {
+        let end = by + band.len() / w;
+        for (cx, cy, r, k, c, dirs) in &sparkles {
+            let (cx, cy, r, k) = (*cx, *cy, *r, *k);
+            let core = (r * 0.12).max(0.6);
+            let thin = (r * 0.04).max(0.5);
+            let (x0, x1) = ((cx - r).floor().max(0.0) as usize, ((cx + r).ceil() as usize).min(w));
+            let (y0, y1) = ((cy - r).floor().max(0.0) as usize, ((cy + r).ceil() as usize).min(h));
+            for y in y0.max(by)..y1.min(end) {
+                for x in x0..x1 {
+                    let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                    let d2 = dx * dx + dy * dy;
+                    let mut v = (-d2 / (2.0 * core * core)).exp();
+                    for d in dirs {
+                        // Each direction is a ray both ways (a spike pair).
+                        let along = (dx * d[0] + dy * d[1]).abs();
+                        let across = dx * d[1] - dy * d[0];
+                        let f = (1.0 - along / r).max(0.0);
+                        v += f * f * (-(across / thin).powi(2)).exp() * 0.8;
+                    }
+                    if let Some(o) = band.get_mut((y - by) * w + x) {
+                        for j in 0..3 {
+                            o[j] += v * k * c[j];
+                        }
                     }
                 }
             }
         }
-    }
+    });
     let only = p.e("output") == 1;
-    for (px, l) in frame.pixels.iter_mut().zip(&light) {
+    par::each(frame.pixels, |i, px| {
+        let l = light[i];
         let a = l[0].max(l[1]).max(l[2]).clamp(0.0, 1.0);
         if only {
             *px = [l[0], l[1], l[2], a];
@@ -167,7 +177,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             }
             px[3] = px[3].max(a);
         }
-    }
+    });
     Ok(())
 }
 

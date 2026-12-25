@@ -24,7 +24,7 @@
 use majestic_core::fast::sin_turns;
 use majestic_core::noise::{hash2, hash32, unit};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, popup, slider};
-use majestic_core::{Error, Frame, MAX_PIXELS};
+use majestic_core::{Error, Frame, MAX_PIXELS, par};
 
 pub const PARAMS: &[ParamDef] = &[
     popup("mode", "Lights", &["Bokeh", "Flashbulbs"], 0),
@@ -83,25 +83,11 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let bright = (fin(p.f("brightness"), 60.0).max(0.0) / 100.0) as f32;
     let size = (fin(p.f("size"), 60.0).max(2.0) as f32) * s;
     let (c1, c2) = (p.color("color1"), p.color("color2"));
-    let mut light = vec![[0.0f32; 3]; w * h];
-    let mut splat = |cx: f32, cy: f32, r: f32, f: &dyn Fn(f32, f32) -> f32, col: [f32; 3]| {
-        let (x0, x1) = ((cx - r).floor().max(0.0) as usize, ((cx + r).ceil().max(0.0) as usize).min(w));
-        let (y0, y1) = ((cy - r).floor().max(0.0) as usize, ((cy + r).ceil().max(0.0) as usize).min(h));
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-                let v = f((dx * dx + dy * dy).sqrt() / r, dy.atan2(dx));
-                if v > 0.0
-                    && let Some(o) = light.get_mut(y * w + x)
-                {
-                    for c in 0..3 {
-                        o[c] += v * col[c];
-                    }
-                }
-            }
-        }
-    };
-    if p.e("mode") == 1 {
+    // The lights: centre, radius, colour and the flash strength or the disc's turn.
+    let mut lights: Vec<(f32, f32, f32, [f32; 3], f32)> = Vec::new();
+    let flashes = p.e("mode") == 1;
+    let blades = fin(p.f("blades"), 0.0).clamp(0.0, 12.0).round() as u32;
+    if flashes {
         // Flashes: each time slot of 1/rate s may hold one, decaying quickly.
         let rate = fin(p.f("rate"), 4.0).clamp(0.0, 60.0) as f32;
         if rate > 0.0 {
@@ -117,12 +103,11 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 let k = (-age * 9.0).exp() * bright * 3.0;
                 let (cx, cy) = (unit(hash32(hh)) * wf, unit(hash32(hh ^ 3)) * hf);
                 let r = size * 3.0;
-                splat(cx, cy, r, &|d, _| k * ((-d * d * 40.0).exp() * 3.0 + (-d * d * 4.0).exp() * 0.6), [1.0, 0.97, 0.92]);
+                lights.push((cx, cy, r, [1.0, 0.97, 0.92], k));
             }
         }
     } else {
         let n = fin(p.f("count"), 40.0).clamp(0.0, 2000.0) as u32;
-        let blades = fin(p.f("blades"), 0.0).clamp(0.0, 12.0).round() as u32;
         let drift = fin(p.f("drift"), 20.0).max(0.0) as f32 * s;
         for i in 0..n {
             let hh = hash2(i, 0xb0ce, seed);
@@ -135,11 +120,39 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let m = unit(hash32(hh ^ 6));
             let col = [0, 1, 2].map(|c| (c1[c] + (c2[c] - c1[c]) * m) * bright * breathe * 0.5);
             let turn = unit(hash32(hh ^ 7));
-            splat(cx, cy, r, &|d, a| disc(d, a - turn, blades, 0.08), col);
+            lights.push((cx, cy, r, col, turn));
         }
     }
+    let mut light = vec![[0.0f32; 3]; w * h];
+    par::rows(&mut light, w, |by, band| {
+        let end = by + band.len() / w;
+        for &(cx, cy, r, col, k) in &lights {
+            let (x0, x1) = ((cx - r).floor().max(0.0) as usize, ((cx + r).ceil().max(0.0) as usize).min(w));
+            let (y0, y1) = ((cy - r).floor().max(0.0) as usize, ((cy + r).ceil().max(0.0) as usize).min(h));
+            for y in y0.max(by)..y1.min(end) {
+                for x in x0..x1 {
+                    let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                    let d = (dx * dx + dy * dy).sqrt() / r;
+                    let v = if flashes {
+                        k * ((-d * d * 40.0).exp() * 3.0 + (-d * d * 4.0).exp() * 0.6)
+                    } else {
+                        // Round discs don't use the angle.
+                        disc(d, if blades >= 3 { dy.atan2(dx) - k } else { 0.0 }, blades, 0.08)
+                    };
+                    if v > 0.0
+                        && let Some(o) = band.get_mut((y - by) * w + x)
+                    {
+                        for c in 0..3 {
+                            o[c] += v * col[c];
+                        }
+                    }
+                }
+            }
+        }
+    });
     let only = p.e("output") == 1;
-    for (px, l) in frame.pixels.iter_mut().zip(&light) {
+    par::each(frame.pixels, |i, px| {
+        let l = light[i];
         let a = l[0].max(l[1]).max(l[2]).clamp(0.0, 1.0);
         if only {
             *px = [l[0], l[1], l[2], a];
@@ -149,7 +162,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             }
             px[3] = px[3].max(a);
         }
-    }
+    });
     Ok(())
 }
 

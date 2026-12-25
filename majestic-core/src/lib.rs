@@ -82,11 +82,17 @@ pub struct Frame<'a> {
 }
 
 /// An owned image for intermediate results (bright passes, blurred copies).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Image {
     pub width: usize,
     pub height: usize,
     pub data: Vec<Px>,
+}
+
+impl Clone for Image {
+    fn clone(&self) -> Image {
+        Image { width: self.width, height: self.height, data: par::to_vec(&self.data) }
+    }
 }
 
 impl Image {
@@ -104,7 +110,7 @@ impl Image {
         Image {
             width,
             height,
-            data: pixels.to_vec(),
+            data: par::to_vec(pixels),
         }
     }
 

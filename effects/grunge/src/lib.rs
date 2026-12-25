@@ -73,14 +73,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         [(n - (1.0 - stains * 1.4)).clamp(0.0, 1.0), 0.5 + n * 0.5, 0.0, 0.0]
     });
     let mut k = vec![0.0f32; w * h];
-    for (i, o) in k.iter_mut().enumerate() {
+    majestic_core::par::each(&mut k, |i, o| {
         let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
         let st = stain.get(i).copied().unwrap_or([0.0; 4]);
         let sp = if unit(hash2(i as u32, 0x5b, seed)) < speck * 0.01 { 0.8 } else { 0.0 };
         let ex = (x.min(wf - x) / wf).min(y.min(hf - y) / hf);
         let edge = ((0.12 - ex) / 0.12).clamp(0.0, 1.0) * edges * (0.6 + 0.6 * st[1]).min(1.0);
         *o = st[0] * 0.8 + sp + edge;
-    }
+    });
     let n_scr = fin(p.f("scratches"), 12.0).clamp(0.0, 200.0) as u32;
     for i in 0..n_scr {
         let hh = hash2(i, 0x5c, seed);
@@ -101,13 +101,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             }
         }
     }
-    for (px, kk) in frame.pixels.iter_mut().zip(&k) {
+    majestic_core::par::each(frame.pixels, |i, px| {
+        let kk = k[i];
         let t = (kk * amount).clamp(0.0, 1.0);
         for c in 0..3 {
             // Multiply by a mix of white and the dirt colour (premultiplied stays valid).
             px[c] *= 1.0 - t + t * dirt[c];
         }
-    }
+    });
     Ok(())
 }
 

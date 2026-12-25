@@ -1,17 +1,23 @@
 //! Row-parallel loops for the native helper.
 //!
 //! Most of the work in these effects is independent per row: a horizontal blur pass, a noise
-//! row, a per-pixel colour step. [`rows`] splits an image's rows into one contiguous band per
-//! core and runs the same closure on each band at once (`std::thread::scope`, no thread pool
-//! or dependencies). Bands are whole rows, each written by exactly one thread, so the result is
-//! identical to the serial loop, bit for bit.
+//! row, a per-pixel colour step. [`rows`] splits an image's rows into contiguous bands and runs
+//! the same closure on them at once, on a thread pool that lives as long as the helper
+//! (starting 12 threads for every pass cost more than many passes do). There are a few more
+//! bands than cores, so a core that is busy with something else doesn't hold up the frame.
+//! Bands are whole rows, each written by exactly one thread, so the result is identical to the
+//! serial loop, bit for bit.
 //!
 //! The WebAssembly plug-ins have no threads: on `wasm32` everything runs as one band, so the
 //! plug-in build and its output don't change. Small images also run as one band, since starting
 //! threads costs more than it saves.
 
 /// Below this many values per band, splitting isn't worth a thread.
-const MIN_BAND: usize = 32 * 1024;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const MIN_BAND: usize = 8 * 1024;
+/// Bands per thread.
+#[cfg(not(target_arch = "wasm32"))]
+const BANDS: usize = 3;
 
 /// The number of threads [`rows`] uses: the machine's cores (1 on `wasm32`). Set
 /// `MAJESTIC_THREADS` to override (1 = serial).
@@ -35,37 +41,176 @@ pub fn threads() -> usize {
     }
 }
 
+/// The pool, with [`threads`] workers.
+#[cfg(not(target_arch = "wasm32"))]
+fn pool() -> Option<&'static rayon_core::ThreadPool> {
+    use std::sync::OnceLock;
+    static POOL: OnceLock<Option<rayon_core::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| rayon_core::ThreadPoolBuilder::new().num_threads(threads()).build().ok()).as_ref()
+}
+
 /// Run `f(first_row, band)` over `data` (rows of `width` values) split into bands of whole
 /// rows, in parallel where it pays. `band` holds rows `first_row …` contiguously.
 pub fn rows<T: Send>(data: &mut [T], width: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     if width == 0 || data.is_empty() {
         return;
     }
-    let height = data.len() / width;
-    let n = threads().min(data.len() / MIN_BAND).min(height).max(1);
-    if n <= 1 {
-        f(0, data);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let height = data.len() / width;
+        let n = if threads() == 1 { 1 } else { (threads() * BANDS).min(data.len() / MIN_BAND).min(height) };
+        if let (true, Some(pool)) = (n > 1, pool()) {
+            let per = height.div_ceil(n);
+            let f = &f;
+            pool.scope(|s| {
+                for (i, band) in data.chunks_mut(per * width).enumerate() {
+                    s.spawn(move |_| f(i * per, band));
+                }
+            });
+            return;
+        }
+    }
+    f(0, data);
+}
+
+/// Runs `f` on the columns of `data` (rows of `width` values), each handed over as a contiguous
+/// line: strips of [`STRIP`] columns are copied out, worked on in the processor's cache and
+/// copied back, in parallel. `f` gets the lines of one strip, `height` values each. For column
+/// passes this replaces transposing the whole image there and back.
+pub fn columns<T: Copy + Default + Send + Sync>(data: &mut [T], width: usize, f: impl Fn(&mut [T]) + Sync) {
+    if width == 0 || data.len() < width {
         return;
     }
+    let height = data.len() / width;
+    struct Shared<T>(*mut T);
+    // SAFETY: the strips below read and write disjoint columns, and `scope` ends before `data`
+    // is used again.
+    unsafe impl<T: Send> Send for Shared<T> {}
+    unsafe impl<T: Send> Sync for Shared<T> {}
+    let base = Shared(data.as_mut_ptr());
+    let strip = |i: usize| {
+        let base = &base;
+        let x0 = i * STRIP;
+        let n = STRIP.min(width - x0);
+        let mut lines = vec![T::default(); n * height];
+        for y in 0..height {
+            // SAFETY: `y < height` and `x0 + n <= width`, so the span lies inside `data`; no
+            // other strip touches these columns.
+            let row = unsafe { std::slice::from_raw_parts(base.0.add(y * width + x0), n) };
+            for (k, v) in row.iter().enumerate() {
+                lines[k * height + y] = *v;
+            }
+        }
+        f(&mut lines);
+        for y in 0..height {
+            // SAFETY: as above.
+            let row = unsafe { std::slice::from_raw_parts_mut(base.0.add(y * width + x0), n) };
+            for (k, v) in row.iter_mut().enumerate() {
+                *v = lines[k * height + y];
+            }
+        }
+    };
+    let strips = width.div_ceil(STRIP);
+    if data.len() < MIN_BAND {
+        (0..strips).for_each(strip);
+    } else {
+        jobs(strips, strip);
+    }
+}
+
+/// Columns worked on together by [`columns`]: 256 bytes of a row of pixels at a time.
+const STRIP: usize = 16;
+
+/// `f(index, value)` for every value of `data`, on every core: the parallel form of
+/// `for (i, v) in data.iter_mut().enumerate()`.
+#[inline]
+pub fn each<T: Send>(data: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
+    rows(data, 1, |i0, band| {
+        for (k, v) in band.iter_mut().enumerate() {
+            f(i0 + k, v);
+        }
+    });
+}
+
+/// `(0..n).map(f).collect()`, on every core.
+#[inline]
+pub fn map<T: Send + Copy + Default>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let mut out = vec![T::default(); n];
+    each(&mut out, |i, v| *v = f(i));
+    out
+}
+
+/// Runs `f(i)` for `i` in `0..n` at once and returns the results in order: for a few big,
+/// independent jobs (three channels, bands to add up), not for pixels.
+pub fn jobs<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (true, Some(pool)) = (n > 1 && threads() > 1, pool()) {
+        let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();
+        let f = &f;
+        pool.scope(|s| {
+            for (i, o) in out.iter_mut().enumerate() {
+                s.spawn(move |_| *o = Some(f(i)));
+            }
+        });
+        return out.into_iter().flatten().collect();
+    }
+    (0..n).map(f).collect()
+}
+
+/// A copy of `src`, made on every core.
+pub fn to_vec<T: Copy + Send + Sync + Default>(src: &[T]) -> Vec<T> {
+    let mut out = vec![T::default(); src.len()];
+    copy(&mut out, src);
+    out
+}
+
+/// Copies `src` over `dst` (equally long) on every core.
+pub fn copy<T: Copy + Send + Sync>(dst: &mut [T], src: &[T]) {
+    let n = dst.len().min(src.len());
+    rows(&mut dst[..n], 1, |i, band| band.copy_from_slice(&src[i..i + band.len()]));
+}
+
+/// Whether the caller already runs on one of the pool's threads.
+pub fn in_pool() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
-        f(0, data);
+        false
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let per = height.div_ceil(n);
-        let f = &f;
-        std::thread::scope(|s| {
-            for (i, band) in data.chunks_mut(per * width).enumerate() {
-                s.spawn(move || f(i * per, band));
-            }
-        });
+        rayon_core::current_thread_index().is_some()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_map_jobs_and_copies_match_the_serial_loop() {
+        let n = 200_001;
+        let want: Vec<usize> = (0..n).map(|i| i * 3 + 1).collect();
+        assert_eq!(map(n, |i| i * 3 + 1), want);
+        let mut v = want.clone();
+        each(&mut v, |i, x| *x -= i * 3);
+        assert!(v.iter().all(|x| *x == 1));
+        assert_eq!(to_vec(&want), want);
+        assert_eq!(jobs(5, |i| i * i), [0, 1, 4, 9, 16]);
+    }
+
+    #[test]
+    fn columns_hands_over_every_column_once() {
+        for (w, h) in [(1, 9), (16, 4), (37, 300), (200, 100)] {
+            let mut v: Vec<usize> = (0..w * h).collect();
+            columns(&mut v, w, |lines| {
+                for line in lines.chunks_exact_mut(h) {
+                    assert!(line.windows(2).all(|p| p[1] == p[0] + w), "one column, top to bottom");
+                    line.iter_mut().for_each(|x| *x += 1);
+                }
+            });
+            assert!(v.iter().enumerate().all(|(i, x)| *x == i + 1), "{w} x {h}");
+        }
+    }
 
     #[test]
     fn bands_cover_every_row_once_in_place() {

@@ -34,7 +34,7 @@
 use majestic_core::fill::{coarse_field, grid_step};
 use majestic_core::noise::{Gradient, hash2, unit};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, popup, slider};
-use majestic_core::{Error, Frame, MAX_PIXELS, fast};
+use majestic_core::{Error, Frame, MAX_PIXELS, fast, par};
 
 pub const PARAMS: &[ParamDef] = &[
     slider("latitude", "Latitude", 42.3, -90.0, 90.0, -90.0, 90.0, 2),
@@ -226,6 +226,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     // Scale of the frame, so glare and streaks keep their look at any size.
     let unit_px = w.max(h) as f32 / 1000.0;
     let mut light = vec![[0.0f32; 3]; w * h];
+    // Every dot, halo and streak to draw, in order.
+    let mut splats: Vec<(f32, f32, f32, [f32; 3], Shape)> = Vec::new();
 
     // The Milky Way: a glow on the galactic plane, on a coarse grid (it is smooth).
     if mw > 0.0 {
@@ -250,9 +252,10 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let k = band * core * fast::clamp(0.45 + n * 1.2, 0.0, 1.2) * mw * 0.09 * (v[2] as f32 * 4.0).min(1.0);
             [k * 0.85, k * 0.9, k, 0.0]
         });
-        for (o, q) in light.iter_mut().zip(&field) {
+        par::each(&mut light, |i, o| {
+            let q = field[i];
             *o = [q[0], q[1], q[2]];
-        }
+        });
     }
 
     // The stars: (local direction, magnitude, index for twinkle).
@@ -297,48 +300,56 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let r = size * (1.0 + (2.0 - mag).max(0.0) * 0.35);
         let peak = b.min(4.0);
         let colour = star_colour(idx);
-        let mut splat = |radius: f32, f: &dyn Fn(f32, f32) -> f32| {
-            let (x0, x1) = ((px - radius).floor().max(0.0) as usize, ((px + radius).ceil().max(0.0) as usize).min(w));
-            let (y0, y1) = ((py - radius).floor().max(0.0) as usize, ((py + radius).ceil().max(0.0) as usize).min(h));
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let (dx, dy) = (x as f32 + 0.5 - px, y as f32 + 0.5 - py);
-                    let k = f(dx, dy);
-                    if k > 0.0 {
-                        if let Some(o) = light.get_mut(y * w + x) {
-                            for c in 0..3 {
-                                o[c] += k * colour[c];
-                            }
-                        }
-                    }
-                }
-            }
-        };
         let sig2 = (r * 0.5).max(0.35).powi(2);
-        splat(r * 2.0 + 1.0, &|dx, dy| peak * (-(dx * dx + dy * dy) / (2.0 * sig2)).exp());
+        splats.push((px, py, r * 2.0 + 1.0, colour, Shape::Core { peak, sig2 }));
         if mag < glare_mag {
             let g = (glare_mag - mag).min(3.0) / 3.0;
             if glare > 0.0 {
                 let gr = 6.0 * unit_px * (1.0 + g * 2.0);
                 let reach = gr * 4.0;
                 // Windowed to reach exactly 0 at its edge (no visible box).
-                splat(reach, &|dx, dy| {
-                    let d = (dx * dx + dy * dy).sqrt();
-                    let win = (1.0 - d / reach).max(0.0);
-                    glare * g * 0.3 * (-d / gr).exp() * win * win
-                });
+                splats.push((px, py, reach, colour, Shape::Halo { g, gr }));
             }
             if streaks > 0.0 {
                 let len = 30.0 * unit_px * (0.5 + g * 1.5);
-                splat(len, &|dx, dy| {
-                    let along = dx.abs().max(dy.abs());
-                    let across = dx.abs().min(dy.abs());
-                    streaks * g * 0.6 * (1.0 - along / len).max(0.0).powi(2) * (-across * across / 0.8).exp()
-                });
+                splats.push((px, py, len, colour, Shape::Streaks { g }));
             }
         }
     }
-    for (px, l) in frame.pixels.iter_mut().zip(&light) {
+    par::rows(&mut light, w, |by, band| {
+        let end = by + band.len() / w;
+        for &(px, py, radius, colour, shape) in &splats {
+            let (x0, x1) = ((px - radius).floor().max(0.0) as usize, ((px + radius).ceil().max(0.0) as usize).min(w));
+            let (y0, y1) = ((py - radius).floor().max(0.0) as usize, ((py + radius).ceil().max(0.0) as usize).min(h));
+            for y in y0.max(by)..y1.min(end) {
+                for x in x0..x1 {
+                    let (dx, dy) = (x as f32 + 0.5 - px, y as f32 + 0.5 - py);
+                    let k = match shape {
+                        Shape::Core { peak, sig2 } => peak * (-(dx * dx + dy * dy) / (2.0 * sig2)).exp(),
+                        Shape::Halo { g, gr } => {
+                            let d = (dx * dx + dy * dy).sqrt();
+                            let win = (1.0 - d / radius).max(0.0);
+                            glare * g * 0.3 * (-d / gr).exp() * win * win
+                        }
+                        Shape::Streaks { g } => {
+                            let along = dx.abs().max(dy.abs());
+                            let across = dx.abs().min(dy.abs());
+                            streaks * g * 0.6 * (1.0 - along / radius).max(0.0).powi(2) * (-across * across / 0.8).exp()
+                        }
+                    };
+                    if k > 0.0
+                        && let Some(o) = band.get_mut((y - by) * w + x)
+                    {
+                        for c in 0..3 {
+                            o[c] += k * colour[c];
+                        }
+                    }
+                }
+            }
+        }
+    });
+    par::each(frame.pixels, |i, px| {
+        let l = light[i];
         let a = fast::clamp(fast::max(fast::max(l[0], l[1]), l[2]), 0.0, 1.0);
         if combine == 1 {
             for c in 0..3 {
@@ -350,8 +361,16 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             }
         }
         px[3] = fast::max(px[3], a);
-    }
+    });
     Ok(())
+}
+
+/// What a splat draws around its star.
+#[derive(Clone, Copy)]
+enum Shape {
+    Core { peak: f32, sig2: f32 },
+    Halo { g: f32, gr: f32 },
+    Streaks { g: f32 },
 }
 
 /// A star's colour: mostly white, some bluish, some warm (by index).

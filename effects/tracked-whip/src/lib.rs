@@ -22,8 +22,11 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use std::borrow::Cow;
+
 use majestic_core::flow::{Pair, Settings};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, layer, popup, slider, with};
+use majestic_core::stylize::halve;
 use majestic_core::time::TimeHost;
 use majestic_core::transition::PROGRESS;
 use majestic_core::{Error, Frame, MAX_PIXELS, Px};
@@ -51,7 +54,14 @@ pub const DEF: EffectDef = EffectDef {
 
 /// The mean motion of the moving part of `a → b` (px per frame), and how fast it is.
 pub fn dominant_motion(a: &[Px], b: &[Px], w: usize, h: usize) -> [f32; 2] {
-    let flow = Pair::new(a, b, w, h).flow(&Settings::default(), false);
+    // One average direction doesn't need every pixel: track on a copy about 480 px across.
+    let (mut a, mut b, mut sw, mut sh, mut k) = (Cow::Borrowed(a), Cow::Borrowed(b), w, h, 1.0f32);
+    while sw.max(sh) >= 960 {
+        let (small, nw, nh) = halve(&a, sw, sh);
+        (b, a) = (Cow::Owned(halve(&b, sw, sh).0), Cow::Owned(small));
+        (sw, sh, k) = (nw, nh, k * 2.0);
+    }
+    let flow = Pair::new(&a, &b, sw, sh).flow(&Settings::default(), false).scaled(k);
     let (mut sx, mut sy, mut n) = (0.0f64, 0.0f64, 0.0f64);
     for d in &flow.d {
         let m = (d[0] * d[0] + d[1] * d[1]).sqrt();
@@ -61,7 +71,7 @@ pub fn dominant_motion(a: &[Px], b: &[Px], w: usize, h: usize) -> [f32; 2] {
             n += 1.0;
         }
     }
-    if n < (w * h) as f64 * 0.02 {
+    if n < (sw * sh) as f64 * 0.02 {
         return [0.0, 0.0];
     }
     [(sx / n) as f32, (sy / n) as f32]

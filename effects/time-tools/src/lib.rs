@@ -40,7 +40,7 @@
 use majestic_core::color::LUMA_709;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, popup, slider};
 use majestic_core::time::TimeHost;
-use majestic_core::{Error, Frame, MAX_PIXELS, Px};
+use majestic_core::{Error, Frame, MAX_PIXELS, Px, par};
 
 pub const MODES: &[&str] = &["Trails", "RGB Time Offset", "Freeze Frame", "Reverse", "Time Average", "Time Displace", "Jitter Frames", "Pixel Mosh"];
 
@@ -103,7 +103,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     let range = host.frame_range();
     let mut get = |t: f64| host.frame_at(t).filter(|v| v.len() == n);
     let count = |id: &str, fb: f64, hi: f64| fin(p.f(id), fb).clamp(1.0, hi).round() as usize;
-    let cur: Vec<Px> = frame.pixels.to_vec();
+    let cur: &[Px] = frame.pixels;
     let out: Vec<Px> = match p.e("mode").min(MODES.len() - 1) {
         6 => {
             let range = fin(p.f("jitterRange"), 3.0).clamp(1.0, 60.0).round() as i64;
@@ -128,25 +128,27 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             }
             let (Some(anchor), Some(prev)) = (get(time - k / fps), get(time - 1.0 / fps)) else { return Ok(()) };
             // Motion into this frame: cur(p) came from prev(p + d).
-            let flow = majestic_core::flow::Pair::new(&prev, &cur, w, h).flow(&majestic_core::flow::Settings::default(), true);
+            let flow = majestic_core::flow::Pair::new(&prev, cur, w, h).flow(&majestic_core::flow::Settings::default(), true);
             let b = fin(p.f("moshBlock"), 16.0).clamp(2.0, 256.0) as usize;
             let (bw, bh) = (w.div_ceil(b), h.div_ceil(b));
             let mut blocks = vec![[0.0f32; 3]; bw * bh];
-            for (i, d) in flow.d.iter().enumerate() {
-                let q = &mut blocks[(i / w / b) * bw + (i % w) / b];
-                q[0] += d[0];
-                q[1] += d[1];
-                q[2] += 1.0;
-            }
+            // One band per row of blocks: each block still adds its pixels in picture order.
+            par::rows(&mut blocks, bw, |by0, band| {
+                let end = ((by0 + band.len() / bw) * b).min(h) * w;
+                for i in by0 * b * w..end {
+                    let (q, d) = (&mut band[(i / w / b - by0) * bw + (i % w) / b], flow.d[i]);
+                    q[0] += d[0];
+                    q[1] += d[1];
+                    q[2] += 1.0;
+                }
+            });
             let amt = (fin(p.f("moshAmount"), 100.0).clamp(0.0, 400.0) / 100.0) as f32 * k as f32;
-            let src = majestic_core::sample::Padded::new(&majestic_core::Image::from_pixels(w, h, &anchor), majestic_core::sample::Edge::Repeat);
-            (0..n)
-                .map(|i| {
-                    let q = blocks[(i / w / b) * bw + (i % w) / b];
-                    let (dx, dy) = (q[0] / q[2].max(1.0), q[1] / q[2].max(1.0));
-                    src.at((i % w) as f32 + 0.5 + dx * amt, (i / w) as f32 + 0.5 + dy * amt)
-                })
-                .collect()
+            let src = majestic_core::sample::Padded::of(w, h, &anchor, majestic_core::sample::Edge::Repeat);
+            par::map(n, |i| {
+                let q = blocks[(i / w / b) * bw + (i % w) / b];
+                let (dx, dy) = (q[0] / q[2].max(1.0), q[1] / q[2].max(1.0));
+                src.at((i % w) as f32 + 0.5 + dx * amt, (i / w) as f32 + 0.5 + dy * amt)
+            })
         }
         0 => {
             let echoes = count("echoes", 5.0, (MAX_READS - 1) as f64);
@@ -172,18 +174,19 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
                 }
                 seen += 1;
                 total += wt;
-                for (a, q) in acc.iter_mut().zip(&f) {
+                par::each(&mut acc, |i, a| {
+                    let q = f[i];
                     for c in 0..4 {
                         a[c] = if blend == 1 { a[c].max(q[c] * wt) } else { a[c] + q[c] * wt };
                     }
-                }
+                });
             }
             if seen == 0 {
                 return Ok(());
             }
-            cur.iter()
-                .zip(&acc)
-                .map(|(o, a)| match blend {
+            par::map(n, |i| {
+                let (o, a) = (cur[i], acc[i]);
+                match blend {
                     0 => [o[0] + a[0], o[1] + a[1], o[2] + a[2], (o[3] + a[3]).min(1.0)],
                     1 => [o[0].max(a[0]), o[1].max(a[1]), o[2].max(a[2]), o[3].max(a[3])],
                     3 => {
@@ -196,26 +199,24 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
                         let k = 1.0 - o[3];
                         [0, 1, 2, 3].map(|c| o[c] + e[c] * k * keep.max(0.25))
                     }
-                })
-                .collect()
+                }
+            })
         }
         1 => {
             let off = ["redOffset", "greenOffset", "blueOffset"].map(|id| fin(p.f(id), 0.0).clamp(-60.0, 60.0).round());
             let frames: Vec<Option<Vec<Px>>> = off.iter().map(|o| if *o == 0.0 { None } else { get(time + o / fps) }).collect();
-            cur.iter()
-                .enumerate()
-                .map(|(i, o)| {
-                    let mut px = *o;
-                    let mut a = 0.0f32;
-                    for c in 0..3 {
-                        let src = frames[c].as_ref().and_then(|f| f.get(i)).unwrap_or(o);
-                        px[c] = src[c];
-                        a = a.max(src[3]);
-                    }
-                    px[3] = a;
-                    px
-                })
-                .collect()
+            par::map(n, |i| {
+                let o = &cur[i];
+                let mut px = *o;
+                let mut a = 0.0f32;
+                for c in 0..3 {
+                    let src = frames[c].as_ref().and_then(|f| f.get(i)).unwrap_or(o);
+                    px[c] = src[c];
+                    a = a.max(src[3]);
+                }
+                px[3] = a;
+                px
+            })
         }
         2 => match get(fin(p.f("freezeAt"), 0.0)) {
             Some(f) => f,
@@ -236,48 +237,47 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             let mut got = 0.0f32;
             for k in 0..frames {
                 let dt = (k as f64 - half + 0.5).round();
-                let f = if dt == 0.0 { Some(cur.clone()) } else { get(time + dt / fps) };
-                let Some(f) = f else { continue };
+                let other = if dt == 0.0 { None } else { get(time + dt / fps) };
+                let Some(f) = (if dt == 0.0 { Some(cur) } else { other.as_deref() }) else { continue };
                 got += 1.0;
-                for (a, q) in acc.iter_mut().zip(&f) {
+                par::each(&mut acc, |i, a| {
                     for c in 0..4 {
-                        a[c] += q[c];
+                        a[c] += f[i][c];
                     }
-                }
+                });
             }
             if got <= 1.0 {
                 return Ok(());
             }
-            acc.iter().map(|a| a.map(|v| v / got)).collect()
+            par::map(n, |i| acc[i].map(|v| v / got))
         }
         _ => {
             let max = count("maxFrames", 15.0, (MAX_READS - 1) as f64);
-            let mut frames: Vec<Option<Vec<Px>>> = vec![Some(cur.clone())];
+            let mut frames: Vec<Option<Vec<Px>>> = vec![Some(par::to_vec(cur))];
             for k in 1..=max {
                 frames.push(get(time - k as f64 / fps));
             }
             let by = p.e("displaceBy");
-            cur.iter()
-                .enumerate()
-                .map(|(i, o)| {
-                    let v = match by {
-                        1 => (i / w) as f32 / (h.max(2) - 1) as f32,
-                        2 => (i % w) as f32 / (w.max(2) - 1) as f32,
-                        _ => luma(o).clamp(0.0, 1.0),
-                    };
-                    let k = (v * max as f32).round() as usize;
-                    // The nearest frame there is, going back towards the current one.
-                    (0..=k.min(max)).rev().find_map(|j| frames.get(j).and_then(|f| f.as_ref()).and_then(|f| f.get(i)).copied()).unwrap_or(*o)
-                })
-                .collect()
+            par::map(n, |i| {
+                let o = &cur[i];
+                let v = match by {
+                    1 => (i / w) as f32 / (h.max(2) - 1) as f32,
+                    2 => (i % w) as f32 / (w.max(2) - 1) as f32,
+                    _ => luma(o).clamp(0.0, 1.0),
+                };
+                let k = (v * max as f32).round() as usize;
+                // The nearest frame there is, going back towards the current one.
+                (0..=k.min(max)).rev().find_map(|j| frames.get(j).and_then(|f| f.as_ref()).and_then(|f| f.get(i)).copied()).unwrap_or(*o)
+            })
         }
     };
-    for ((px, o), q) in frame.pixels.iter_mut().zip(&cur).zip(&out) {
+    par::each(frame.pixels, |i, px| {
+        let (o, q) = (*px, out[i]);
         for c in 0..4 {
             let v = o[c] + (q[c] - o[c]) * mix;
             px[c] = if v.is_finite() { v } else { 0.0 };
         }
-    }
+    });
     Ok(())
 }
 

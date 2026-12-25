@@ -1,4 +1,5 @@
 use super::*;
+use majestic_core::Image;
 use majestic_core::params::{flat_len, manifest_json, validate, with};
 use majestic_core::testing::test_card;
 
@@ -89,4 +90,23 @@ fn bounce_and_snap_end_exact_and_rgb_split_tears_colour() {
     assert_ne!(plain, split);
     let turned = go(&[("progress", &[30.0]), ("rotate", &[45.0]), ("scale", &[200.0])]);
     assert_ne!(plain, turned);
+}
+
+/// Shifting whole rows gives what looking up every sample gives.
+#[test]
+fn shifted_rows_match_bilinear_samples() {
+    use majestic_core::Image;
+    use majestic_core::sample::{Edge, Padded};
+    let (w, h) = (23, 17);
+    let px: Vec<[f32; 4]> = (0..w * h).map(|i| [0, 1, 2, 3].map(|c| ((i * 37 + c * 11) % 101) as f32 / 101.0)).collect();
+    let offsets = [[0.0, 0.0], [3.25, -1.5], [-40.0, 2.0], [-7.7, 16.6], [0.4, -0.3]];
+    let got = shifted_mean(&px, w, h, &offsets);
+    let src = Padded::new(&Image::from_pixels(w, h, &px), Edge::Transparent);
+    for (i, g) in got.iter().enumerate() {
+        let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+        for c in 0..4 {
+            let want = offsets.iter().map(|o| src.at(x + o[0], y + o[1])[c]).sum::<f32>() / offsets.len() as f32;
+            assert!((g[c] - want).abs() < 1e-4, "pixel {i}: {} is not {want}", g[c]);
+        }
+    }
 }

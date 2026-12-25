@@ -28,7 +28,7 @@
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, layer, point, popup, slider};
 use majestic_core::sample::{Edge, Padded};
 use majestic_core::time::TimeHost;
-use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px, par};
 
 pub const PARAMS: &[ParamDef] = &[
     slider("echoes", "Echoes", 8.0, 1.0, 24.0, 1.0, 16.0, 0),
@@ -84,7 +84,6 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     let c = p.point("center", [w as f64, h as f64]);
     let (cx, cy) = (c[0] as f32, c[1] as f32);
     let n = w * h;
-    let cur: Vec<Px> = frame.pixels.to_vec();
     let sc = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale } else { 1.0 };
     // The per-echo warp field (px per echo), from bubble noise and a distort layer.
     let mut warp: Option<Vec<[f32; 2]>> = None;
@@ -97,27 +96,28 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         let f = majestic_core::fill::coarse_field(w, h, majestic_core::fill::grid_step(size / 2.0), |x, y| {
             [g1.fbm(x / size, y / size, z, 3.0, 0.5) * 2.0 * bubble, g2.fbm(x / size, y / size, z, 3.0, 0.5) * 2.0 * bubble, 0.0, 0.0]
         });
-        warp = Some(f.iter().map(|q| [q[0], q[1]]).collect());
+        warp = Some(par::map(f.len(), |i| [f[i][0], f[i][1]]));
     }
     if p.layer("distortLayer").is_some() {
         if let Some(lens) = host.layer_at("distortLayer", time).filter(|v| v.len() == n) {
             let amt = (fin(p.f("distort"), 10.0).clamp(-500.0, 500.0) * sc) as f32;
             let sm = fin(p.f("distortSmooth"), 6.0).clamp(0.5, 200.0) * sc;
             let mut l = Image::new(w, h);
-            for (o, q) in l.data.iter_mut().zip(&lens) {
+            par::each(&mut l.data, |i, o| {
+                let q = lens[i];
                 let v = 0.2126 * q[0] + 0.7152 * q[1] + 0.0722 * q[2];
                 *o = [v, 0.0, 0.0, 0.0];
-            }
+            });
             majestic_core::blur::gaussian(&mut l, sm, sm);
             let gain = (sm * 2.5) as f32 * amt;
             let wf = warp.get_or_insert_with(|| vec![[0.0; 2]; n]);
-            for (i, o) in wf.iter_mut().enumerate() {
+            par::each(wf, |i, o| {
                 let (x, y) = ((i % w) as isize, (i / w) as isize);
                 let gx = (l.get(x + 1, y)[0] - l.get(x - 1, y)[0]) * 0.5;
                 let gy = (l.get(x, y + 1)[0] - l.get(x, y - 1)[0]) * 0.5;
                 o[0] += gx * gain;
                 o[1] += gy * gain;
-            }
+            });
         }
     }
     let mut acc = vec![[0.0f32; 4]; n];
@@ -128,7 +128,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         if wt < 1e-3 {
             break;
         }
-        let src_px = if step == 0.0 { Some(cur.clone()) } else { host.frame_at(time - k as f64 * step / fps).filter(|v| v.len() == n) };
+        let src_px = if step == 0.0 { Some(par::to_vec(frame.pixels)) } else { host.frame_at(time - k as f64 * step / fps).filter(|v| v.len() == n) };
         let Some(src_px) = src_px else { continue };
         got = true;
         let src = Padded::new(&Image { width: w, height: h, data: src_px }, Edge::Transparent);
@@ -136,7 +136,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         let (sn, cs) = ((rot * k as f32).sin(), (rot * k as f32).cos());
         let m = hue_matrix(hue * k as f32);
         let inv = 1.0 / s.max(1e-4);
-        majestic_core::par::rows(&mut acc, w, |y0, band| {
+        par::rows(&mut acc, w, |y0, band| {
             for (i, o) in band.iter_mut().enumerate() {
                 let (dx, dy) = ((i % w) as f32 + 0.5 - cx, (y0 + i / w) as f32 + 0.5 - cy);
                 // Output point back to the echo: unturn, unscale.
@@ -155,7 +155,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         return Ok(());
     }
     let blend = p.e("blend");
-    for ((px, o), e) in frame.pixels.iter_mut().zip(&cur).zip(&acc) {
+    par::each(frame.pixels, |i, px| {
+        let (o, e) = (*px, acc[i]);
         let v: Px = match blend {
             1 => [o[0] + e[0], o[1] + e[1], o[2] + e[2], o[3].max(e[3])],
             2 => [0, 1, 2, 3].map(|j| o[j] + e[j] - o[j] * e[j].min(1.0)),
@@ -168,7 +169,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             }
         };
         *px = v.map(|x| if x.is_finite() { x.max(0.0) } else { 0.0 });
-    }
+    });
     Ok(())
 }
 

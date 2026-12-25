@@ -150,9 +150,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 _ => ramp(&cols, cloud(u, v, z)),
             }
         });
-    for (px, rgba) in frame.pixels.iter_mut().zip(&field) {
-        *px = composite(*px, *rgba, mode, opacity);
-    }
+    majestic_core::par::each(frame.pixels, |i, px| *px = composite(*px, field[i], mode, opacity));
     Ok(())
 }
 

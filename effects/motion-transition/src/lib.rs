@@ -40,7 +40,7 @@ use majestic_core::noise::{hash2, unit};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, popup, slider};
 use majestic_core::sample::{Edge, Padded};
 use majestic_core::transition::{PROGRESS, progress};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px};
+use majestic_core::{Error, Frame, MAX_PIXELS, Px};
 
 pub const STYLES: &[&str] =
     &["Card Flip", "Film Roll", "TV Channel Change", "Strip Slide", "Parallax Strips", "Hyper Push", "Hyper Pull", "Flutter Cut", "Swish 3D"];
@@ -98,16 +98,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let slot = (fin(time, 0.0) * 24.0).floor() as i64 as u32;
         let off = unit(hash2(slot, 0xf1, seed)) < pr * pr * 1.2 + pr * 0.2;
         let k = if off { 0.0 } else { 1.0 - pr * 0.3 };
-        for px in frame.pixels.iter_mut() {
-            *px = px.map(|v| v * k);
-        }
+        majestic_core::par::each(frame.pixels, |_, px| *px = px.map(|v| v * k));
         return Ok(());
     }
     if style == 1 {
         film_roll(frame.pixels, w, h, e, ease(pr - 0.02).max(0.0), blur);
         return Ok(());
     }
-    let src = Padded::new(&Image::from_pixels(w, h, frame.pixels), Edge::Transparent);
+    let src = Padded::of(w, h, frame.pixels, Edge::Transparent);
     let diag = (wf * wf + hf * hf).sqrt();
     // Motion-blur samples along the way: (offset fraction, weight).
     let speed_blur = |v: f32| ((v * blur / 3.0).ceil() as usize).clamp(1, 16);
@@ -120,14 +118,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         vec![]
     };
     let swish_fade = 1.0 - ((pr - 0.6) / 0.4).clamp(0.0, 1.0);
-    let mut out = vec![[0.0f32; 4]; w * h];
-    majestic_core::par::rows(&mut out, w, |y0, band| {
+    // Card flip's angle is the same for every pixel.
+    let (flip_sin, flip_cos) = (e * std::f32::consts::FRAC_PI_2).sin_cos();
+    majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (i, o) in band.iter_mut().enumerate() {
             let (x, y) = ((i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
             let px: Px = match style {
                 0 => {
-                    let th = e * std::f32::consts::FRAC_PI_2;
-                    let (sn, cs) = th.sin_cos();
+                    let (sn, cs) = (flip_sin, flip_cos);
                     let f = diag;
                     let xo = x - cx;
                     let den = f * cs - xo * sn;
@@ -199,7 +197,6 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             *o = px.map(|v| if v.is_finite() { v } else { 0.0 });
         }
     });
-    frame.pixels.copy_from_slice(&out);
     Ok(())
 }
 
@@ -280,40 +277,40 @@ pub fn film_roll(px: &mut [Px], w: usize, h: usize, e: f32, e_before: f32, blur:
     let len = h + bar;
     let off = e * (len as f32);
     let vel = ((e - e_before) / 0.02 * hf * 0.08 * blur).max(1.0);
-    let mut sum = vec![[0.0f64; 4]; len + 1];
-    let mut col = vec![[0.0f32; 4]; h];
-    for x in 0..w {
-        let mut acc = [0.0f64; 4];
-        for j in 0..len {
-            let v = if j < h { px.get(j * w + x).copied().unwrap_or([0.0; 4]) } else { [0.0, 0.0, 0.0, 1.0] };
-            for c in 0..4 {
-                acc[c] += f64::from(v[c]);
+    // Each column is worked out as a row of a transposed buffer, then transposed back.
+    let mut cols = vec![[0.0f32; 4]; w * h];
+    majestic_core::par::rows(&mut cols, h, |x0, band| {
+        let mut sum = vec![[0.0f64; 4]; len + 1];
+        for (i, col) in band.chunks_exact_mut(h).enumerate() {
+            let x = x0 + i;
+            let mut acc = [0.0f64; 4];
+            for j in 0..len {
+                let v = if j < h { px.get(j * w + x).copied().unwrap_or([0.0; 4]) } else { [0.0, 0.0, 0.0, 1.0] };
+                for c in 0..4 {
+                    acc[c] += f64::from(v[c]);
+                }
+                sum[j + 1] = acc;
             }
-            sum[j + 1] = acc;
+            let integral = |t: f64| -> [f64; 4] {
+                if t.is_nan() || t <= 0.0 {
+                    return [0.0; 4];
+                }
+                if t >= len as f64 {
+                    return sum[len];
+                }
+                let j = (t as usize).min(len - 1);
+                let f = t - j as f64;
+                [0, 1, 2, 3].map(|c| sum[j][c] + f * (sum[j + 1][c] - sum[j][c]))
+            };
+            for (y, o) in col.iter_mut().enumerate() {
+                let centre = y as f64 + 0.5 + f64::from(off);
+                let (a, b) = (centre - f64::from(vel) / 2.0, centre + f64::from(vel) / 2.0);
+                let (ia, ib) = (integral(a), integral(b));
+                *o = [0, 1, 2, 3].map(|c| ((ib[c] - ia[c]) / (b - a)) as f32);
+            }
         }
-        let integral = |t: f64| -> [f64; 4] {
-            if t.is_nan() || t <= 0.0 {
-                return [0.0; 4];
-            }
-            if t >= len as f64 {
-                return sum[len];
-            }
-            let j = (t as usize).min(len - 1);
-            let f = t - j as f64;
-            [0, 1, 2, 3].map(|c| sum[j][c] + f * (sum[j + 1][c] - sum[j][c]))
-        };
-        for (y, o) in col.iter_mut().enumerate() {
-            let centre = y as f64 + 0.5 + f64::from(off);
-            let (a, b) = (centre - f64::from(vel) / 2.0, centre + f64::from(vel) / 2.0);
-            let (ia, ib) = (integral(a), integral(b));
-            *o = [0, 1, 2, 3].map(|c| ((ib[c] - ia[c]) / (b - a)) as f32);
-        }
-        for (y, o) in col.iter().enumerate() {
-            if let Some(p) = px.get_mut(y * w + x) {
-                *p = o.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
-            }
-        }
-    }
+    });
+    majestic_core::par::each(px, |i, p| *p = cols[(i % w) * h + i / w].map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 }));
 }
 
 #[cfg(test)]

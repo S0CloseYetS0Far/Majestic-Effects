@@ -39,7 +39,7 @@ use majestic_core::color::{Brightness, soft_threshold};
 use majestic_core::fast::sin_turns;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, popup, slider};
 use majestic_core::sample::{Edge, Padded};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px, par};
 
 pub const PARAMS: &[ParamDef] = &[
     slider("threshold", "Threshold %", 75.0, 0.0, 100.0, 0.0, 100.0, 1),
@@ -116,16 +116,18 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
 
     // 1. Bright pass (premultiplied light).
     let mut light = Image::new(w, h);
-    for (o, px) in light.data.iter_mut().zip(frame.pixels.iter()) {
-        let a = px[3];
-        if a <= 1e-6 {
-            continue;
+    par::rows(&mut light.data, w, |y0, band| {
+        for (o, px) in band.iter_mut().zip(&frame.pixels[y0 * w..]) {
+            let a = px[3];
+            if a <= 1e-6 {
+                continue;
+            }
+            let rgb = [px[0] / a, px[1] / a, px[2] / a];
+            let b = Brightness::MaxChannel.of(rgb);
+            let k = if b > 0.0 { soft_threshold(b, thr, 0.1) / b } else { 0.0 };
+            *o = [px[0] * k, px[1] * k, px[2] * k, 0.0];
         }
-        let rgb = [px[0] / a, px[1] / a, px[2] / a];
-        let b = Brightness::MaxChannel.of(rgb);
-        let k = if b > 0.0 { soft_threshold(b, thr, 0.1) / b } else { 0.0 };
-        *o = [px[0] * k, px[1] * k, px[2] * k, 0.0];
-    }
+    });
     // The glare halo, from the full bright pass (before it is shrunk below).
     let halo = (fin(p.f("halo"), 0.0).clamp(0.0, 1000.0) / 100.0) as f32;
     let halo_img = (halo > 0.0).then(|| {
@@ -133,15 +135,17 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         let blur = |sg: f64| {
             let sg = [sg.max(0.5)];
             let lv = majestic_core::glow::levels(&sg, w, h);
-            majestic_core::glow::glow(light.clone(), 0, &sg, &[1.0], &lv)
+            let copy = Image { width: w, height: h, data: par::to_vec(&light.data) };
+            majestic_core::glow::glow(copy, 0, &sg, &[1.0], &lv)
         };
         let (outer, inner) = (blur(r / 2.0), blur(r / 3.2));
         let mut out = Image::new(w, h);
-        for ((o, a), b) in out.data.iter_mut().zip(&outer.data).zip(&inner.data) {
+        par::each(&mut out.data, |i, o| {
+            let (a, b) = (&outer.data[i], &inner.data[i]);
             let (la, lb) = ((a[0] + a[1] + a[2]) / 3.0, (b[0] + b[1] + b[2]) / 3.0);
             let band = (la * 1.6 - lb).max(0.0);
             if band <= 0.0 {
-                continue;
+                return;
             }
             // Hue by how far out: near the light (inner strong) red, outer edge violet.
             let t = (1.0 - lb / (la * 1.6).max(1e-6)).clamp(0.0, 1.0);
@@ -149,7 +153,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             for ch in 0..3 {
                 o[ch] = band * c[ch] * halo * 4.0;
             }
-        }
+        });
         out
     });
     // 2. Down to the gathering level.
@@ -189,35 +193,48 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         // Few lights (the usual case): each lit pixel spreads its light along the spikes,
         // splatting with bilinear weights, which is exactly the transpose of gathering with
         // bilinear reads. Cost follows the number of lights, not the frame size.
-        for (i, q) in small.data.iter().enumerate() {
-            if q[0].max(q[1]).max(q[2]) <= 1e-6 {
-                continue;
-            }
-            let (sx, sy) = ((i % sw) as f32, (i / sw) as f32);
-            for d in &dirs {
-                for (j, (wt, c)) in taps.iter().enumerate() {
-                    let dist = (j + 1) as f32 * step;
-                    let (tx, ty) = (sx + d[0] * dist, sy + d[1] * dist);
-                    let (x0, y0) = (tx.floor(), ty.floor());
-                    let (fx, fy) = (tx - x0, ty - y0);
-                    let add = [q[0] * wt * c[0], q[1] * wt * c[1], q[2] * wt * c[2]];
-                    for (ox, oy, k) in [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)] {
-                        let (xx, yy) = (x0 as isize + ox, y0 as isize + oy);
-                        if xx < 0 || yy < 0 || xx as usize >= sw || yy as usize >= sh || k <= 0.0 {
+        // Each band of rows draws its own rows of every splat, in the same order.
+        let lights: Vec<usize> = (0..sw * sh).filter(|&i| small.data[i][0].max(small.data[i][1]).max(small.data[i][2]) > 1e-6).collect();
+        let reach = len_l + 2.0;
+        par::rows(&mut streak.data, sw, |b0, band| {
+            let b1 = b0 + band.len() / sw;
+            for &i in &lights {
+                let q = &small.data[i];
+                let (sx, sy) = ((i % sw) as f32, (i / sw) as f32);
+                if sy + reach < b0 as f32 || sy - reach > b1 as f32 {
+                    continue;
+                }
+                for d in &dirs {
+                    for (j, (wt, c)) in taps.iter().enumerate() {
+                        let dist = (j + 1) as f32 * step;
+                        let ty = sy + d[1] * dist;
+                        let y0 = ty.floor();
+                        let yi = y0 as isize;
+                        if yi + 1 < b0 as isize || yi >= b1 as isize {
                             continue;
                         }
-                        if let Some(o) = streak.data.get_mut(yy as usize * sw + xx as usize) {
-                            for ch in 0..3 {
-                                o[ch] += add[ch] * k;
+                        let tx = sx + d[0] * dist;
+                        let x0 = tx.floor();
+                        let (fx, fy) = (tx - x0, ty - y0);
+                        let add = [q[0] * wt * c[0], q[1] * wt * c[1], q[2] * wt * c[2]];
+                        for (ox, oy, k) in [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)] {
+                            let (xx, yy) = (x0 as isize + ox, yi + oy);
+                            if xx < 0 || yy < b0 as isize || xx as usize >= sw || yy as usize >= b1 || k <= 0.0 {
+                                continue;
+                            }
+                            if let Some(o) = band.get_mut((yy as usize - b0) * sw + xx as usize) {
+                                for ch in 0..3 {
+                                    o[ch] += add[ch] * k;
+                                }
                             }
                         }
                     }
                 }
             }
-        }
+        });
     } else {
         let src = Padded::new(&small, Edge::Transparent);
-        majestic_core::par::rows(&mut streak.data, sw, |y0, band| {
+        par::rows(&mut streak.data, sw, |y0, band| {
             for (i, o) in band.iter_mut().enumerate() {
                 let (x, y) = ((i % sw) as f32 + 0.5, (y0 + i / sw) as f32 + 0.5);
                 let mut acc = [0.0f32; 3];
@@ -241,19 +258,20 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         big = majestic_core::pyramid::up2(&big, tw, th);
     }
     if let Some(hi) = &halo_img {
-        for (g, q) in big.data.iter_mut().zip(&hi.data) {
+        par::each(&mut big.data, |i, g| {
             for ch in 0..3 {
-                g[ch] += q[ch];
+                g[ch] += hi.data[i][ch];
             }
-        }
+        });
     }
     let add = p.e("blend") == 1;
-    for (px, g) in frame.pixels.iter_mut().zip(&big.data) {
+    par::each(frame.pixels, |i, px| {
+        let g = &big.data[i];
         let gl: Px = [g[0] * strength, g[1] * strength, g[2] * strength, 0.0];
         if only {
             let a = (gl[0].max(gl[1]).max(gl[2])).clamp(0.0, 1.0);
             *px = [gl[0], gl[1], gl[2], a];
-            continue;
+            return;
         }
         for k in 0..3 {
             let v = if add { px[k] + gl[k] } else { px[k] + gl[k] - px[k] * gl[k].min(1.0) };
@@ -262,7 +280,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         // Glints can light up transparent areas.
         let lit = gl[0].max(gl[1]).max(gl[2]).clamp(0.0, 1.0);
         px[3] = px[3].max(lit);
-    }
+    });
     Ok(())
 }
 

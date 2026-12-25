@@ -151,25 +151,26 @@ pub fn edge_source(src: &[[f32; 4]], w: usize, h: usize, thr: f32) -> Vec<[f32; 
     let lum = |p: [f32; 4]| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2] + 0.5 * p[3];
     let at = |x: usize, y: usize| src.get(y * w + x).copied().map_or(0.0, lum);
     let mut out = vec![[0.0f32; 4]; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            let (xl, xr, yu, yd) = (x.saturating_sub(1), (x + 1).min(w - 1), y.saturating_sub(1), (y + 1).min(h - 1));
-            let (gx, gy) = (at(xr, y) - at(xl, y), at(x, yd) - at(x, yu));
-            let g = ((gx * gx + gy * gy).sqrt() - thr * 0.5).max(0.0) * 1.5;
-            let p = src[y * w + x];
-            let c = if p[3] > 1e-6 { unpremultiply(p) } else { [1.0; 3] };
-            out[y * w + x] = [c[0] * g, c[1] * g, c[2] * g, g.min(1.0)];
-        }
-    }
+    majestic_core::par::each(&mut out, |i, o| {
+        let (x, y) = (i % w, i / w);
+        let (xl, xr, yu, yd) = (x.saturating_sub(1), (x + 1).min(w - 1), y.saturating_sub(1), (y + 1).min(h - 1));
+        let (gx, gy) = (at(xr, y) - at(xl, y), at(x, yd) - at(x, yu));
+        let g = ((gx * gx + gy * gy).sqrt() - thr * 0.5).max(0.0) * 1.5;
+        let p = src[i];
+        let c = if p[3] > 1e-6 { unpremultiply(p) } else { [1.0; 3] };
+        *o = [c[0] * g, c[1] * g, c[2] * g, g.min(1.0)];
+    });
     out
 }
 
 /// The ray source of a whole frame (see [`source_px`]).
 pub fn ray_source(src: &[[f32; 4]], width: usize, height: usize, from: usize, thr: f32) -> Image {
     let mut out = Image::new(width, height);
-    for (o, p) in out.data.iter_mut().zip(src) {
-        *o = source_px(*p, from, thr);
-    }
+    majestic_core::par::rows(&mut out.data, width.max(1), |y0, band| {
+        for (o, p) in band.iter_mut().zip(&src[y0 * width..]) {
+            *o = source_px(*p, from, thr);
+        }
+    });
     out
 }
 

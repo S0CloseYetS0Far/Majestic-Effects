@@ -35,6 +35,7 @@ use majestic_core::fast::sin_turns;
 use majestic_core::glow::{glow, layer_sigmas, layer_weights, levels};
 use majestic_core::noise::{Gradient, hash2, hash32, unit};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, point, popup, slider};
+use majestic_core::par;
 use majestic_core::pyramid::{down_to, up2};
 use majestic_core::sample::{Edge, Padded};
 use majestic_core::transition::{PROGRESS, bump, keep, progress, threshold};
@@ -120,25 +121,20 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         height: h,
         data: match style {
             5 => {
-                let l: Vec<f32> = frame.pixels.iter().map(lumap).collect();
+                let l: Vec<f32> = par::map(w * h, |i| lumap(&frame.pixels[i]));
                 let at = |x: isize, y: isize| l.get(y.clamp(0, h as isize - 1) as usize * w + x.clamp(0, w as isize - 1) as usize).copied().unwrap_or(0.0);
-                (0..w * h)
-                    .map(|i| {
-                        let (x, y) = ((i % w) as isize, (i / w) as isize);
-                        let g = ((at(x + 1, y) - at(x - 1, y)).powi(2) + (at(x, y + 1) - at(x, y - 1)).powi(2)).sqrt() * 2.0;
-                        [g * tint[0], g * tint[1], g * tint[2], 0.0]
-                    })
-                    .collect()
-            }
-            _ => frame
-                .pixels
-                .iter()
-                .map(|q| {
-                    let l = lumap(q);
-                    let m = ((l - 0.3) / 0.7).clamp(0.0, 1.0);
-                    [q[0] * m, q[1] * m, q[2] * m, 0.0]
+                par::map(w * h, |i| {
+                    let (x, y) = ((i % w) as isize, (i / w) as isize);
+                    let g = ((at(x + 1, y) - at(x - 1, y)).powi(2) + (at(x, y + 1) - at(x, y - 1)).powi(2)).sqrt() * 2.0;
+                    [g * tint[0], g * tint[1], g * tint[2], 0.0]
                 })
-                .collect(),
+            }
+            _ => par::map(w * h, |i| {
+                let q = &frame.pixels[i];
+                let l = lumap(q);
+                let m = ((l - 0.3) / 0.7).clamp(0.0, 1.0);
+                [q[0] * m, q[1] * m, q[2] * m, 0.0]
+            }),
         },
     };
     let quarter = || down_to(&down_to(&base, 1), 2);
@@ -146,12 +142,12 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         0 => {
             let sig = layer_sigmas(f64::from(size), 4);
             let lv = levels(&sig, w, h);
-            let mut g = glow(base.clone(), 0, &sig, &layer_weights(4, 0.9), &lv);
-            for q in &mut g.data {
+            let mut g = glow(base, 0, &sig, &layer_weights(4, 0.9), &lv);
+            par::each(&mut g.data, |_, q| {
                 for j in 0..3 {
                     q[j] *= tint[j] * 1.5;
                 }
-            }
+            });
             g
         }
         1..=3 => {
@@ -162,7 +158,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let n = len.ceil().clamp(4.0, 16.0) as usize;
             let src = Padded::new(&small, Edge::Transparent);
             let mut out = Image::new(sw, sh);
-            for (i, o) in out.data.iter_mut().enumerate() {
+            par::each(&mut out.data, |i, o| {
                 let (x, y) = ((i % sw) as f32 + 0.5, (i / sw) as f32 + 0.5);
                 let mut acc = [0.0f32; 3];
                 for sp in 0..spikes {
@@ -179,14 +175,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     }
                 }
                 *o = [acc[0], acc[1], acc[2], 0.0];
-            }
+            });
             let mut big = up_from_quarter(&out, w, h);
             // The glints sit on a soft glow.
-            for (q, b) in big.data.iter_mut().zip(&base.data) {
+            par::each(&mut big.data, |i, q| {
                 for c in 0..3 {
-                    q[c] += b[c] * 0.5;
+                    q[c] += base.data[i][c] * 0.5;
                 }
-            }
+            });
             big
         }
         4 | 5 => {
@@ -197,7 +193,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let src = Padded::new(&small, Edge::Transparent);
             let mut out = Image::new(sw, sh);
             let reach = (size / (wf.max(hf))).clamp(0.05, 1.0);
-            for (i, o) in out.data.iter_mut().enumerate() {
+            par::each(&mut out.data, |i, o| {
                 let (x, y) = ((i % sw) as f32 + 0.5, (i / sw) as f32 + 0.5);
                 let mut acc = [0.0f32; 4];
                 for j in 0..n {
@@ -209,14 +205,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     }
                 }
                 *o = acc;
-            }
+            });
             let mut big = up_from_quarter(&out, w, h);
             if style == 4 {
-                for q in &mut big.data {
+                par::each(&mut big.data, |_, q| {
                     for c in 0..3 {
                         q[c] *= tint[c];
                     }
-                }
+                });
             }
             big
         }
@@ -226,7 +222,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let ring_pos = [-0.4f32, 0.3, 0.7, 1.2, 1.6];
             let ring_col = [[1.0, 0.5, 0.2], [0.3, 1.0, 0.5], [0.4, 0.6, 1.0], [1.0, 0.3, 0.8], [0.8, 0.8, 1.0]];
             let mut out = Image::new(w, h);
-            for (i, o) in out.data.iter_mut().enumerate() {
+            par::each(&mut out.data, |i, o| {
                 let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
                 let d0 = ((x - ccx).powi(2) + (y - ccy).powi(2)).sqrt() / size;
                 let mut acc = [0.0f32; 3];
@@ -244,7 +240,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     }
                 }
                 *o = [acc[0], acc[1], acc[2], 0.0];
-            }
+            });
             out
         }
         7 => {
@@ -260,7 +256,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 })
                 .collect();
             let mut out = Image::new(w, h);
-            for (i, o) in out.data.iter_mut().enumerate() {
+            par::each(&mut out.data, |i, o| {
                 let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
                 let mut acc = [0.0f32; 3];
                 for (bc, r, col) in &blobs {
@@ -271,7 +267,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     }
                 }
                 *o = [acc[0], acc[1], acc[2], 0.0];
-            }
+            });
             out
         }
         8 => {
@@ -283,7 +279,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     (unit(hh) < 0.35 + 0.5 * burst(pr)).then(|| ([unit(hash32(hh)) * wf, unit(hash32(hh ^ 5)) * hf], 0.5 + unit(hash32(hh ^ 9))))
                 })
                 .collect();
-            for (i, o) in out.data.iter_mut().enumerate() {
+            par::each(&mut out.data, |i, o| {
                 let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
                 let mut v = 0.0f32;
                 for (fc, st) in &flashes {
@@ -291,7 +287,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     v += st * ((-d2 * 3.0).exp() * 2.5 + (-d2 * 0.3).exp() * 0.5);
                 }
                 *o = [v * tint[0], v * tint[1], v * tint[2], 0.0];
-            }
+            });
             out
         }
         9 => {
@@ -336,48 +332,47 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 }
             }
             let mut base2 = Image::new(w, h);
-            for (o, v) in base2.data.iter_mut().zip(&core) {
-                *o = [*v, *v, *v, 0.0];
-            }
+            par::each(&mut base2.data, |i, o| {
+                let v = core[i];
+                *o = [v, v, v, 0.0];
+            });
             let sig = layer_sigmas(f64::from(size * 0.3), 3);
             let lv = levels(&sig, w, h);
             let mut g = glow(base2, 0, &sig, &layer_weights(3, 0.9), &lv);
-            for (q, v) in g.data.iter_mut().zip(&core) {
+            par::each(&mut g.data, |i, q| {
                 for c in 0..3 {
-                    q[c] = q[c] * 3.0 * [0.5, 0.65, 1.0][c] + v;
+                    q[c] = q[c] * 3.0 * [0.5, 0.65, 1.0][c] + core[i];
                 }
-            }
+            });
             g
         }
         _ => {
             // Film burn: holes burn open (noise reveal) with glowing edges.
             let g = Gradient::new(seed);
             let th = threshold(pr, 0.12);
-            let mut out = Image::new(w, h);
             // The burn pattern is smooth noise: worked out every few pixels and interpolated.
             let field = majestic_core::fill::coarse_field(w, h, majestic_core::fill::grid_step(size / 8.0), |x, y| {
                 [(0.5 + g.fbm(x / size, y / size, 0.0, 4.0, 0.55) * 0.9).clamp(0.0, 1.0), 0.0, 0.0, 0.0]
             });
-            for (i, (o, px)) in out.data.iter_mut().zip(frame.pixels.iter_mut()).enumerate() {
+            par::each(frame.pixels, |i, px| {
                 let sv = field.get(i).map_or(0.5, |f| f[0]);
                 let d = sv - th;
                 let keep_k = keep(d, 0.02);
                 let edge = bump(d / 0.12);
                 *px = px.map(|v| v * keep_k);
                 let a = px[3].max(edge);
-                *o = [edge * 1.6 * a, edge * 0.7 * a, edge * 0.15 * a, 0.0];
-            }
-            // Film burn is the reveal itself: its light isn't scaled by the burst.
-            for (px, q) in frame.pixels.iter_mut().zip(&out.data) {
+                // Film burn is the reveal itself: its light isn't scaled by the burst.
+                let q = [edge * 1.6 * a, edge * 0.7 * a, edge * 0.15 * a];
                 for c in 0..3 {
                     px[c] += q[c];
                 }
                 px[3] = px[3].max(q[0].max(q[1]).max(q[2]).clamp(0.0, 1.0));
-            }
+            });
             return Ok(());
         }
     };
-    for (px, q) in frame.pixels.iter_mut().zip(&light.data) {
+    par::each(frame.pixels, |i, px| {
+        let q = &light.data[i];
         let l = [q[0] * k, q[1] * k, q[2] * k];
         let a = (l[0].max(l[1]).max(l[2])).clamp(0.0, 1.0);
         for c in 0..3 {
@@ -385,7 +380,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             px[c] = if v.is_finite() { v.max(0.0) } else { 0.0 };
         }
         px[3] = (px[3] * op).max(a);
-    }
+    });
     Ok(())
 }
 

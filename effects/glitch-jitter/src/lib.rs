@@ -552,11 +552,14 @@ fn blur_with_edges(img: &Image, sx: f32, sy: f32, edge: Edge) -> Image {
     });
     majestic_core::blur::gaussian(&mut big, f64::from(sx), f64::from(sy));
     let mut out = Image::new(w, h);
-    for y in 0..h {
-        if let (Some(src), Some(dst)) = (big.data.get((y + my) * pw + mx..(y + my) * pw + mx + w), out.data.get_mut(y * w..y * w + w)) {
-            dst.copy_from_slice(src);
+    par::rows(&mut out.data, w, |y0, band| {
+        for (i, dst) in band.chunks_exact_mut(w).enumerate() {
+            let y = y0 + i;
+            if let Some(src) = big.data.get((y + my) * pw + mx..(y + my) * pw + mx + w) {
+                dst.copy_from_slice(src);
+            }
         }
-    }
+    });
     out
 }
 
@@ -989,42 +992,34 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         };
         (k * f("exposure", 1.5, 0.0, 8.0)).exp2()
     });
+    // A new picture goes into the frame (anything not finite as transparent).
+    let finite = |v: Px| if v.iter().all(|c| c.is_finite()) { v } else { [0.0; 4] };
     if hue.is_some() || gain.is_some() {
         let m = hue.unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
         let g = gain.unwrap_or(1.0);
-        let dst: &mut [Px] = match cur.as_mut() {
-            Some(v) => v,
-            None => frame.pixels,
-        };
-        par::rows(dst, w, |_, band| {
-            for px in band {
-                let [r, gg, b, a] = *px;
-                let mut c = [0.0f32; 3];
+        let grade = |[r, gg, b, a]: Px| -> Px {
+            let mut c = [0.0f32; 3];
+            for (i, v) in c.iter_mut().enumerate() {
+                *v = m[i][0] * r + m[i][1] * gg + m[i][2] * b;
+            }
+            if colorize > 0.0 {
+                let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
                 for (i, v) in c.iter_mut().enumerate() {
-                    *v = m[i][0] * r + m[i][1] * gg + m[i][2] * b;
+                    *v += (tint[i] / tl * l - *v) * colorize;
                 }
-                if colorize > 0.0 {
-                    let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-                    for (i, v) in c.iter_mut().enumerate() {
-                        *v += (tint[i] / tl * l - *v) * colorize;
-                    }
-                }
-                for i in 0..3 {
-                    px[i] = (c[i] * g).max(0.0);
-                }
-                px[3] = a;
             }
-        });
-    }
-
-    // A new picture goes into the frame (anything not finite as transparent).
-    if let Some(img) = cur {
-        par::rows(frame.pixels, w, |y0, band| {
-            let (start, n) = (y0 * w, band.len());
-            for (o, v) in band.iter_mut().zip(img.get(start..start + n).unwrap_or(&[])) {
-                *o = if v.iter().all(|c| c.is_finite()) { *v } else { [0.0; 4] };
+            let mut px = [0.0, 0.0, 0.0, a];
+            for i in 0..3 {
+                px[i] = (c[i] * g).max(0.0);
             }
-        });
+            px
+        };
+        match cur.as_deref() {
+            Some(img) => par::each(frame.pixels, |i, o| *o = finite(grade(img[i]))),
+            None => par::each(frame.pixels, |_, o| *o = grade(*o)),
+        }
+    } else if let Some(img) = cur {
+        par::each(frame.pixels, |i, o| *o = finite(img[i]));
     }
     Ok(())
 }

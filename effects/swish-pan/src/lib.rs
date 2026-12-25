@@ -27,10 +27,11 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::par;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, popup, slider};
 use majestic_core::sample::{Edge, Padded};
 use majestic_core::transition::{PROGRESS, progress};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const PARAMS: &[ParamDef] = &[
     PROGRESS,
@@ -135,10 +136,10 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let rot = (fin(p.f("rotate"), 0.0) as f32).to_radians() * ease(kind, pr);
     let sc = 1.0 + ((fin(p.f("scale"), 100.0).clamp(10.0, 1000.0) / 100.0) as f32 - 1.0) * ease(kind, pr);
     if rot != 0.0 || (sc - 1.0).abs() > 1e-4 {
-        let src = Padded::new(&Image::from_pixels(w, h, frame.pixels), Edge::Transparent);
+        let src = Padded::of(w, h, frame.pixels, Edge::Transparent);
         let (sn, cs) = rot.sin_cos();
         let (cx, cy) = (wf / 2.0, hf / 2.0);
-        majestic_core::par::rows(frame.pixels, w, |y0, band| {
+        par::rows(frame.pixels, w, |y0, band| {
             for (i, px) in band.iter_mut().enumerate() {
                 let (dx, dy) = ((i % w) as f32 + 0.5 - cx, (y0 + i / w) as f32 + 0.5 - cy);
                 *px = src.at(cx + (dx * cs + dy * sn) / sc.max(1e-3), cy + (-dx * sn + dy * cs) / sc.max(1e-3));
@@ -147,16 +148,16 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     }
     let split = (fin(p.f("rgbSplit"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
     if split > 0.0 {
-        let src = frame.pixels.to_vec();
+        let src = par::to_vec(frame.pixels);
         let mut chans = Vec::with_capacity(3);
         for k in [1.0 + split, 1.0, 1.0 - split] {
-            let mut px = src.clone();
+            let mut px = par::to_vec(&src);
             whip(&mut px, w, h, dir, off * k, blur * k.max(0.2));
             chans.push(px);
         }
-        for (i, o) in frame.pixels.iter_mut().enumerate() {
+        par::each(frame.pixels, |i, o| {
             *o = [chans[0][i][0], chans[1][i][1], chans[2][i][2], (chans[0][i][3] + chans[1][i][3] + chans[2][i][3]) / 3.0];
-        }
+        });
         return Ok(());
     }
     whip(frame.pixels, w, h, dir, off, blur);
@@ -172,22 +173,28 @@ pub fn whip(pixels: &mut [[f32; 4]], w: usize, h: usize, dir: [f32; 2], off: f32
         let horizontal = dir[1].abs() < 1e-4;
         let sign = if horizontal { dir[0].signum() } else { dir[1].signum() };
         let (lo, hi) = (sign * off - blur / 2.0, sign * off + blur / 2.0);
-        let (len, lines) = if horizontal { (w, h) } else { (h, w) };
-        let at = |l: usize, k: usize| if horizontal { l * w + k } else { k * w + l };
-        let src = pixels.to_vec();
-        let mut line = vec![[0.0f32; 4]; len];
-        let mut out = vec![[0.0f32; 4]; len];
-        let mut sum = vec![[0.0f64; 4]; len + 1];
-        for l in 0..lines {
-            for (k, v) in line.iter_mut().enumerate() {
-                *v = src.get(at(l, k)).copied().unwrap_or([0.0; 4]);
-            }
-            box_line(&line, &mut out, &mut sum, lo, hi);
-            for (k, v) in out.iter().enumerate() {
-                if let Some(px) = pixels.get_mut(at(l, k)) {
-                    *px = *v;
+        let buffers = |len: usize| (vec![[0.0f32; 4]; len], vec![[0.0f64; 4]; len + 1]);
+        if horizontal {
+            par::rows(pixels, w, |_, band| {
+                let (mut line, mut sum) = buffers(w);
+                for row in band.chunks_exact_mut(w) {
+                    line.copy_from_slice(row);
+                    box_line(&line, row, &mut sum, lo, hi);
                 }
-            }
+            });
+        } else {
+            // Columns as rows of a transposed copy, blurred at once, then transposed back.
+            let mut cols = vec![[0.0f32; 4]; w * h];
+            par::rows(&mut cols, h, |x0, band| {
+                let (mut line, mut sum) = buffers(h);
+                for (i, out) in band.chunks_exact_mut(h).enumerate() {
+                    for (y, v) in line.iter_mut().enumerate() {
+                        *v = pixels[y * w + x0 + i];
+                    }
+                    box_line(&line, out, &mut sum, lo, hi);
+                }
+            });
+            par::each(pixels, |i, px| *px = cols[(i % w) * h + i / w]);
         }
         return;
     }
@@ -197,29 +204,54 @@ pub fn whip(pixels: &mut [[f32; 4]], w: usize, h: usize, dir: [f32; 2], off: f32
     let n2 = n1;
     let coarse = blur / n1 as f32;
     let fine = coarse / n2 as f32;
-    let pass = |img: &Image, spacing: f32, n: usize, shift: f32| -> Image {
-        let src = Padded::new(img, Edge::Transparent);
-        let mut out = Image::new(w, h);
-        let inv = 1.0 / n as f32;
-        majestic_core::par::rows(&mut out.data, w, |y0, band| {
-            for (i, px) in band.iter_mut().enumerate() {
-                let (x, y) = ((i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5);
-                let mut acc = [0.0f32; 4];
-                for k in 0..n {
-                    let o = shift + spacing * (k as f32 - (n as f32 - 1.0) / 2.0);
-                    let q = src.at(x - dir[0] * o, y - dir[1] * o);
+    let pass = |src: &[[f32; 4]], spacing: f32, n: usize, shift: f32| -> Vec<[f32; 4]> {
+        let offsets: Vec<[f32; 2]> = (0..n)
+            .map(|k| {
+                let o = shift + spacing * (k as f32 - (n as f32 - 1.0) / 2.0);
+                [-dir[0] * o, -dir[1] * o]
+            })
+            .collect();
+        shifted_mean(src, w, h, &offsets)
+    };
+    let first = pass(pixels, coarse, n1, off);
+    let second = pass(&first, fine, n2, 0.0);
+    par::copy(pixels, &second);
+}
+
+/// The mean of copies of `src` read at `offsets` px from each pixel (bilinear, transparent
+/// outside). An offset is the same for every pixel, so its four weights are too: whole rows are
+/// shifted and added, instead of looking up every sample.
+fn shifted_mean(src: &[[f32; 4]], w: usize, h: usize, offsets: &[[f32; 2]]) -> Vec<[f32; 4]> {
+    // (columns, rows, weight) of every source pixel an output pixel reads.
+    let mut taps: Vec<(i64, i64, f32)> = Vec::with_capacity(offsets.len() * 4);
+    for &[ox, oy] in offsets {
+        let (fx, fy) = (ox - ox.floor(), oy - oy.floor());
+        for (j, wy) in [(0, 1.0 - fy), (1, fy)] {
+            for (i, wx) in [(0, 1.0 - fx), (1, fx)] {
+                taps.push((ox.floor() as i64 + i, oy.floor() as i64 + j, wx * wy / offsets.len() as f32));
+            }
+        }
+    }
+    let mut out = vec![[0.0f32; 4]; w * h];
+    par::rows(&mut out, w, |y0, band| {
+        for (y, row) in band.chunks_exact_mut(w).enumerate() {
+            for &(dx, dy, k) in &taps {
+                let sy = (y0 + y) as i64 + dy;
+                // The output columns whose source column lies in the frame.
+                let (a, b) = ((-dx).clamp(0, w as i64), (w as i64 - dx).clamp(0, w as i64));
+                if k == 0.0 || a >= b || !(0..h as i64).contains(&sy) {
+                    continue;
+                }
+                let from = sy as usize * w + (a + dx) as usize;
+                for (o, q) in row[a as usize..b as usize].iter_mut().zip(&src[from..]) {
                     for c in 0..4 {
-                        acc[c] += q[c];
+                        o[c] += q[c] * k;
                     }
                 }
-                *px = acc.map(|v| v * inv);
             }
-        });
-        out
-    };
-    let first = pass(&Image::from_pixels(w, h, pixels), coarse, n1, off);
-    let second = pass(&first, fine, n2, 0.0);
-    pixels.copy_from_slice(&second.data);
+        }
+    });
+    out
 }
 
 /// `out[i]` = the mean of `line` over the source span `[i + ½ − hi, i + ½ − lo]` (each pixel a

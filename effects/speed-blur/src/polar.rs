@@ -22,94 +22,138 @@
 //! sparser; it softens about as much as one bilinear resampling.
 
 use crate::Motion;
-use majestic_core::Image;
+use majestic_core::{Image, par};
 use majestic_core::sample::{Edge, Padded};
+use std::ops::Range;
 
 /// The most path points per frame pixel these may take; past that (a centre far outside the
 /// frame, where rings and rays mostly miss it) the pass method is used instead.
 pub const MAX_POINTS_PER_PIXEL: f64 = 8.0;
 
-/// Accumulates splatted points.
-struct Splat {
-    w: usize,
-    h: usize,
-    acc: Vec<[f32; 4]>,
-    weight: Vec<f32>,
+/// A splatted point: frame position and colour.
+type Point = (f32, f32, [f32; 4]);
+/// Per pixel: the weighted colour sum and the total weight.
+type Cell = ([f32; 4], f32);
+
+/// Spread a point over its 2 × 2 nearest pixel centres, for those in `cells`, which holds the
+/// rows of the `w × h` frame from `top` on.
+#[inline(always)]
+fn add(cells: &mut [Cell], w: usize, h: usize, top: usize, (fx, fy, v): Point) {
+    let (x, y) = (fx - 0.5, fy - 0.5);
+    if !(x > -1.0 && y > -1.0 && x < w as f32 && y < h as f32) {
+        return;
+    }
+    let (x0, y0) = (x.floor(), y.floor());
+    let (tx, ty) = (x - x0, y - y0);
+    let (x0, y0) = (x0 as isize, y0 as isize);
+    for (dx, dy, wt) in [
+        (0, 0, (1.0 - tx) * (1.0 - ty)),
+        (1, 0, tx * (1.0 - ty)),
+        (0, 1, (1.0 - tx) * ty),
+        (1, 1, tx * ty),
+    ] {
+        let (px, py) = (x0 + dx, y0 + dy);
+        if px < 0 || py < top as isize || px as usize >= w || wt <= 0.0 {
+            continue;
+        }
+        if let Some((a, s)) = cells.get_mut((py as usize - top) * w + px as usize) {
+            *a = [
+                a[0] + v[0] * wt,
+                a[1] + v[1] * wt,
+                a[2] + v[2] * wt,
+                a[3] + v[3] * wt,
+            ];
+            *s += wt;
+        }
+    }
 }
 
-impl Splat {
-    fn new(w: usize, h: usize) -> Splat {
-        Splat {
-            w,
-            h,
-            acc: vec![[0.0; 4]; w * h],
-            weight: vec![0.0; w * h],
-        }
-    }
-
-    /// Spread `v` at frame point (`fx`, `fy`) over its 2 × 2 nearest pixel centres.
-    #[inline(always)]
-    fn add(&mut self, fx: f32, fy: f32, v: [f32; 4]) {
-        let (x, y) = (fx - 0.5, fy - 0.5);
-        if !(x > -1.0 && y > -1.0 && x < self.w as f32 && y < self.h as f32) {
-            return;
-        }
-        let (x0, y0) = (x.floor(), y.floor());
-        let (tx, ty) = (x - x0, y - y0);
-        let (x0, y0) = (x0 as isize, y0 as isize);
-        for (dx, dy, wt) in [
-            (0, 0, (1.0 - tx) * (1.0 - ty)),
-            (1, 0, tx * (1.0 - ty)),
-            (0, 1, (1.0 - tx) * ty),
-            (1, 1, tx * ty),
-        ] {
-            let (px, py) = (x0 + dx, y0 + dy);
-            if px < 0 || py < 0 || px as usize >= self.w || py as usize >= self.h || wt <= 0.0 {
-                continue;
-            }
-            let i = py as usize * self.w + px as usize;
-            if let (Some(a), Some(s)) = (self.acc.get_mut(i), self.weight.get_mut(i)) {
-                *a = [
-                    a[0] + v[0] * wt,
-                    a[1] + v[1] * wt,
-                    a[2] + v[2] * wt,
-                    a[3] + v[3] * wt,
-                ];
-                *s += wt;
+/// Splats the points of paths `ids`, each made by `path(id, scratch, points)`, in the order of
+/// the ids. Paths are made in parallel, a batch at a time, their points sorted into strips of
+/// rows; then each strip takes its own in that same order.
+fn splat<S: Default>(
+    cells: &mut [Cell],
+    w: usize,
+    h: usize,
+    ids: Range<usize>,
+    path: impl Fn(usize, &mut S, &mut Vec<Point>) + Sync,
+) {
+    let threads = par::threads();
+    if threads == 1 {
+        let (mut scratch, mut points) = (S::default(), Vec::new());
+        for i in ids {
+            points.clear();
+            path(i, &mut scratch, &mut points);
+            for &p in &points {
+                add(cells, w, h, 0, p);
             }
         }
+        return;
     }
+    let strip = h.div_ceil(threads * 2).max(1);
+    let strips = h.div_ceil(strip);
+    let batch = ids.len().div_ceil(8).max(1);
+    for start in ids.clone().step_by(batch) {
+        let end = (start + batch).min(ids.end);
+        let per = (end - start).div_ceil(threads * 3);
+        let made = par::jobs((end - start).div_ceil(per), |j| {
+            let (mut scratch, mut points) = (S::default(), Vec::new());
+            let mut sorted: Vec<Vec<Point>> = vec![Vec::new(); strips];
+            for i in start + j * per..(start + (j + 1) * per).min(end) {
+                points.clear();
+                path(i, &mut scratch, &mut points);
+                for &p in &points {
+                    let y = (p.1 - 0.5).floor();
+                    let a = y.max(0.0) as usize / strip;
+                    let b = ((y + 1.0).max(0.0) as usize).min(h.saturating_sub(1)) / strip;
+                    if let Some(s) = sorted.get_mut(a) {
+                        s.push(p);
+                    }
+                    if b != a
+                        && let Some(s) = sorted.get_mut(b)
+                    {
+                        s.push(p);
+                    }
+                }
+            }
+            sorted
+        });
+        par::rows(cells, w * strip, |first, band| {
+            for (k, part) in band.chunks_mut(w * strip).enumerate() {
+                let s = first + k;
+                for points in made.iter().filter_map(|m| m.get(s)) {
+                    for &p in points {
+                        add(part, w, h, s * strip, p);
+                    }
+                }
+            }
+        });
+    }
+}
 
-    /// The splatted image; pixels no point reached keep `fallback`'s value.
-    fn finish(self, fallback: &Image) -> Image {
-        let mut out = Image::new(self.w, self.h);
-        for (i, o) in out.data.iter_mut().enumerate() {
-            let (a, s) = (
-                self.acc.get(i).copied().unwrap_or([0.0; 4]),
-                self.weight.get(i).copied().unwrap_or(0.0),
-            );
-            *o = if s > 1e-6 {
-                a.map(|v| v / s)
-            } else {
-                fallback.data.get(i).copied().unwrap_or([0.0; 4])
-            };
-        }
-        out
-    }
+/// The splatted image; pixels no point reached keep `fallback`'s value.
+fn finish(cells: &[Cell], fallback: &Image) -> Image {
+    let mut out = Image::new(fallback.width, fallback.height);
+    par::each(&mut out.data, |i, o| {
+        let (a, s) = cells.get(i).copied().unwrap_or(([0.0; 4], 0.0));
+        *o = if s > 1e-6 {
+            a.map(|v| v / s)
+        } else {
+            fallback.data.get(i).copied().unwrap_or([0.0; 4])
+        };
+    });
+    out
 }
 
 /// Running sums of a path's samples, and the integral from its start to any position `a`
 /// (samples as solid cells one unit wide), extended past the end by `tail` (0 for
 /// transparent, the last sample for repeat).
+#[derive(Default)]
 struct Prefix {
     sums: Vec<[f64; 4]>,
 }
 
 impl Prefix {
-    fn new() -> Prefix {
-        Prefix { sums: Vec::new() }
-    }
-
     fn fill(&mut self, samples: &[[f32; 4]]) {
         self.sums.clear();
         let mut acc = [0.0f64; 4];
@@ -188,10 +232,9 @@ pub fn points(motion: Motion, w: usize, h: usize) -> f64 {
 pub fn blur(img: &Image, motion: Motion, lo: f64, hi: f64, edge: Edge) -> Image {
     let (w, h) = (img.width, img.height);
     let src = Padded::new(img, edge);
-    let mut splat = Splat::new(w, h);
+    let mut cells: Vec<Cell> = vec![([0.0; 4], 0.0); w * h];
     let repeat = edge == Edge::Repeat;
-    let mut samples: Vec<[f32; 4]> = Vec::new();
-    let mut prefix = Prefix::new();
+    type Scratch = (Vec<[f32; 4]>, Prefix);
     match motion {
         Motion::Spin(c) => {
             let (r_min, r_max) = radii(c, w as f64, h as f64);
@@ -199,7 +242,7 @@ pub fn blur(img: &Image, motion: Motion, lo: f64, hi: f64, edge: Edge) -> Image 
             let first = (r_min - 1.5).floor().max(0.0) as usize;
             let last = (r_max + 1.0).ceil() as usize;
             let (fw, fh) = (w as f32, h as f32);
-            for i in first..=last {
+            splat(&mut cells, w, h, first..last + 1, |i, (samples, prefix): &mut Scratch, points| {
                 let r = i as f64 + 0.5;
                 let n = ((std::f64::consts::TAU * r).ceil() as usize).max(8);
                 let step = std::f64::consts::TAU / n as f64;
@@ -220,12 +263,12 @@ pub fn blur(img: &Image, motion: Motion, lo: f64, hi: f64, edge: Edge) -> Image 
                     });
                     (ca, sa) = (ca * cs - sa * sn, sa * cs + ca * sn);
                 }
-                prefix.fill(&samples);
+                prefix.fill(samples);
                 let total = prefix.sums.get(n).copied().unwrap_or([0.0; 4]);
                 // Around the ring: the integral wraps, adding the whole ring per turn.
                 let integral = |a: f64| {
                     let turns = (a / n as f64).floor();
-                    let rest = prefix.integral(&samples, a - turns * n as f64, [0.0; 4], [0.0; 4]);
+                    let rest = prefix.integral(samples, a - turns * n as f64, [0.0; 4], [0.0; 4]);
                     [
                         rest[0] + total[0] * turns,
                         rest[1] + total[1] * turns,
@@ -252,9 +295,9 @@ pub fn blur(img: &Image, motion: Motion, lo: f64, hi: f64, edge: Edge) -> Image 
                         ((b[2] - a[2]) * inv) as f32,
                         ((b[3] - a[3]) * inv) as f32,
                     ];
-                    splat.add(px, py, v);
+                    points.push((px, py, v));
                 }
-            }
+            });
         }
         Motion::Zoom(c) => {
             let (_, r_max) = radii(c, w as f64, h as f64);
@@ -265,7 +308,7 @@ pub fn blur(img: &Image, motion: Motion, lo: f64, hi: f64, edge: Edge) -> Image 
             while (rays as f64) < need && rays < (1 << 24) {
                 rays *= 2;
             }
-            for j in 0..rays {
+            splat(&mut cells, w, h, 0..rays, |j, (samples, prefix): &mut Scratch, points| {
                 let theta = std::f64::consts::TAU * j as f64 / rays as f64;
                 let (dx, dy) = (theta.cos(), theta.sin());
                 // Rays whose index has at least t trailing zero bits form a set of rays / 2^t
@@ -288,7 +331,7 @@ pub fn blur(img: &Image, motion: Motion, lo: f64, hi: f64, edge: Edge) -> Image 
                 let exit = exit_distance(c, [dx, dy], w as f64, h as f64);
                 let outer = exit + 1.5;
                 if start > outer {
-                    continue;
+                    return;
                 }
                 // Read the ray from start·f_lo to outer·f_hi, one pixel apart, stopping a
                 // little past the frame (beyond that it is the transparent outside, or the
@@ -301,7 +344,7 @@ pub fn blur(img: &Image, motion: Motion, lo: f64, hi: f64, edge: Edge) -> Image 
                     let r = r_in + k as f64;
                     src.at((c[0] + r * dx) as f32, (c[1] + r * dy) as f32)
                 }));
-                prefix.fill(&samples);
+                prefix.fill(samples);
                 let tail = if repeat {
                     samples.last().copied().unwrap_or([0.0; 4])
                 } else {
@@ -318,8 +361,8 @@ pub fn blur(img: &Image, motion: Motion, lo: f64, hi: f64, edge: Edge) -> Image 
                         src.at(px, py)
                     } else {
                         let (a, b) = (
-                            prefix.integral(&samples, a0, head, tail),
-                            prefix.integral(&samples, a1, head, tail),
+                            prefix.integral(samples, a0, head, tail),
+                            prefix.integral(samples, a1, head, tail),
                         );
                         let inv = 1.0 / (a1 - a0);
                         [
@@ -329,14 +372,14 @@ pub fn blur(img: &Image, motion: Motion, lo: f64, hi: f64, edge: Edge) -> Image 
                             ((b[3] - a[3]) * inv) as f32,
                         ]
                     };
-                    splat.add(px, py, v);
+                    points.push((px, py, v));
                     r += 1.0;
                 }
-            }
+            });
         }
         Motion::Directional(_) => return img.clone(),
     }
-    splat.finish(img)
+    finish(&cells, img)
 }
 
 /// How far from `c` along unit direction `d` a ray leaves the `w × h` frame (0 if it starts

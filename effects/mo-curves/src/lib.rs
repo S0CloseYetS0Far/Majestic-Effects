@@ -26,7 +26,7 @@
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider};
 use majestic_core::sample::{Edge, Padded};
 use majestic_core::time::TimeHost;
-use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px, par};
+use majestic_core::{Error, Frame, MAX_PIXELS, Px, par};
 
 pub const PARAMS: &[ParamDef] = &[
     popup("mode", "Mode", &["Transform and Blur", "Blur Only"], 0),
@@ -135,7 +135,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     if blur_only && poses.len() == 1 && poses.first() == Some(&now) {
         return Ok(());
     }
-    let src = Padded::new(&Image::from_pixels(w, h, frame.pixels), if edges == 0 { Edge::Transparent } else { Edge::Repeat });
+    let src = Padded::of(w, h, frame.pixels, if edges == 0 { Edge::Transparent } else { Edge::Repeat });
     let k = 1.0 / poses.len() as f32;
     par::rows(frame.pixels, w, |y0, band| {
         for (i, o) in band.iter_mut().enumerate() {

@@ -69,7 +69,7 @@ use majestic_core::params::{
     AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider,
 };
 use majestic_core::sample::{Edge, Padded};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS, par};
 
 pub const PARAMS: &[ParamDef] = &[
     popup("type", "Blur Type", &["Directional", "Zoom", "Spin"], 0),
@@ -331,7 +331,7 @@ pub fn directional_blur(img: &Image, d: [f64; 2], lo: f64, hi: f64, edge: Edge) 
     // repeated. Every line then reads rows 0 ..= h + 1 of it without special cases.
     let mut padded = vec![[0.0f32; 4]; w * (h + 2)];
     if let (Some(dst), Some(src)) = (padded.get_mut(w..w * (h + 1)), img.data.get(..w * h)) {
-        dst.copy_from_slice(src);
+        par::copy(dst, src);
     }
     if repeat {
         padded.copy_within(w..2 * w, 0);
@@ -346,12 +346,12 @@ pub fn directional_blur(img: &Image, d: [f64; 2], lo: f64, hi: f64, edge: Edge) 
     // pixel centres is on it: horizontal streaks then need no interpolation across at all.
     let v0 = ends[0] - (ends[0] - v_min).ceil() - 1.0;
     let rows = (v_max - v0).ceil() as usize + 2;
-    let mut sheared = vec![[0.0f32; 4]; w];
-    // prefix[k] = sum of the sheared row's first k pixels of the span (f64: a 4000-pixel
-    // running sum in f32 would lose the small differences short streaks need).
-    let mut prefix = vec![[0.0f64; 4]; w + 1];
     let inv = 1.0 / len;
-    for r in 0..rows {
+    // Line `r`: the box averages for the columns it passes, appended to `vals`; returns its
+    // height at x = 0 and those columns. `prefix[k]` is the sum of the sheared row's first k
+    // pixels of the span (f64: a 4000-pixel running sum in f32 would lose the small
+    // differences short streaks need).
+    let line = |r: usize, sheared: &mut [[f32; 4]], prefix: &mut [[f64; 4]], vals: &mut Vec<[f32; 4]>| {
         let v = v0 + r as f64;
         // The output columns this line passes within a pixel of (v + s·x_c inside
         // (−0.5, h + 0.5)), and the sheared columns their streaks read.
@@ -365,14 +365,12 @@ pub fn directional_blur(img: &Image, d: [f64; 2], lo: f64, hi: f64, edge: Edge) 
             )
         };
         if xa >= xb {
-            continue;
+            return None;
         }
         let sa = (xa as f64 + 0.5 + u0 - 1.0).floor().clamp(0.0, w as f64) as usize;
         let sb = ((xb as f64 + 0.5 + u1 + 1.0).ceil().clamp(0.0, w as f64) as usize).max(sa);
         // 1. Shear: S(x) = the frame at height v + s·x_c, between padded rows j and j + 1.
-        let Some(row) = sheared.get_mut(sa..sb) else {
-            continue;
-        };
+        let row = sheared.get_mut(sa..sb)?;
         for (i, o) in row.iter_mut().enumerate() {
             let x = sa + i;
             let yy = (v + slope * (x as f64 + 0.5) + 0.5).clamp(0.0, hf + 1.0);
@@ -435,35 +433,80 @@ pub fn directional_blur(img: &Image, d: [f64; 2], lo: f64, hi: f64, edge: Edge) 
                 _ => total,
             }
         };
-        // 3. Box average and unshear: the line passes column x at height `base`; the two
-        //    pixels whose centres lie within 1 of it get a share of 1 − distance.
-        for x in xa..xb {
+        // 3. Box average.
+        vals.extend((xa..xb).map(|x| {
             let xc = x as f64 + 0.5;
             let (a, b) = (integral(xc + u0), integral(xc + u1));
-            let val = [
+            [
                 ((b[0] - a[0]) * inv) as f32,
                 ((b[1] - a[1]) * inv) as f32,
                 ((b[2] - a[2]) * inv) as f32,
                 ((b[3] - a[3]) * inv) as f32,
-            ];
-            let base = v + slope * xc;
-            let y_first = (base - 0.5).floor();
-            for k in 0..2 {
-                let y = y_first + k as f64;
-                let wgt = (1.0 - (y + 0.5 - base).abs()) as f32;
-                if y < 0.0 || y >= hf || wgt <= 0.0 {
-                    continue;
-                }
-                if let Some(o) = out.data.get_mut(y as usize * w + x) {
-                    *o = [
-                        o[0] + val[0] * wgt,
-                        o[1] + val[1] * wgt,
-                        o[2] + val[2] * wgt,
-                        o[3] + val[3] * wgt,
-                    ];
+            ]
+        }));
+        Some((v, xa, xb))
+    };
+    // Lines are averaged in parallel, a batch at a time, then each band of output rows takes
+    // its share of them in line order.
+    let threads = par::threads();
+    let (batch, per) = if threads == 1 { (1, 1) } else { (threads * 48, 16) };
+    for start in (0..rows).step_by(batch) {
+        let end = (start + batch).min(rows);
+        let made = par::jobs((end - start).div_ceil(per), |j| {
+            let mut sheared = vec![[0.0f32; 4]; w];
+            let mut prefix = vec![[0.0f64; 4]; w + 1];
+            let mut vals = Vec::new();
+            let mut lines = Vec::new();
+            for r in start + j * per..(start + (j + 1) * per).min(end) {
+                let at = vals.len();
+                if let Some((v, xa, xb)) = line(r, &mut sheared, &mut prefix, &mut vals) {
+                    lines.push((v, xa, xb, at));
                 }
             }
-        }
+            (lines, vals)
+        });
+        // 4. Unshear: the line passes column x at height `base`; the two pixels whose centres
+        //    lie within 1 of it get a share of 1 − distance.
+        par::rows(&mut out.data, w, |y0, band| {
+            let y1 = y0 + band.len() / w;
+            for (lines, vals) in &made {
+                for &(v, xa, xb, at) in lines {
+                    // The columns where this line can touch the band.
+                    let (from, to) = if slope == 0.0 {
+                        (xa, xb)
+                    } else {
+                        let t1 = (y0 as f64 - 2.0 - v) / slope - 0.5;
+                        let t2 = (y1 as f64 + 2.0 - v) / slope - 0.5;
+                        (
+                            (t1.min(t2).floor().max(0.0) as usize).max(xa),
+                            ((t1.max(t2).ceil() + 1.0).max(0.0) as usize).min(xb),
+                        )
+                    };
+                    for x in from..to {
+                        let Some(val) = vals.get(at + x - xa) else {
+                            break;
+                        };
+                        let base = v + slope * (x as f64 + 0.5);
+                        let y_first = (base - 0.5).floor();
+                        for k in 0..2 {
+                            let y = y_first + k as f64;
+                            let wgt = (1.0 - (y + 0.5 - base).abs()) as f32;
+                            if y < y0 as f64 || y >= y1 as f64 || wgt <= 0.0 {
+                                continue;
+                            }
+                            if let Some(o) = band.get_mut((y as usize - y0) * w + x) {
+                                *o = [
+                                    o[0] + val[0] * wgt,
+                                    o[1] + val[1] * wgt,
+                                    o[2] + val[2] * wgt,
+                                    o[3] + val[3] * wgt,
+                                ];
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
     out
 }
@@ -544,13 +587,15 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         }
         _ => speed_blur(&src, motion, lo, hi, passes, edge),
     };
-    for (o, b) in frame.pixels.iter_mut().zip(&blurred.data) {
-        *o = if amount >= 1.0 {
-            *b
-        } else {
-            mix(*o, *b, amount)
-        };
-    }
+    par::rows(frame.pixels, w, |y0, band| {
+        for (o, b) in band.iter_mut().zip(&blurred.data[y0 * w..]) {
+            *o = if amount >= 1.0 {
+                *b
+            } else {
+                mix(*o, *b, amount)
+            };
+        }
+    });
     Ok(())
 }
 

@@ -218,21 +218,8 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     }
 
     let src = Image::from_pixels(w, h, frame.pixels);
-    frame.pixels.fill([0.0; 4]);
-    // Tiles at rest: exact copies.
-    for tile in tiles.iter().filter(|t| t.t <= 0.0) {
-        for y in tile.y0..tile.y1 {
-            let r = y * w + tile.x0..y * w + tile.x1;
-            if let (Some(dst), Some(s)) = (frame.pixels.get_mut(r.clone()), src.data.get(r)) {
-                dst.copy_from_slice(s);
-            }
-        }
-    }
     // Moving tiles, the farthest along on top.
-    let mut moving: Vec<Tile> = tiles
-        .into_iter()
-        .filter(|t| t.t > 0.0 && t.t < 1.0)
-        .collect();
+    let mut moving: Vec<Tile> = tiles.iter().copied().filter(|t| t.t > 0.0 && t.t < 1.0).collect();
     moving.sort_by(|a, b| a.t.total_cmp(&b.t));
     let rot = p.f("rotation").to_radians();
     let rot = if rot.is_finite() {
@@ -241,16 +228,33 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         0.0
     };
     let frame_diag = (wf * wf + hf * hf).sqrt();
-    for tile in &moving {
-        draw_tile(frame, &src, tile, style, rot, along, c, hf, frame_diag);
-    }
+    // Each band of rows draws its own rows of every tile, in the same order.
+    majestic_core::par::rows(frame.pixels, w, |b0, band| {
+        band.fill([0.0; 4]);
+        let b1 = b0 + band.len() / w;
+        // Tiles at rest: exact copies.
+        for tile in tiles.iter().filter(|t| t.t <= 0.0) {
+            for y in tile.y0.max(b0)..tile.y1.min(b1) {
+                let r = y * w + tile.x0..y * w + tile.x1;
+                if let (Some(dst), Some(s)) = (band.get_mut(r.start - b0 * w..r.end - b0 * w), src.data.get(r)) {
+                    dst.copy_from_slice(s);
+                }
+            }
+        }
+        for tile in &moving {
+            draw_tile(band, b0, w, h, &src, tile, style, rot, along, c, hf, frame_diag);
+        }
+    });
     Ok(())
 }
 
 /// Draw one moving tile (see the crate documentation, steps 3 and 4).
 #[allow(clippy::too_many_arguments)] // The tile's whole setup; a struct would only rename it.
 fn draw_tile(
-    frame: &mut Frame,
+    band: &mut [[f32; 4]],
+    b0: usize,
+    w: usize,
+    h: usize,
     src: &Image,
     tile: &Tile,
     style: Style,
@@ -260,7 +264,6 @@ fn draw_tile(
     hf: f32,
     frame_diag: f32,
 ) {
-    let (w, h) = (frame.width, frame.height);
     let t = tile.t;
     let e = t * t * (3.0 - 2.0 * t);
     let (tw, th) = ((tile.x1 - tile.x0) as f32, (tile.y1 - tile.y0) as f32);
@@ -362,13 +365,13 @@ fn draw_tile(
     let by1 = (fast::min(hi[1] + 1.0, h as f32) as usize).min(h);
     let (sx_lo, sx_hi) = (tile.x0 as f64 + 0.5, tile.x1 as f64 - 0.5);
     let (sy_lo, sy_hi) = (tile.y0 as f64 + 0.5, tile.y1 as f64 - 0.5);
-    for y in by0..by1 {
+    for y in by0.max(b0)..by1.min(b0 + band.len() / w) {
         let yc = y as f32 + 0.5 - centre[1];
         let xc0 = bx0 as f32 + 0.5 - centre[0];
         // Tile coordinates (relative to its centre) of the row's first pixel, then stepped.
         let mut u = inv[0][0] * xc0 + inv[0][1] * yc;
         let mut v = inv[1][0] * xc0 + inv[1][1] * yc;
-        let Some(row) = frame.pixels.get_mut(y * w + bx0..y * w + bx1) else {
+        let Some(row) = band.get_mut((y - b0) * w + bx0..(y - b0) * w + bx1) else {
             continue;
         };
         for o in row.iter_mut() {

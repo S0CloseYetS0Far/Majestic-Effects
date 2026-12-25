@@ -23,7 +23,7 @@
 use majestic_core::noise::Gradient;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, point, popup, slider};
 use majestic_core::sample::{Edge, Padded};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const PARAMS: &[ParamDef] = &[
     slider("amount", "Amount %", 100.0, 0.0, 100.0, 0.0, 100.0, 0),
@@ -103,7 +103,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (sn, cs) = ps.turn.sin_cos();
     let inv = 1.0 / zoom.max(1e-3);
     let edge = if p.e("edges") == 1 { Edge::Repeat } else { Edge::Transparent };
-    let src = Padded::new(&Image::from_pixels(w, h, frame.pixels), edge);
+    let src = Padded::of(w, h, frame.pixels, edge);
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (i, px) in band.iter_mut().enumerate() {
             // Output point -> undo the move, the turn and the zoom about the centre.

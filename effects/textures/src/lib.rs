@@ -231,7 +231,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let field = majestic_core::fill::coarse_field(w, h, step, |x, y| {
         [value_raw(kind, (x - cx) / size, (y - cy) / size, z, oct, &g, seed, kind == 12 || kind == 14), 0.0, 0.0, 0.0]
     });
-    for (px, f) in frame.pixels.iter_mut().zip(&field) {
+    majestic_core::par::each(frame.pixels, |i, px| {
+        let f = field[i];
         let t = match kind {
             12 => ((f[0] * 6.0).floor() / 5.0).clamp(0.0, 1.0),
             14 => ((f[0] - 0.5) * 64.0).rem_euclid(1.0),
@@ -244,7 +245,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             [0, 1, 2, 3].map(|j| lo[j] + (hi[j] - lo[j]) * t)
         };
         *px = composite(*px, rgba, mode, opacity);
-    }
+    });
     Ok(())
 }
 

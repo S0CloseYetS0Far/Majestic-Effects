@@ -25,7 +25,7 @@
 use majestic_core::noise::{hash2, hash32, unit};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, popup, slider};
 use majestic_core::sample::{Edge, Padded};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const MODES: &[&str] = &["Diffuse", "Tile Scramble", "Strip Slide"];
 
@@ -69,7 +69,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let slot = if speed > 0.0 { (fin(time, 0.0) * speed).floor() as i64 as u32 } else { 0 };
     let seed = hash2(slot, 0x5c, fin(p.f("seed"), 0.0).clamp(0.0, 1e9) as u32);
     let mode = p.e("mode").min(2);
-    let src = Padded::new(&Image::from_pixels(w, h, frame.pixels), Edge::Repeat);
+    let src = Padded::of(w, h, frame.pixels, Edge::Repeat);
     let shuffle = (fin(p.f("shuffle"), 50.0).clamp(0.0, 100.0) / 100.0) as f32;
     let vertical = p.b("vertical");
     let (tx, ty) = ((w as f32 / size).ceil() as u32, (h as f32 / size).ceil() as u32);

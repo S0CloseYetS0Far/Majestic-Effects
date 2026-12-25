@@ -88,13 +88,11 @@ const NO_DEPTH: &str = "pick a Depth Layer (a depth map: white near, black far)"
 
 /// Distance 0 (near) … 1 (far) of each pixel of a depth map.
 pub fn distances(depth: &[Px], near_black: bool) -> Vec<f32> {
-    depth
-        .iter()
-        .map(|q| {
-            let v = if q[3] > 1e-6 { luma([q[0] / q[3], q[1] / q[3], q[2] / q[3]]).clamp(0.0, 1.0) * q[3] } else { 0.0 };
-            if near_black { v } else { 1.0 - v }
-        })
-        .collect()
+    par::map(depth.len(), |i| {
+        let q = depth[i];
+        let v = if q[3] > 1e-6 { luma([q[0] / q[3], q[1] / q[3], q[2] / q[3]]).clamp(0.0, 1.0) * q[3] } else { 0.0 };
+        if near_black { v } else { 1.0 - v }
+    })
 }
 
 /// A bokeh shape: weights on a `KN × KN` grid over −1…1 each way.
@@ -257,34 +255,56 @@ pub fn depth_blur_shaped(
     let mut out = vec![[0.0f32; 4]; w * h];
     let step = 1.0 / (LEVELS - 1) as f32;
     // Level 0: the picture itself.
-    for ((o, s), a) in out.iter_mut().zip(src).zip(amount) {
-        let wgt = (1.0 - a / step).max(0.0);
-        *o = s.map(|v| v * wgt);
+    par::each(&mut out, |i, o| {
+        let wgt = (1.0 - amount[i] / step).max(0.0);
+        *o = src[i].map(|v| v * wgt);
+    });
+    let weight = |k: usize, a: f32| {
+        if k == LEVELS - 1 && a >= 1.0 { 1.0 } else { (1.0 - (a - k as f32 * step).abs() / step).max(0.0) }
+    };
+    // Bit k: some pixel takes from blur size k. Sizes nobody uses aren't blurred.
+    let part = amount.len().div_ceil(par::threads()).max(1);
+    let used = par::jobs(amount.len().div_ceil(part), |j| {
+        amount[j * part..].iter().take(part).fold(0u32, |m, &a| (1..LEVELS).fold(m, |m, k| m | (u32::from(weight(k, a) > 0.0) << k)))
+    })
+    .into_iter()
+    .fold(0, |a, b| a | b);
+    if used == 0 {
+        return out;
     }
-    let mut img = Image::from_pixels(w, h, boosted.unwrap_or(src));
+    let base = Image::from_pixels(w, h, boosted.unwrap_or(src));
+    let mut img = Image::new(0, 0);
     let mut sigma_prev = 0.0f64;
-    for k in 1..LEVELS {
+    // Gaussians build on each other, so every size up to the last used one is made.
+    for k in 1..=used.ilog2() as usize {
         let sigma = sigma_max * k as f64 / (LEVELS - 1) as f64;
         if let Some(kern) = kernel {
             // Each size from the picture itself (shapes don't compose like Gaussians).
-            img = shaped(&Image::from_pixels(w, h, boosted.unwrap_or(src)), (sigma * 2.0) as f32, kern);
+            if used & (1 << k) == 0 {
+                continue;
+            }
+            img = shaped(&base, (sigma * 2.0) as f32, kern);
         } else {
             let add = (sigma * sigma - sigma_prev * sigma_prev).max(0.0).sqrt();
             // Edges repeat: footage that fills the frame doesn't darken at its border.
             if add > 0.05 {
-                img = blur::gaussian_edges(&img, add, add, Edge::Repeat);
+                img = blur::gaussian_edges(if img.data.is_empty() { &base } else { &img }, add, add, Edge::Repeat);
             }
         }
         sigma_prev = sigma;
-        let centre = k as f32 * step;
-        for ((o, q), a) in out.iter_mut().zip(&img.data).zip(amount) {
-            let wgt = if k == LEVELS - 1 && *a >= 1.0 { 1.0 } else { (1.0 - (a - centre).abs() / step).max(0.0) };
+        if used & (1 << k) == 0 {
+            continue;
+        }
+        let level = if img.data.is_empty() { &base } else { &img };
+        par::each(&mut out, |i, o| {
+            let wgt = weight(k, amount[i]);
             if wgt > 0.0 {
+                let q = level.data[i];
                 for c in 0..4 {
                     o[c] += q[c] * wgt;
                 }
             }
-        }
+        });
     }
     out
 }
@@ -306,10 +326,10 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     let near_black = p.b("nearBlack");
     let z = distances(&depth, near_black);
     if p.b("showDepth") {
-        for (px, d) in frame.pixels.iter_mut().zip(&z) {
-            let v = 1.0 - d;
+        par::each(frame.pixels, |i, px| {
+            let v = 1.0 - z[i];
             *px = [v, v, v, 1.0];
-        }
+        });
         return Ok(());
     }
     let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
@@ -325,20 +345,18 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             if sigma <= 0.05 {
                 return Ok(());
             }
-            let amount: Vec<f32> = z.iter().map(|d| band(*d).min(1.0)).collect();
+            let amount: Vec<f32> = par::map(z.len(), |i| band(z[i]).min(1.0));
             let boosted = (mode == 1).then(|| {
                 let thr = pct("hiThreshold", 75.0);
                 let boost = (fin(p.f("boost"), 300.0).clamp(0.0, 5000.0) / 100.0) as f32;
-                frame
-                    .pixels
-                    .iter()
-                    .map(|q| {
-                        let a = q[3];
-                        let b = if a > 1e-6 { Brightness::MaxChannel.of([q[0] / a, q[1] / a, q[2] / a]) } else { 0.0 };
-                        let g = 1.0 + soft_threshold(b, thr, 0.05) * boost;
-                        [q[0] * g, q[1] * g, q[2] * g, q[3]]
-                    })
-                    .collect::<Vec<Px>>()
+                let src: &[Px] = frame.pixels;
+                par::map(src.len(), |i| {
+                    let q = src[i];
+                    let a = q[3];
+                    let b = if a > 1e-6 { Brightness::MaxChannel.of([q[0] / a, q[1] / a, q[2] / a]) } else { 0.0 };
+                    let g = 1.0 + soft_threshold(b, thr, 0.05) * boost;
+                    [q[0] * g, q[1] * g, q[2] * g, q[3]]
+                })
             });
             let kernel = match p.e("bokeh") {
                 1 => Some(Kernel::shape(None, 0.0)),
@@ -356,14 +374,15 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
                 _ => None,
             };
             let out = depth_blur_shaped(frame.pixels, boosted.as_deref(), w, h, &amount, sigma, kernel.as_ref());
-            frame.pixels.copy_from_slice(&out);
+            par::copy(frame.pixels, &out);
         }
         2 | 3 => {
             let c = p.color("fogColor");
             let op = pct("fogOpacity", 100.0) * c[3];
             let (start, end) = (pct("fogStart", 20.0), pct("fogEnd", 100.0));
             let density = fin(p.f("density"), 2.0).clamp(0.0, 100.0) as f32;
-            for (px, d) in frame.pixels.iter_mut().zip(&z) {
+            par::each(frame.pixels, |i, px| {
+                let d = z[i];
                 let f = if mode == 2 {
                     ((d - start) / (end - start).max(1e-4)).clamp(0.0, 1.0)
                 } else {
@@ -374,32 +393,35 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
                     px[ch] += (c[ch] - px[ch]) * f;
                 }
                 px[3] += (1.0 - px[3]) * f;
-            }
+            });
         }
         4 => {
             let thr = pct("hiThreshold", 75.0);
             let k = (fin(p.f("glowStrength"), 100.0).clamp(0.0, 2000.0) / 100.0) as f32;
             let sigma = fin(p.f("glowRadius"), 40.0).clamp(0.0, 2000.0) * s / 2.0;
             let mut light = Image::new(w, h);
-            for ((o, q), d) in light.data.iter_mut().zip(frame.pixels.iter()).zip(&z) {
+            let src: &[Px] = frame.pixels;
+            par::each(&mut light.data, |i, o| {
+                let q = src[i];
                 let a = q[3];
                 if a <= 1e-6 {
-                    continue;
+                    return;
                 }
-                let inside = (1.0 - band(*d) * 10.0).clamp(0.0, 1.0);
+                let inside = (1.0 - band(z[i]) * 10.0).clamp(0.0, 1.0);
                 let b = Brightness::MaxChannel.of([q[0] / a, q[1] / a, q[2] / a]);
                 let g = soft_threshold(b, thr, 0.05) * inside * k;
                 *o = [q[0] * g, q[1] * g, q[2] * g, 0.0];
-            }
+            });
             if sigma > 0.05 {
                 blur::gaussian(&mut light, sigma, sigma);
             }
-            for (px, g) in frame.pixels.iter_mut().zip(&light.data) {
+            par::each(frame.pixels, |i, px| {
+                let g = light.data[i];
                 for ch in 0..3 {
                     px[ch] += g[ch].clamp(0.0, 1.0) * (1.0 - px[ch]).max(0.0);
                 }
                 px[3] = px[3].max(g[0].max(g[1]).max(g[2]).clamp(0.0, 1.0));
-            }
+            });
         }
         _ => {
             if p.layer("other").is_none() || p.layer("otherDepth").is_none() {
@@ -409,7 +431,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             let other_z = host.layer_at("otherDepth", time).filter(|o| o.len() == w * h).map(|d| distances(&d, near_black));
             let (Some(other), Some(oz)) = (other, other_z) else { return Ok(()) };
             let soft = pct("softness", 1.0).max(1e-4);
-            for (((px, q), za), zb) in frame.pixels.iter_mut().zip(&other).zip(&z).zip(&oz) {
+            par::each(frame.pixels, |i, px| {
+                let (q, za, zb) = (&other[i], z[i], oz[i]);
                 // 1 = this layer in front.
                 let t = (0.5 + (zb - za) / (2.0 * soft)).clamp(0.0, 1.0);
                 let a_over_b = over(*px, *q);
@@ -417,7 +440,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
                 for c in 0..4 {
                     px[c] = b_over_a[c] + (a_over_b[c] - b_over_a[c]) * t;
                 }
-            }
+            });
         }
     }
     Ok(())

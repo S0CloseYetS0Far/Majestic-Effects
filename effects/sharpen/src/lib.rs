@@ -27,6 +27,7 @@
 
 use majestic_core::blur::gaussian_edges;
 use majestic_core::color::LUMA_709;
+use majestic_core::par;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, popup, slider};
 use majestic_core::sample::Edge;
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px};
@@ -133,21 +134,21 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let mode = p.e("mode");
     match mode {
         1 => {
-            let lum: Vec<f32> = src.data.iter().map(luma).collect();
+            let lum: Vec<f32> = par::map(w * h, |i| luma(&src.data[i]));
             if p.e("window") == 1 {
                 // 5 × 5 as a separable median: 5 along the row, then 5 down the column (a
                 // well-known close approximation, at a fraction of the cost).
                 let rows = separable_median(&src, &lum, true);
-                let rl: Vec<f32> = rows.data.iter().map(luma).collect();
+                let rl: Vec<f32> = par::map(w * h, |i| luma(&rows.data[i]));
                 let both = separable_median(&rows, &rl, false);
-                for (px, m) in frame.pixels.iter_mut().zip(&both.data) {
+                par::each(frame.pixels, |i, px| {
                     for c in 0..4 {
-                        px[c] += (m[c] - px[c]) * mix;
+                        px[c] += (both.data[i][c] - px[c]) * mix;
                     }
-                }
+                });
                 return Ok(());
             }
-            majestic_core::par::rows(frame.pixels, w, |y0, band| {
+            par::rows(frame.pixels, w, |y0, band| {
                 for (i, px) in band.iter_mut().enumerate() {
                     let m = median_at(&src, &lum, i % w, y0 + i / w, 1);
                     for c in 0..4 {
@@ -162,13 +163,13 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             let gain = (fin(p.f("gain"), 400.0).max(0.0) / 100.0) as f32;
             let a = if fine > 0.0 { gaussian_edges(&src, fine, fine, Edge::Repeat) } else { src.clone() };
             let b = gaussian_edges(&src, coarse, coarse, Edge::Repeat);
-            for ((px, qa), qb) in frame.pixels.iter_mut().zip(&a.data).zip(&b.data) {
-                let band = luma(qa) - luma(qb);
+            par::each(frame.pixels, |i, px| {
+                let band = luma(&a.data[i]) - luma(&b.data[i]);
                 let v = (0.5 + band * gain).clamp(0.0, 1.0) * px[3];
                 for q in px.iter_mut().take(3) {
                     *q += (v - *q) * mix;
                 }
-            }
+            });
         }
         _ => {
             let amount = (fin(p.f("amount"), 100.0).max(0.0) / 100.0) as f32;
@@ -178,7 +179,8 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             }
             let thr = (fin(p.f("threshold"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
             let b = gaussian_edges(&src, sigma, sigma, Edge::Repeat);
-            for (px, q) in frame.pixels.iter_mut().zip(&b.data) {
+            par::each(frame.pixels, |i, px| {
+                let q = &b.data[i];
                 let d = luma(px) - luma(q);
                 // Soft threshold: full strength from twice the threshold up.
                 let k = if thr > 0.0 { ((d.abs() - thr) / thr).clamp(0.0, 1.0) } else { 1.0 };
@@ -187,7 +189,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                     let v = px[c] + (sharp - px[c]) * mix;
                     px[c] = if v.is_finite() { v } else { 0.0 };
                 }
-            }
+            });
         }
     }
     Ok(())

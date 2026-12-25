@@ -48,7 +48,7 @@ use majestic_core::params::{
     AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider,
 };
 use majestic_core::sample::{Edge, Padded};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const PARAMS: &[ParamDef] = &[
     slider(
@@ -189,7 +189,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let curve = FalloffCurve::new(falloff);
 
     // The effect reads neighbours while writing, so it reads from a (padded) copy.
-    let src = Padded::new(&Image::from_pixels(w, h, frame.pixels), edge);
+    let src = Padded::of(w, h, frame.pixels, edge);
     let (cx, cy) = (c[0] as f32, c[1] as f32);
     let (vx, vy) = (v[0] as f32, v[1] as f32);
     let (fr, inv_r_max) = (

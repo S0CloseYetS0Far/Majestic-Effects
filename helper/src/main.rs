@@ -41,6 +41,8 @@
 //! Other commands: `--bench [W H]` times every effect at its defaults on a test picture,
 //! `--list` prints the effects, `--version` the version.
 
+mod alloc;
+
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, Lines, Read, Seek, SeekFrom, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -57,6 +59,9 @@ type TimeFn = fn(&mut Frame, &Params, f64, &mut dyn TimeHost) -> Result<(), Erro
 type PadFn = fn(&Params, f64) -> f64;
 
 /// What an effect needs to render.
+#[global_allocator]
+static ALLOC: alloc::Reuse = alloc::Reuse;
+
 #[derive(Clone, Copy)]
 enum Kind {
     /// The current frame only.
@@ -326,6 +331,11 @@ fn main() {
             bench(&served(), w, h);
             0
         }
+        Some("--check") => {
+            let only = args.get(1).map(String::as_str);
+            check(&served(), only);
+            0
+        }
         Some("--list") => {
             for e in served() {
                 let needs = match e.kind {
@@ -437,7 +447,7 @@ fn as_bytes_mut(pixels: &mut [Px]) -> &mut [u8] {
 /// its part of the file, in bands of rows on every core (at 4K an image is 133 MB; a read call
 /// and then a conversion pass took a large share of each frame). Plain file reads if the part
 /// can't be mapped.
-fn read_image(file: &mut File, r: &ImageRef) -> Result<Vec<Px>, String> {
+fn read_image(mut file: &File, r: &ImageRef) -> Result<Vec<Px>, String> {
     let mut pixels = vec![[0.0f32; 4]; r.len()];
     if pixels.is_empty() {
         return Ok(pixels);
@@ -449,7 +459,7 @@ fn read_image(file: &mut File, r: &ImageRef) -> Result<Vec<Px>, String> {
         memmap2::MmapOptions::new()
             .offset(r.offset)
             .len(r.len() * 16)
-            .map(&*file)
+            .map(file)
     };
     match map {
         Ok(map) => {
@@ -472,8 +482,21 @@ fn read_image(file: &mut File, r: &ImageRef) -> Result<Vec<Px>, String> {
     Ok(pixels)
 }
 
+/// Runs `f` on the image's own memory in the exchange file, so the frame is neither copied in nor
+/// out; `None` when that part can't be mapped (the caller then copies).
+fn in_place<T>(file: &File, r: &ImageRef, f: impl FnOnce(&mut [Px]) -> T) -> Option<T> {
+    if r.len() == 0 {
+        return None;
+    }
+    // SAFETY: as in `read_image`: EffectCraft waits for the answer and touches nothing meanwhile.
+    let mut map = unsafe { memmap2::MmapOptions::new().offset(r.offset).len(r.len() * 16).map_mut(file) }.ok()?;
+    // SAFETY: any bit pattern is a valid `[f32; 4]`; `align_to_mut` only yields aligned ones.
+    let (before, pixels, after) = unsafe { map.align_to_mut::<Px>() };
+    (before.is_empty() && after.is_empty()).then(|| f(pixels))
+}
+
 /// The result into its place in the exchange file, through a memory map as in [`read_image`].
-fn write_image(file: &mut File, r: &ImageRef, pixels: &[Px]) -> Result<(), String> {
+fn write_image(mut file: &File, r: &ImageRef, pixels: &[Px]) -> Result<(), String> {
     if pixels.is_empty() {
         return Ok(());
     }
@@ -482,27 +505,12 @@ fn write_image(file: &mut File, r: &ImageRef, pixels: &[Px]) -> Result<(), Strin
         memmap2::MmapOptions::new()
             .offset(r.offset)
             .len(std::mem::size_of_val(pixels))
-            .map_mut(&*file)
+            .map_mut(file)
     };
     match map {
         Ok(mut map) => {
-            let w = r.width.max(1);
             let dst: &mut [u8] = &mut map;
-            // Rows in parallel: each band of the map is written by one thread.
-            let row = w * 16;
-            let bands: Vec<&mut [u8]> = dst.chunks_mut(row * pixels.len().div_ceil(w).div_ceil(majestic_core::par::threads()).max(1)).collect();
-            let per = bands.first().map_or(0, |b| b.len());
-            std::thread::scope(|sc| {
-                for (i, b) in bands.into_iter().enumerate() {
-                    let src = as_bytes(pixels);
-                    sc.spawn(move || {
-                        let start = i * per;
-                        if let Some(from) = src.get(start..start + b.len()) {
-                            b.copy_from_slice(from);
-                        }
-                    });
-                }
-            });
+            majestic_core::par::copy(dst, as_bytes(pixels));
             Ok(())
         }
         Err(_) => file
@@ -772,55 +780,47 @@ impl<'a, R: BufRead, W: Write> Session<'a, R, W> {
             .frames
             .as_mut()
             .ok_or(Failure::Render("render before hello".into()))?;
-        let mut pixels = read_image(file, &grid).map_err(Failure::Render)?;
-
+        // Its own handle, as a time effect uses the session while it works on the frame.
+        let file = file.try_clone().map_err(|e| Failure::Render(format!("the frame exchange file: {e}")))?;
         let mut broken = None;
-        let result = {
-            let mut frame = Frame {
-                width: grid.width,
-                height: grid.height,
-                pixels: &mut pixels,
-                scale: grid.scale,
-            };
+        let mut run = |pixels: &mut [Px]| {
+            let mut frame = Frame { width: grid.width, height: grid.height, pixels, scale: grid.scale };
             let params = Params::with_texts(e.def.params, &flat, &texts);
-            let kind = e.kind;
-            catch_unwind(AssertUnwindSafe(|| match kind {
+            catch_unwind(AssertUnwindSafe(|| match e.kind {
                 Kind::Still(f) => f(&mut frame, &params, time),
                 Kind::Time(f) => {
-                    let mut host = Host {
-                        session: &mut *self,
-                        grid,
-                        depth,
-                        fps,
-                        range,
-                        broken: None,
-                    };
+                    let mut host = Host { session: &mut *self, grid, depth, fps, range, broken: None };
                     let r = f(&mut frame, &params, time, &mut host);
                     broken = host.broken.take();
                     r
                 }
             }))
         };
-        if let Some(e) = broken {
-            return Err(Failure::Connection(e));
-        }
-        match result {
-            Ok(Ok(())) => {}
-            // A message is for the user (EffectCraft shows it on the effect).
-            Ok(Err(Error::Message(m))) => return Err(Failure::Render(m.to_string())),
-            Ok(Err(err)) => return Err(Failure::Render(format!("{}: {err:?}", e.def.name))),
-            Err(_) => {
-                return Err(Failure::Render(format!(
-                    "{} failed (internal error)",
-                    e.def.name
-                )));
+        // On the frame where it is (EffectCraft stacks whatever the effect asks for after it), or
+        // on a copy that is written back.
+        let result = match in_place(&file, &grid, &mut run) {
+            Some(result) => outcome(e, result),
+            None => {
+                let mut pixels = read_image(&file, &grid).map_err(Failure::Render)?;
+                let result = run(&mut pixels);
+                outcome(e, result).and_then(|()| write_image(&file, &grid, &pixels).map_err(Failure::Render))
             }
+        };
+        match broken {
+            Some(e) => Err(Failure::Connection(e)),
+            None => result,
         }
-        let file = self
-            .frames
-            .as_mut()
-            .ok_or(Failure::Render("render before hello".into()))?;
-        write_image(file, &grid, &pixels).map_err(Failure::Render)
+    }
+}
+
+/// What a render's result means for the reply.
+fn outcome(e: &Effect, result: std::thread::Result<Result<(), Error>>) -> Result<(), Failure> {
+    match result {
+        Ok(Ok(())) => Ok(()),
+        // A message is for the user (EffectCraft shows it on the effect).
+        Ok(Err(Error::Message(m))) => Err(Failure::Render(m.to_string())),
+        Ok(Err(err)) => Err(Failure::Render(format!("{}: {err:?}", e.def.name))),
+        Err(_) => Err(Failure::Render(format!("{} failed (internal error)", e.def.name))),
     }
 }
 
@@ -960,6 +960,20 @@ fn test_picture(w: usize, h: usize, shift: f64) -> Vec<Px> {
     px
 }
 
+/// [`test_picture`], drawn once and then copied, so the bench times the effect and not the
+/// drawing of its input.
+fn bench_frame(w: usize, h: usize, shift: f64) -> Vec<Px> {
+    use std::sync::Mutex;
+    static DRAWN: Mutex<Vec<(usize, usize, f64, Vec<Px>)>> = Mutex::new(Vec::new());
+    let mut d = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = d.iter().find(|f| (f.0, f.1, f.2) == (w, h, shift)) {
+        return f.3.clone();
+    }
+    let px = test_picture(w, h, shift);
+    d.push((w, h, shift, px.clone()));
+    px
+}
+
 /// The bench's stand-in for EffectCraft: a source moving 6 px a frame at 30 fps for 10 s.
 struct BenchHost {
     w: usize,
@@ -969,11 +983,11 @@ struct BenchHost {
 
 impl TimeHost for BenchHost {
     fn frame_at(&mut self, t: f64) -> Option<Vec<Px>> {
-        Some(test_picture(self.w, self.h, (t * 30.0).round() * 6.0))
+        Some(bench_frame(self.w, self.h, (t * 30.0).round() * 6.0))
     }
     /// Any layer parameter: the same moving picture, a little behind.
     fn layer_at(&mut self, _: &str, t: f64) -> Option<Vec<Px>> {
-        Some(test_picture(self.w, self.h, (t * 30.0).round() * 6.0 - 40.0))
+        Some(bench_frame(self.w, self.h, (t * 30.0).round() * 6.0 - 40.0))
     }
     fn params_at(&mut self, _: f64) -> Option<Vec<f64>> {
         Some(self.flat.clone())
@@ -983,6 +997,67 @@ impl TimeHost for BenchHost {
     }
     fn frame_range(&self) -> Option<(f64, f64)> {
         Some((0.0, 10.0))
+    }
+}
+
+/// Prints a checksum of every effect's picture at its defaults, at each popup option, with each
+/// checkbox flipped and with all sliders half way: run it before and after a speed-up and
+/// compare the two lists to see that no picture changed. `only` limits it to one effect name.
+fn check(effects: &[Effect], only: Option<&str>) {
+    use majestic_core::params::Kind as P;
+    let (w, h) = (640usize, 360usize);
+    // Coloured, textured and partly transparent, unlike the bench's grey card.
+    let mut picture = test_picture(w, h, 0.0);
+    for (i, p) in picture.iter_mut().enumerate() {
+        let (x, y) = ((i % w) as f32, (i / w) as f32);
+        let a = if y > 300.0 { 0.0 } else if x > 560.0 { 0.5 } else { 1.0 };
+        let t = 0.25 + 0.2 * (x * 0.05).sin() * (y * 0.07).cos();
+        *p = [(p[0] * 0.7 + t) * a, (p[1] * 0.6 + t * 0.5) * a, (p[2] * 0.4 + 0.5 - t) * a, a];
+    }
+    for e in effects.iter().filter(|e| only.is_none_or(|n| n == e.def.name)) {
+        let has = |id: &str| e.def.params.iter().any(|p| p.id == id);
+        let mut base: Vec<(&str, Vec<f64>)> = vec![];
+        if has("progress") {
+            base.push(("progress", vec![45.0]));
+        }
+        for p in e.def.params.iter().filter(|p| matches!(p.kind, P::Layer)) {
+            base.push((p.id, vec![1.0]));
+        }
+        let mut cases: Vec<(String, Vec<(&str, Vec<f64>)>)> = vec![("defaults".into(), vec![])];
+        let mut middle = vec![];
+        for p in e.def.params {
+            match p.kind {
+                P::Popup { options, default } => {
+                    for i in (0..options.len()).filter(|i| *i != default as usize) {
+                        cases.push((format!("{}={i}", p.id), vec![(p.id, vec![i as f64])]));
+                    }
+                }
+                P::Checkbox { default } => {
+                    let v = if default { 0.0 } else { 1.0 };
+                    cases.push((format!("{}={v}", p.id), vec![(p.id, vec![v])]));
+                }
+                P::Slider { slider_min, slider_max, decimals, .. } if p.id != "progress" => {
+                    let k = 10f64.powi(i32::from(decimals));
+                    middle.push((p.id, vec![((slider_min + slider_max) / 2.0 * k).round() / k]));
+                }
+                _ => {}
+            }
+        }
+        cases.push(("middle".into(), middle));
+        for (name, extra) in cases {
+            let all: Vec<(&str, &[f64])> = base.iter().chain(&extra).map(|(k, v)| (*k, v.as_slice())).collect();
+            let flat = with(e.def.params, [w as f64, h as f64], &all);
+            let mut px = picture.clone();
+            let mut frame = Frame { width: w, height: h, pixels: &mut px, scale: 1.0 };
+            let params = Params::new(e.def.params, &flat);
+            let ok = match e.kind {
+                Kind::Still(f) => f(&mut frame, &params, 0.5),
+                Kind::Time(f) => f(&mut frame, &params, 0.55, &mut BenchHost { w, h, flat: flat.clone() }),
+            }
+            .is_ok();
+            let sum = px.iter().flatten().fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ u64::from(v.to_bits())).wrapping_mul(0x100_0000_01b3));
+            println!("{} {name} {sum:016x}{}", e.def.name, if ok { "" } else { " error" });
+        }
     }
 }
 

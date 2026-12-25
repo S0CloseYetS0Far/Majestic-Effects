@@ -1,4 +1,5 @@
 use super::*;
+use majestic_core::Image;
 use majestic_core::params::{flat_len, manifest_json, validate, with};
 use majestic_core::testing::{check_golden, summary, test_card};
 

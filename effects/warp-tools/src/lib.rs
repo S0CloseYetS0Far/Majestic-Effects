@@ -35,7 +35,7 @@
 
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider};
 use majestic_core::sample::{Edge, Padded};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const MODES: &[&str] = &["Corner Pin", "Perspective", "Transform", "Repeat", "Stretch Edges", "Infinite Zoom", "Parallax Strips"];
 
@@ -161,7 +161,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         _ => None,
     };
     let edge = if mode >= 3 { Edge::Repeat } else { Edge::Transparent };
-    let src = Padded::new(&Image::from_pixels(w, h, frame.pixels), edge);
+    let src = Padded::of(w, h, frame.pixels, edge);
     let pos = p.point("position", size);
     let scale = (fin(p.f("scale"), 50.0).clamp(1.0, 1000.0) / 100.0) as f32;
     let (sn, cs) = fin(p.f("rotation"), 0.0).to_radians().sin_cos();

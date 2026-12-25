@@ -34,7 +34,7 @@
 use majestic_core::fast::{atan2_turns, sin_turns};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider};
 use majestic_core::sample::{Edge, Padded};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const MODES: &[&str] = &["Radial", "Triangles", "Squares", "Diamonds", "Octagons", "Polar Wrap"];
 
@@ -154,7 +154,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     // Radial works in pixels (cell = 1 px), the tilings in cells.
     let unit = if mode == 0 { 1.0 } else { size };
     let edge = if p.e("edges") == 1 { Edge::Repeat } else { Edge::Transparent };
-    let src = Padded::new(&Image::from_pixels(w, h, frame.pixels), edge);
+    let src = Padded::of(w, h, frame.pixels, edge);
     if mode == 5 {
         let (wf, hf) = (w as f32, h as f32);
         let seg = 1.0 / segments;

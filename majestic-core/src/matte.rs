@@ -8,7 +8,7 @@
 //! in and out by up to *noise* pixels.
 
 use crate::noise::Gradient;
-use crate::{Image, Px, blur, fill};
+use crate::{Image, Px, blur, fill, par};
 
 /// What to do to a matte. Distances in buffer pixels.
 #[derive(Clone, Copy, Debug, Default)]
@@ -46,7 +46,7 @@ pub fn refine(img: &Image, r: &Refine) -> (Vec<f32>, Option<Image>) {
     let (grow, soft, noise) = (ok(r.grow), ok(r.softness).max(0.0), ok(r.noise).max(0.0));
     let mut blurred = None;
     let mut m: Vec<f32> = if grow.abs() < 0.01 && soft <= 0.01 && noise <= 0.01 {
-        img.data.iter().map(|p| p[3]).collect()
+        par::map(w * h, |i| img.data[i][3])
     } else {
         let sigma = (grow.abs() * 0.5).max(soft * 0.5).max(noise * 0.5).max(0.7);
         let mut b = img.clone();
@@ -64,28 +64,17 @@ pub fn refine(img: &Image, r: &Refine) -> (Vec<f32>, Option<Image>) {
                 [n.clamp(-1.0, 1.0), 0.0, 0.0, 0.0]
             })
         });
-        let out = b
-            .data
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
+        let out = par::map(w * h, |i| {
                 let n = field.as_ref().and_then(|f| f.get(i)).map_or(0.0, |f| f[0] * noise * slope);
-                crate::fast::clamp(0.5 + (p[3] - thr + n) * inv, 0.0, 1.0)
-            })
-            .collect();
+                crate::fast::clamp(0.5 + (b.data[i][3] - thr + n) * inv, 0.0, 1.0)
+            });
         blurred = Some(b);
         out
     };
     let post = ok(r.post_blur);
     if post > 0.05 {
-        let mut t = Image::new(w, h);
-        for (o, v) in t.data.iter_mut().zip(&m) {
-            o[3] = *v;
-        }
-        blur::gaussian(&mut t, f64::from(post), f64::from(post));
-        for (v, o) in m.iter_mut().zip(&t.data) {
-            *v = o[3].clamp(0.0, 1.0);
-        }
+        blur::gaussian1(&mut m, w, h, f64::from(post), f64::from(post));
+        par::each(&mut m, |_, v| *v = v.clamp(0.0, 1.0));
     }
     (m, blurred)
 }

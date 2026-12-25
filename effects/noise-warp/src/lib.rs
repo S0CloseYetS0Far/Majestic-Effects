@@ -55,7 +55,7 @@ use majestic_core::params::{
     AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider,
 };
 use majestic_core::sample::{Edge, Padded};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const PARAMS: &[ParamDef] = &[
     popup("style", "Warp Style", &["Turbulent", "Swirling", "Double Bubble"], 0),
@@ -247,16 +247,14 @@ pub fn displacement_with(
             let psi = noise(&n1);
             let slope = (field.size / (2.0 * gf)) as f32 * amp;
             let q = |i: usize, j: usize| psi.get(j * pw + i).copied().unwrap_or(0.0);
-            (0..gw * gh)
-                .map(|k| {
-                    let (i, j) = (k % gw + 1, k / gw + 1);
-                    let (dx, dy) = (q(i + 1, j) - q(i - 1, j), q(i, j + 1) - q(i, j - 1));
-                    [dy * slope, -dx * slope]
-                })
-                .collect()
+            majestic_core::par::map(gw * gh, |k| {
+                let (i, j) = (k % gw + 1, k / gw + 1);
+                let (dx, dy) = (q(i + 1, j) - q(i - 1, j), q(i, j + 1) - q(i, j - 1));
+                [dy * slope, -dx * slope]
+            })
         } else {
             let (u, v) = (noise(&n1), noise(&n2));
-            u.iter().zip(&v).map(|(a, b)| [a * amp, b * amp]).collect()
+            majestic_core::par::map(u.len(), |i| [u[i] * amp, v[i] * amp])
         };
         add_upsampled(&mut d, w, h, &grid, gw, g);
     }
@@ -354,10 +352,11 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let fb = Field { offset: [f.offset[0] - drift, f.offset[1] + f.size * 0.37], ..f };
         let da = displacement(&fa, w, h, seed);
         let db = displacement(&fb, w, h, seed.wrapping_add(0x9e37));
-        for ((o, x), y) in d.iter_mut().zip(&da).zip(&db) {
+        majestic_core::par::each(&mut d, |i, o| {
+            let (x, y) = (da[i], db[i]);
             let (ka, kb) = (bal * 2.0_f32.sqrt(), (1.0 - bal) * 2.0_f32.sqrt());
             *o = [x[0] * ka + y[0] * kb, x[1] * ka + y[1] * kb];
-        }
+        });
     }
     let chroma = (p.f("chroma") / 100.0).clamp(0.0, 1.0) as f32;
     let chroma = if chroma.is_finite() { chroma } else { 0.0 };
@@ -366,7 +365,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     } else {
         Edge::Transparent
     };
-    let src = Padded::new(&Image::from_pixels(w, h, frame.pixels), edge);
+    let src = Padded::of(w, h, frame.pixels, edge);
     let a = amount as f32;
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (y, row) in band

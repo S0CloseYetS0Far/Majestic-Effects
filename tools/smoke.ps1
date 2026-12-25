@@ -164,6 +164,9 @@ $file = Join-Path $out 'smoke_steps.json'
 Set-Content -Path $file -Value ("[`n" + ($steps -join "`n") + "`n]") -Encoding utf8
 $watch = [Diagnostics.Stopwatch]::StartNew()
 $retimeDir = Join-Path $env:TEMP ('majestic-smoke-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+# Clean settings, so that an installed Majestic VFX does not answer instead of this build.
+$oldConfig = $env:EFFECTCRAFT_CONFIG_DIR
+$env:EFFECTCRAFT_CONFIG_DIR = "$retimeDir-settings"
 if ($Helper) {
     $env:EFFECTCRAFT_HELPER_PATH = $helperExe
 } else {
@@ -174,6 +177,8 @@ if ($Helper) {
 try {
     $result = & $Cli run --empty --commands $file --json | Out-String
 } finally {
+    $env:EFFECTCRAFT_CONFIG_DIR = $oldConfig
+    Remove-Item "$retimeDir-settings" -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item Env:EFFECTCRAFT_HELPER_PATH -ErrorAction SilentlyContinue
     if (Test-Path $retimeDir) { Remove-Item $retimeDir -Recurse -Force -ErrorAction SilentlyContinue }
 }

@@ -136,9 +136,11 @@ pub fn glow(
 }
 
 fn add_scaled(sum: &mut Image, layer: &Image, wt: f32) {
-    for (o, c) in sum.data.iter_mut().zip(&layer.data) {
-        for ch in 0..4 {
-            o[ch] += c[ch] * wt;
+    crate::par::rows(&mut sum.data, 1, |i, band| {
+        for (o, c) in band.iter_mut().zip(&layer.data[i..]) {
+            for ch in 0..4 {
+                o[ch] += c[ch] * wt;
+            }
         }
-    }
+    });
 }

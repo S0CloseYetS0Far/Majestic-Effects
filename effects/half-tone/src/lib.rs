@@ -34,7 +34,7 @@ use majestic_core::color::luma;
 use majestic_core::fast::sin_turns;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, color, point, popup, slider};
 use majestic_core::sample::{Edge, Padded};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px};
+use majestic_core::{Error, Frame, MAX_PIXELS, Px};
 
 pub const PATTERNS: &[&str] = &["Dots", "Lines", "Rings"];
 pub const INKS: &[&str] = &["One Ink", "CMY", "Picture Colors"];
@@ -158,7 +158,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     } else {
         [Screen::new(size, turns, pattern, center, soft); 3]
     };
-    let src = Padded::new(&Image::from_pixels(w, h, frame.pixels), Edge::Repeat);
+    let src = Padded::of(w, h, frame.pixels, Edge::Repeat);
     majestic_core::par::rows(frame.pixels, w, |y0, band| {
         for (i, px) in band.iter_mut().enumerate() {
             let pt = [(i % w) as f32 + 0.5, (y0 + i / w) as f32 + 0.5];

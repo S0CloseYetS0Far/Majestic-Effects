@@ -101,7 +101,7 @@ It also comes with **52 animation presets** (burns, dissolves, irises, tile brea
 glows, film looks, glitches, slow motion, backgrounds), **10 M_Looks looks**, **M_EaseGraph**, a dockable curve editor
 for keyframe easing (drag the curve, apply it to keys, keep the curves you like; see
 [below](#m_easegraph-the-curve-editor)), and an optional **Fast mode**: all the effects as one
-native program that renders 8× faster or more.
+native program that renders about 20× faster.
 
 Every parameter is an ordinary EffectCraft property, so it can be keyframed, linked with
 expressions and saved in `.ecproj` projects. Points are in layer pixels, sizes follow the
@@ -113,9 +113,9 @@ walk through its maths.
 
 ## Install
 
-**One step:** close EffectCraft, double-click **`Install Majestic VFX.cmd`**, press **1** and Enter.
+**One step:** close EffectCraft, double-click **`Install Majestic VFX.cmd`** and press Enter (Fast).
 Or start EffectCraft with **`Start EffectCraft with Majestic VFX.cmd`**: it updates Majestic VFX first (in
-the mode already installed, no questions) and then opens EffectCraft, so Majestic VFX is always the
+the mode already installed; from Standard it offers Fast) and then opens EffectCraft, so Majestic VFX is always the
 latest build. Use the copy at the top of the repository: the `dist\MajesticVFX-x.y.z-Windows`
 folders hold older versions, and their installers would put an older Majestic VFX back.
 Then start EffectCraft. All 78 effects are in **Effects & Presets ▸ Majestic VFX**, the presets
@@ -131,7 +131,7 @@ it) or straight from this repository after `.\build.ps1`. It offers two modes:
 |---|---|---|
 | What | 64 WebAssembly plug-ins (`M_*.wasm`), plus a helper (`effectcraft-helper-majestic-time.exe`) for M_FlowMotionBlur, M_FlowRetime, M_GlitchJitter, M_TimeTools, M_Deflicker, M_Feedback, M_EditTools, M_LayerMix, M_LutStack, M_MoCurves, M_CleanPlate, M_DepthFX, M_TrackedWhip and M_Looks | one native helper with all 78 effects, `effectcraft-helper-majestic.exe` |
 | Goes to | `%APPDATA%\EffectCraft\Plug-ins` and `helpers` | `%APPDATA%\EffectCraft\helpers` |
-| Speed (1080p, the 15 still-frame effects) | about 20 s | about 0.5 s, using every core |
+| Speed (one 1080p frame of each of the 64 effects that run in both, inside EffectCraft) | about 72 s | about 3.6 s, using every core |
 | Starts | by itself, every time EffectCraft opens | by itself, every time EffectCraft opens |
 | Runs | inside EffectCraft's sandbox (the time helper as a normal program) | as a normal program |
 
@@ -139,7 +139,7 @@ Both register the same effects (same ids and parameters), so a project made with
 the other, and the installer removes the other kind when you switch. Both modes copy the 52
 presets and the 10 looks to `Documents\EffectCraft\Presets` and the M_EaseGraph panel to `%APPDATA%\EffectCraft\Scripts\ScriptUI
 Panels\Majestic VFX` (the Window menu) and `%APPDATA%\EffectCraft\Scripts\Majestic VFX` (File ▸ Scripts). **Fast** is the recommended choice: the still-frame
-effects get about 40× faster. **Standard** keeps everything inside EffectCraft's sandbox, at
+effects get about 20× faster inside EffectCraft (heavy ones 20–65×; light ones less, as EffectCraft needs about 40 ms to hand a frame over). **Standard** keeps everything inside EffectCraft's sandbox, at
 the sandbox's speed.
 
 **Fourteen effects run in a helper in either mode.** M_FlowMotionBlur, M_FlowRetime,
@@ -1262,24 +1262,24 @@ dialogs); copy curves through the Bezier field instead.
 
   | Effect | Standard | Fast (12 threads) | Notes (Standard) |
   |---|---|---|---|
-  | M_BloomGlow | 2 s | 35 ms | 5–6 s with a radius under about 50 px and 5–6 Blur Layers |
-  | M_LightRays | 3 s | 47 ms | |
-  | M_NeonEdges | 2.5 s | 53 ms | |
-  | M_CameraFlare | 1 s | 8 ms | 1.5 s with 16 rays and 16 ghosts |
-  | M_SpeedBlur | 1.5 s | 91 ms | Directional, at any length or angle. Zoom and Spin about 3.5 s. |
-  | M_NoiseWarp | 2 s | 47 ms | |
-  | M_ChromaSplit | 2 s | 38 ms | |
-  | M_EmulsionGrain | 1.5 s | 28 ms | 3 s with large grain |
-  | M_LensVignette | 0.3 s | 4 ms | |
-  | M_ColorRamp | 0.5 s | 6 ms | |
-  | M_PatternMaker | 1.3 s | 15 ms | Cells 2 s, Cracks 2.5 s, up to 5.5 s with 8 octaves at full Roughness |
-  | M_ShapeReveal | 0.5 s | 5 ms | |
-  | M_NoiseReveal | 1.2 s | 19 ms | 3 s with 8 octaves of Detail |
-  | M_TileScatter | 0.4 s | 26 ms | 0.8 s with a few large tiles all moving |
-  | M_BlowoutFade | 1.2 s | 35 ms | Defocus 0.8 s; Flash + Defocus with a wide glow and blur 1.8 s |
-  | M_GlitchJitter | 1 s | 40 ms | Up to 5 s in a slot where every operator fires with a large blur |
-  | M_FlowMotionBlur | (helper) | 290 ms | Optical flow both ways is most of it. 1.1 s at 4K, 4.3 s at 8K |
-  | M_FlowRetime | (helper) | 200 ms | An in-between frame by Motion Flow; whole frames and Frame Blend take a few ms |
+  | M_BloomGlow | 2 s | 14 ms | 5–6 s with a radius under about 50 px and 5–6 Blur Layers |
+  | M_LightRays | 3 s | 25 ms | |
+  | M_NeonEdges | 2.5 s | 22 ms | |
+  | M_CameraFlare | 1 s | 5 ms | 1.5 s with 16 rays and 16 ghosts |
+  | M_SpeedBlur | 1.5 s | 25 ms | Directional, at any length or angle. Zoom and Spin about 3.5 s. |
+  | M_NoiseWarp | 2 s | 21 ms | |
+  | M_ChromaSplit | 2 s | 17 ms | |
+  | M_EmulsionGrain | 1.5 s | 19 ms | 3 s with large grain |
+  | M_LensVignette | 0.3 s | 2 ms | |
+  | M_ColorRamp | 0.5 s | 3 ms | |
+  | M_PatternMaker | 1.3 s | 10 ms | Cells 2 s, Cracks 2.5 s, up to 5.5 s with 8 octaves at full Roughness |
+  | M_ShapeReveal | 0.5 s | 3 ms | |
+  | M_NoiseReveal | 1.2 s | 12 ms | 3 s with 8 octaves of Detail |
+  | M_TileScatter | 0.4 s | 7 ms | 0.8 s with a few large tiles all moving |
+  | M_BlowoutFade | 1.2 s | 13 ms | Defocus 0.8 s; Flash + Defocus with a wide glow and blur 1.8 s |
+  | M_GlitchJitter | 1 s | 63 ms | Up to 5 s in a slot where every operator fires with a large blur |
+  | M_FlowMotionBlur | (helper) | 36 ms | Optical flow both ways is most of it. |
+  | M_FlowRetime | (helper) | 42 ms | An in-between frame by Motion Flow; whole frames and Frame Blend take a few ms |
 
   The transitions take no time at all at exactly 0 % and 100 %.
 
@@ -1443,6 +1443,11 @@ The package holds the plug-ins, the helper, the presets, the M_EaseGraph panel
 * `tools/bench` runs a plug-in in the same interpreter EffectCraft uses (wasmi, with fuel
   metering) and reports instructions per pixel and time:
   `cargo run --release --manifest-path tools/bench/Cargo.toml -- target/wasm32-unknown-unknown/release/majestic_camera_flare.wasm 1920 1080 rays=16`.
+* `tools/bench_effectcraft.py standard|fast` times the effects inside EffectCraft itself
+  (`MAJESTIC_HELPER` picks another helper program to time). `effectcraft-helper-majestic.exe
+  --check` prints a checksum of every effect at its defaults and at each option: save the list
+  before a speed-up and compare it after, to see that no picture changed. Optical flow
+  (M_FlowMotionBlur, M_FlowRetime, one M_TimeTools mode) varies slightly with the split.
 
 ## Licence
 

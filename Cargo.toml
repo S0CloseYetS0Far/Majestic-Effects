@@ -13,7 +13,7 @@ members = ["majestic-core", "effects/*"]
 exclude = ["tools/bench"]
 
 [workspace.package]
-version = "1.20.2"
+version = "1.21.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false

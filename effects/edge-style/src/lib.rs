@@ -37,9 +37,10 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use majestic_core::color::luma;
+use majestic_core::par;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, popup, slider};
 use majestic_core::sample::{Edge, Padded};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS};
+use majestic_core::{Error, Frame, MAX_PIXELS};
 
 pub const MODES: &[&str] = &["Edges", "Colored Edges", "Emboss", "Emboss Color", "Sketch", "Edges in Direction", "Double Edges", "Emboss Glass", "Emboss Distort", "Pencil Strokes", "Emboss Shiny"];
 
@@ -92,7 +93,7 @@ pub fn sobel_all(l: &[f32], w: usize, h: usize) -> Vec<[f32; 2]> {
     if w == 0 || h == 0 {
         return out;
     }
-    majestic_core::par::rows(&mut out, w, |y0, band| {
+    par::rows(&mut out, w, |y0, band| {
         for (r, row) in band.chunks_exact_mut(w).enumerate() {
             let y = y0 + r;
             let (ya, yb) = (y.saturating_sub(1), (y + 1).min(h - 1));
@@ -131,14 +132,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let mode = p.e("mode").min(MODES.len() - 1);
     let ec = p.color("edgeColor");
     // Brightness, softened (one channel: the single-channel blur).
-    let mut l: Vec<f32> = frame.pixels.iter().map(|px| luma(straight(*px))).collect();
+    let mut l: Vec<f32> = par::map(w * h, |i| luma(straight(frame.pixels[i])));
     if width > 0.05 {
         majestic_core::blur::gaussian1(&mut l, w, h, width, width);
     }
     // Double Edges: the edges of the edge image, so every edge becomes two parallel lines.
     let grads = sobel_all(&l, w, h);
     let grads = if mode == 6 {
-        let edges1: Vec<f32> = grads.iter().map(|g| (g[0] * g[0] + g[1] * g[1]).sqrt()).collect();
+        let edges1: Vec<f32> = par::map(w * h, |i| (grads[i][0] * grads[i][0] + grads[i][1] * grads[i][1]).sqrt());
         sobel_all(&edges1, w, h)
     } else {
         grads
@@ -149,20 +150,20 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         // Directions and strokes at half size on large frames, then scaled up (pencil lines
         // about two pixels wide at 1080p).
         let half = w >= 512 && h >= 288;
-        let l1: Vec<[f32; 1]> = l.iter().map(|v| [*v]).collect();
+        let l1: Vec<[f32; 1]> = par::map(w * h, |i| [l[i]]);
         let (lb, bw, bh) = if half { majestic_core::stylize::halve(&l1, w, h) } else { (l1, w, h) };
         let k = if half { 0.5 } else { 1.0 };
-        let lflat: Vec<f32> = lb.iter().map(|v| v[0]).collect();
+        let lflat: Vec<f32> = par::map(lb.len(), |i| lb[i][0]);
         let dir = majestic_core::stylize::orientation(&lflat, bw, bh, 2);
         let len = (fin(p.f("strokeLength"), 8.0).clamp(1.0, 100.0) * s * k) as f32;
         let n = ((len / 1.5) as usize).clamp(2, 6);
         let frame_no = if p.b("jitter") { (fin(time, 0.0) * 24.0).floor() as i64 as u32 } else { 0 };
-        let noise: Vec<[f32; 1]> = (0..bw * bh).map(|i| [majestic_core::noise::unit(majestic_core::noise::hash2((i % bw) as u32, (i / bw) as u32, 0x5e7c ^ frame_no))]).collect();
+        let noise: Vec<[f32; 1]> = par::map(bw * bh, |i| [majestic_core::noise::unit(majestic_core::noise::hash2((i % bw) as u32, (i / bw) as u32, 0x5e7c ^ frame_no))]);
         let small = majestic_core::stylize::smear(&noise, bw, bh, &dir, len, n);
         let lines = if half { majestic_core::stylize::double(&small, bw, bh, w, h) } else { small };
         let density = (fin(p.f("density"), 50.0).clamp(0.0, 100.0) / 100.0) as f32;
         let paper = p.color("paper");
-        for (i, px) in frame.pixels.iter_mut().enumerate() {
+        par::each(frame.pixels, |i, px| {
             let g = grads[i];
             let mag = ((g[0] * g[0] + g[1] * g[1]).sqrt() * strength * 3.0).min(1.0);
             let dark = (1.0 - l[i]).clamp(0.0, 1.0);
@@ -175,7 +176,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             for k in 0..3 {
                 px[k] = (before[k] + (out[k] - before[k]) * mix) * al;
             }
-        }
+        });
         return Ok(());
     }
     let shine = (fin(p.f("shininess"), 24.0).clamp(1.0, 200.0)) as f32;
@@ -189,9 +190,9 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         v.map(|c| c / n)
     };
     // Glass and Distort read the picture shifted by the slope.
-    let src = (mode >= 7).then(|| Padded::new(&Image::from_pixels(w, h, frame.pixels), Edge::Repeat));
+    let src = (mode >= 7).then(|| Padded::of(w, h, frame.pixels, Edge::Repeat));
     let shift = strength * 12.0 * s as f32;
-    majestic_core::par::rows(frame.pixels, w, |y0, band| {
+    par::rows(frame.pixels, w, |y0, band| {
         for (i, px) in band.iter_mut().enumerate() {
             let (x, y) = (i % w, y0 + i / w);
             let g = grads[y * w + x];
