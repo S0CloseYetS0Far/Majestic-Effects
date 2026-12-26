@@ -200,7 +200,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             for b in &bl {
                 let (dx, dy) = (x - b.c[0], y - b.c[1]);
                 let (a, c) = ((dx * b.cos + dy * b.sin) / b.r[0], (-dx * b.sin + dy * b.cos) / b.r[1]);
-                let k = (-(a * a + c * c) / 2.0).exp();
+                let k = fast::exp(-(a * a + c * c) / 2.0);
                 for (a, l) in acc.iter_mut().zip(&b.light) {
                     *a += l * k;
                 }
@@ -222,7 +222,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             if power != 1.0 {
                 d2 = d2.powf(power);
             }
-            let k = (-d2 / 2.0).exp();
+            let k = fast::exp(-d2 / 2.0);
             match &ramp {
                 None => {
                     for (a, l) in acc.iter_mut().zip(&b.light) {

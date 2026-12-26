@@ -42,6 +42,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::color::{Brightness, soft_threshold};
 use majestic_core::glow::{Plan, WIDTHS, layer_sigmas};
 use majestic_core::fast;
@@ -186,8 +187,8 @@ impl Rings {
         let turn = p.f("ringPhase") + time * p.f("ringSpeed");
         (count > 0.0).then(|| Rings {
             count,
-            turn: turn.rem_euclid(1.0) as f32,
-            phase: ["phaseRed", "phaseGreen", "phaseBlue"].map(|id| p.f(id).rem_euclid(1.0) as f32),
+            turn: turn.fraction() as f32,
+            phase: ["phaseRed", "phaseGreen", "phaseBlue"].map(|id| p.f(id).fraction() as f32),
             freq: ["ringFreqRed", "ringFreqGreen", "ringFreqBlue"].map(|id| (p.f(id) / 100.0) as f32),
             twist: p.f("ringTwist") as f32,
             per_top: 1.0 / top,

@@ -108,29 +108,26 @@ pub fn box_mean_xy<const N: usize>(v: &[[f32; N]], w: usize, h: usize, rx: usize
 /// value at each end of a window counts `part` as much as the others.
 fn box_mean_into<const N: usize>(mut v: Vec<[f32; N]>, w: usize, h: usize, [rx, ry]: [usize; 2], part: [f64; 2]) -> Vec<[f32; N]> {
     let n = (2 * rx + 1) as f64 + 2.0 * part[0];
-    let at = |src: &[[f32; N]], x: isize, y: isize| -> [f32; N] {
-        let (x, y) = (x.clamp(0, w as isize - 1) as usize, y.clamp(0, h as isize - 1) as usize);
-        src.get(y * w + x).copied().unwrap_or([0.0; N])
-    };
-    let ri = rx as isize;
     let mut rows = vec![[0.0f32; N]; w * h];
     par::rows(&mut rows, w, |y0, band| {
-        for (dy, row) in band.chunks_exact_mut(w).enumerate() {
-            let y = (y0 + dy) as isize;
+        // The row with its ends repeated as far as a window reaches.
+        let m = rx + 1;
+        let mut wide = vec![[0.0f32; N]; w + 2 * m];
+        for (row, own) in band.chunks_exact_mut(w).zip(v[y0 * w..].chunks_exact(w)) {
+            wide[..m].fill(own[0]);
+            wide[m..m + w].copy_from_slice(own);
+            wide[m + w..].fill(own[w - 1]);
             let mut acc = [0.0f64; N];
-            for x in -ri..=ri {
-                let q = at(&v, x, y);
+            for q in &wide[1..2 * m] {
                 for c in 0..N {
                     acc[c] += f64::from(q[c]);
                 }
             }
-            for (x, o) in row.iter_mut().enumerate() {
-                let x = x as isize;
-                let (add, sub) = (at(&v, x + ri + 1, y), at(&v, x - ri, y));
+            for ((o, ends), add) in row.iter_mut().zip(wide.windows(2)).zip(&wide[2 * m..]) {
+                let (end, sub) = (&ends[0], &ends[1]);
                 if part[0] == 0.0 {
                     *o = acc.map(|a| (a / n) as f32);
                 } else {
-                    let end = at(&v, x - ri - 1, y);
                     for c in 0..N {
                         o[c] = ((acc[c] + part[0] * f64::from(end[c] + add[c])) / n) as f32;
                     }
@@ -215,17 +212,22 @@ pub fn guided_xy(c: &[[f32; 3]], w: usize, h: usize, r: [usize; 2], eps: f32) ->
     let part = if coarse { r.map(|r| if r % 2 == 0 { 0.75 } else { 0.25 }) } else { [0.0; 2] };
     let r = if coarse { r.map(|r| (r - 1) / 2) } else { r };
     let stats: Vec<[f32; 8]> = if coarse {
-        par::map(gw * gh, |j| {
-            let (x, y) = (j % gw * 2, j / gw * 2);
-            let mut sum = [0.0f32; 8];
-            for (x, y) in [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)] {
-                let s = stat(&c[y.min(h - 1) * w + x.min(w - 1)]);
-                for (o, v) in sum.iter_mut().zip(s) {
-                    *o += v * 0.25;
+        let mut stats = vec![[0.0f32; 8]; gw * gh];
+        par::rows(&mut stats, gw, |y0, band| {
+            for (i, row) in band.chunks_exact_mut(gw).enumerate() {
+                let y = 2 * (y0 + i);
+                for y in [y, (y + 1).min(h - 1)] {
+                    for (sum, two) in row.iter_mut().zip(c[y * w..][..w].chunks(2)) {
+                        // The last pixel of an odd row counts twice.
+                        let (s, t) = (stat(&two[0]), stat(two.get(1).unwrap_or(&two[0])));
+                        for k in 0..8 {
+                            sum[k] += (s[k] + t[k]) * 0.25;
+                        }
+                    }
                 }
             }
-            sum
-        })
+        });
+        stats
     } else {
         par::map(c.len(), |j| stat(&c[j]))
     };
@@ -252,17 +254,32 @@ pub fn guided_xy(c: &[[f32; 3]], w: usize, h: usize, r: [usize; 2], eps: f32) ->
         return par::map(c.len().min(mab.len()), |j| line(&c[j], &mab[j]));
     }
     // Between the grid's cells: a pixel lies a quarter cell from its own cell's middle.
-    par::map(c.len(), |j| {
-        let (x, y) = (j % w, j / w);
-        let near = |v: usize, n: usize| (v / 2, if v % 2 == 1 { (v / 2 + 1).min(n - 1) } else { (v / 2).saturating_sub(1) });
-        let ((x0, x1), (y0, y1)) = (near(x, gw), near(y, gh));
-        let (a, b, d, e) = (&mab[y0 * gw + x0], &mab[y0 * gw + x1], &mab[y1 * gw + x0], &mab[y1 * gw + x1]);
-        let mut q = [0.0f32; 6];
-        for k in 0..6 {
-            q[k] = a[k] * 0.5625 + (b[k] + d[k]) * 0.1875 + e[k] * 0.0625;
+    let mut out = vec![[0.0f32; 3]; c.len()];
+    par::rows(&mut out, w, |y0, band| {
+        // The grid's two nearest rows mixed, its ends repeated.
+        let mut mixed = vec![[0.0f32; 6]; gw + 2];
+        for (i, row) in band.chunks_exact_mut(w).enumerate() {
+            let y = y0 + i;
+            let (own, next) = (y / 2, if y % 2 == 1 { (y / 2 + 1).min(gh - 1) } else { (y / 2).saturating_sub(1) });
+            for ((o, a), b) in mixed[1..].iter_mut().zip(&mab[own * gw..][..gw]).zip(&mab[next * gw..][..gw]) {
+                for k in 0..6 {
+                    o[k] = a[k] * 0.75 + b[k] * 0.25;
+                }
+            }
+            mixed[0] = mixed[1];
+            mixed[gw + 1] = mixed[gw];
+            for ((two, near), c) in row.chunks_mut(2).zip(mixed.windows(3)).zip(c[y * w..].chunks(2)) {
+                for ((o, c), side) in two.iter_mut().zip(c).zip([&near[0], &near[2]]) {
+                    let i = lum(c);
+                    for k in 0..3 {
+                        let (slope, at) = (near[1][k] * 0.75 + side[k] * 0.25, near[1][3 + k] * 0.75 + side[3 + k] * 0.25);
+                        o[k] = slope * i + at;
+                    }
+                }
+            }
         }
-        line(&c[j], &q)
-    })
+    });
+    out
 }
 
 /// Window radius from which [`guided_xy`] averages on the half-size grid.

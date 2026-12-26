@@ -200,17 +200,24 @@ pub fn grain(w: usize, h: usize, size: f64, seed: u32) -> Image {
     let step = 1.0 / f as f32;
     let mut out = Image::new(w, h);
     majestic_core::par::rows(&mut out.data, w, |y0, band| {
-        for (i, o) in band.iter_mut().enumerate() {
-            let u = ((i % w) as f32 + 0.5) * step + 0.5;
-            let v = ((y0 + i / w) as f32 + 0.5) * step + 0.5;
-            let (ix, iy) = (u as usize, v as usize);
-            let (tx, ty) = (u - ix as f32, v - iy as f32);
-            let at = |x: usize, y: usize| small.data.get(y * small.width + x).copied().unwrap_or([0.0; 4]);
-            let (a, b, c, d) = (at(ix, iy), at(ix + 1, iy), at(ix, iy + 1), at(ix + 1, iy + 1));
-            *o = [0, 1, 2, 3].map(|k| {
-                let top = a[k] + (b[k] - a[k]) * tx;
-                (top + (c[k] + (d[k] - c[k]) * tx - top) * ty) * gain
-            });
+        // The two small rows around, mixed; then along them.
+        let mut line = vec![[0.0f32; 4]; small.width];
+        for (i, row) in band.chunks_exact_mut(w).enumerate() {
+            let v = ((y0 + i) as f32 + 0.5) * step + 0.5;
+            let iy = v as usize;
+            let ty = v - iy as f32;
+            let (above, below) = small.data[iy * small.width..].split_at(small.width);
+            for ((o, a), b) in line.iter_mut().zip(above).zip(below) {
+                *o = [0, 1, 2, 3].map(|k| (a[k] + (b[k] - a[k]) * ty) * gain);
+            }
+            for (x, o) in row.iter_mut().enumerate() {
+                let u = (x as f32 + 0.5) * step + 0.5;
+                let ix = u as usize;
+                let tx = u - ix as f32;
+                if let Some([a, b]) = line.get(ix..ix + 2) {
+                    *o = [0, 1, 2, 3].map(|k| a[k] + (b[k] - a[k]) * tx);
+                }
+            }
         }
     });
     out

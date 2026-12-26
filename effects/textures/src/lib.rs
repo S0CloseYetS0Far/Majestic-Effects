@@ -42,6 +42,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::layers;
 
 use majestic_core::fast::{atan2_turns, sin_turns};
@@ -215,14 +216,14 @@ pub fn value_raw(k: usize, u: f32, v: f32, z: f32, oct: f32, g: &Gradient, seed:
             1.0 - edge_at(0.27 * look.thick, 0.05 * look.soft, f1)
         }
         4 => {
-            let (fx, fy) = (u.rem_euclid(1.0), v.rem_euclid(1.0));
+            let (fx, fy) = (u.fraction(), v.fraction());
             let edge = fx.min(1.0 - fx).min(fy).min(1.0 - fy);
             let shade = 0.25 + 0.75 * unit(hash2(u.floor() as i32 as u32, v.floor() as i32 as u32, seed));
             shade * edge_at(0.03 * look.thick, 0.03 * look.soft, edge)
         }
         5 => {
             let (cx, cy) = (u.floor() as i64, v.floor() as i64);
-            let (fx, fy) = (u.rem_euclid(1.0), v.rem_euclid(1.0));
+            let (fx, fy) = (u.fraction(), v.fraction());
             let flat = (cx + cy).rem_euclid(2) == 0;
             let across = if flat { fy } else { fx };
             let thread = sin_turns(across * 0.5).max(0.0);
@@ -238,7 +239,7 @@ pub fn value_raw(k: usize, u: f32, v: f32, z: f32, oct: f32, g: &Gradient, seed:
         }
         6 => {
             let r = (u * u + v * v).sqrt();
-            (atan2_turns(v, u) * (oct * b).round().max(1.0) + r * 0.5 * b - z).rem_euclid(1.0)
+            (atan2_turns(v, u) * (oct * b).round().max(1.0) + r * 0.5 * b - z).fraction()
         }
         7 => {
             let n = g.fbm(u * 6.0, v * 6.0, z, oct, 0.6).abs();
@@ -273,9 +274,9 @@ pub fn value_raw(k: usize, u: f32, v: f32, z: f32, oct: f32, g: &Gradient, seed:
         13 => blob_value(&blobs(z), u, v, b),
         _ => {
             // Stripes bent by noise, flowing.
-            let x = u * 0.8 * b + fbm(u * 0.5, v * 0.5, z) * 1.5 - (z * 0.3).rem_euclid(1.0);
+            let x = u * 0.8 * b + fbm(u * 0.5, v * 0.5, z) * 1.5 - (z * 0.3).fraction();
             // Raw: the unwrapped value (scaled into range), wrapped after interpolation.
-            if raw { x / 64.0 + 0.5 } else { x.rem_euclid(1.0) }
+            if raw { x / 64.0 + 0.5 } else { x.fraction() }
         }
     };
     val.clamp(0.0, 1.0)
@@ -289,7 +290,7 @@ fn blobs(z: f32) -> [(f32, f32); 6] {
 /// The metaballs' field cut into repeating bands.
 fn blob_value(at: &[(f32, f32); 6], u: f32, v: f32, bands: f32) -> f32 {
     let f: f32 = at.iter().map(|&(bx, by)| 0.25 / ((u - bx).powi(2) + (v - by).powi(2) + 0.02)).sum();
-    (f * 0.25 * bands).rem_euclid(1.0)
+    (f * 0.25 * bands).fraction()
 }
 
 /// Mirrors `t` back into 0–1 (the identity inside it).
@@ -455,7 +456,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             }
             _ => {
                 let n = noise(0.5, [0.0, 0.0], 0.5);
-                paint(&|u, _, _, j| (u * 0.8 * b + get(&n, j) * 1.5 - (z * 0.3).rem_euclid(1.0)) / 64.0 + 0.5)
+                paint(&|u, _, _, j| (u * 0.8 * b + get(&n, j) * 1.5 - (z * 0.3).fraction()) / 64.0 + 0.5)
             }
         }
     } else {
@@ -484,13 +485,13 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let tone_of = |raw: f32| {
         let t = match kind {
             12 => ((raw * levels).floor() / (levels - 1.0).max(1.0)).clamp(0.0, 1.0),
-            14 => ((raw - 0.5) * 64.0).rem_euclid(1.0),
+            14 => ((raw - 0.5) * 64.0).fraction(),
             _ => raw,
         };
         look.tone(kind, t)
     };
 
-    let phase = (fin(p.f("phase"), 0.0).clamp(-1000.0, 1000.0) + t_now * fin(p.f("phaseSpeed"), 0.0).clamp(-100.0, 100.0)).rem_euclid(1.0) as f32 * 2.0;
+    let phase = (fin(p.f("phase"), 0.0).clamp(-1000.0, 1000.0) + t_now * fin(p.f("phaseSpeed"), 0.0).clamp(-100.0, 100.0)).fraction() as f32 * 2.0;
     let split = num("split", 0.0, -100.0, 100.0) / 100.0;
     let invert = p.b("invert");
     let cycled = phase != 0.0 || split != 0.0 || invert;

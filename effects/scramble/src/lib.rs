@@ -214,8 +214,9 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 }
                 _ => {
                     let hp = hash2(xi as u32, yi as u32, seed);
-                    let (a, r) = (unit(hp) * std::f32::consts::TAU, unit(hash32(hp)).sqrt() * amount);
-                    at(x + r * a.cos() * kx, y + r * a.sin() * ky)
+                    let r = unit(hash32(hp)).sqrt() * amount;
+                    let (sn, cs) = majestic_core::fast::sin_cos_turns(unit(hp));
+                    at(x + r * cs * kx, y + r * sn * ky)
                 }
             };
             let o = *px;

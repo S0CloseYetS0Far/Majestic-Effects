@@ -889,7 +889,7 @@ fn run_spatial(op: &Spatial, s: f32, w: &mut Work, width: usize, height: usize, 
                     let enc = |v: f32| if encoded { v } else { cm::encode(v) };
                     let m = (cm::skin([enc(o[0]), enc(o[1]), enc(o[2])]) * range).min(1.0);
                     let d = ((q[0] - o[0]).abs() + (q[1] - o[1]).abs() + (q[2] - o[2]).abs()) / 3.0;
-                    let k = m * (-(d / delta).powi(2)).exp();
+                    let k = m * majestic_core::fast::exp(-(d / delta).powi(2));
                     if *show {
                         let v = if encoded { k } else { cm::decode(k) };
                         *o = [v, v, v, o[3]];

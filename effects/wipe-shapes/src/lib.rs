@@ -35,6 +35,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::color::{Blend, blend, light_alpha};
 use majestic_core::fast::{atan2_turns, sin_turns};
 use majestic_core::noise::{Gradient, hash2, unit};
@@ -155,7 +156,7 @@ impl Pattern {
             (dx, dy) = self.warp(dx, dy);
         }
         // Angle from straight up, clockwise, in turns, measured from Angle.
-        let ang = || (atan2_turns(dx, -dy) - self.turn - self.phase).rem_euclid(1.0);
+        let ang = || (atan2_turns(dx, -dy) - self.turn - self.phase).fraction();
         let v = match self.kind {
             0 => ang(),
             1 => {
@@ -171,10 +172,10 @@ impl Pattern {
                 if self.bulge != 0.0 {
                     r *= (1.0 + self.bulge * (r / self.reach - 0.5)).max(0.0);
                 }
-                (r / s - self.phase).rem_euclid(1.0)
+                (r / s - self.phase).fraction()
             }
             4 => {
-                let (fx, fy) = ((dx / s).rem_euclid(1.0) - 0.5, (dy / s).rem_euclid(1.0) - 0.5);
+                let (fx, fy) = ((dx / s).fraction() - 0.5, (dy / s).fraction() - 0.5);
                 (fx * fx + fy * fy).sqrt() / std::f32::consts::FRAC_1_SQRT_2
             }
             5 => {
@@ -218,17 +219,17 @@ impl Pattern {
             }
             9 => {
                 let (cx, cy) = ((dx / s).floor(), (dy / s).floor());
-                let (fx, fy) = ((dx / s).rem_euclid(1.0), (dy / s).rem_euclid(1.0));
+                let (fx, fy) = ((dx / s).fraction(), (dy / s).fraction());
                 let across = (cx as i64 + cy as i64).rem_euclid(2) == 0;
                 let run = self.weave[usize::from(!across)];
                 let along = if across { fx } else { fy };
-                let along = if run == 0.0 { along } else { (along - run).rem_euclid(1.0) };
+                let along = if run == 0.0 { along } else { (along - run).fraction() };
                 0.6 * along + 0.4 * unit(hash2(cx as i32 as u32, cy as i32 as u32, self.seed ^ 0x77))
             }
             10 => {
                 let (sn, cs) = (sin_turns(self.turn), sin_turns(self.turn + 0.25));
                 let across = dx * cs + dy * sn;
-                (across / s - self.phase).rem_euclid(1.0)
+                (across / s - self.phase).fraction()
             }
             11 | 13 => {
                 // Bubbles (or small Pointalize dots): round holes opening at random moments.

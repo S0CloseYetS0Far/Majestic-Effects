@@ -29,6 +29,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::noise::Gradient;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, point, popup, slider};
 use majestic_core::noise::{hash2, unit};
@@ -153,7 +154,7 @@ pub fn pose(p: &Params, time: f64, px_scale: f32) -> Pose {
     let zoom = (num("zoom", 0.0, 0.0, 200.0) / 100.0) as f32 * amount;
     let (ax, ay) = ((num("ampX", 100.0, 0.0, 1000.0) / 100.0) as f32, (num("ampY", 100.0, 0.0, 1000.0) / 100.0) as f32);
     // Waves: whole turns of the cycle, so they stay exact at any time.
-    let cycle = |pct: f64| (time * num("waveFreq", 2.0, 0.0, 120.0) * pct).rem_euclid(1.0) * std::f64::consts::TAU;
+    let cycle = |pct: f64| (time * num("waveFreq", 2.0, 0.0, 120.0) * pct).fraction() * std::f64::consts::TAU;
     // The turn and the zoom waves, each with its own speed and phase.
     let swing = |freq: &str, phase: &str| (cycle(num(freq, 100.0, 0.0, 1000.0) / 100.0) - num(phase, 0.0, -1e6, 1e6).to_radians()).sin() as f32;
     let wave_x = (cycle(num("waveFreqX", 100.0, 0.0, 1000.0) / 100.0) - num("wavePhaseX", 0.0, -1e6, 1e6).to_radians()).sin() as f32;

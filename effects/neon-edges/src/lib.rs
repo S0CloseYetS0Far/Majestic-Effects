@@ -90,66 +90,6 @@ majestic_core::export_effect!(crate::DEF, crate::render);
 /// Glow layers (σ doubling up to Glow Radius / 3).
 pub const GLOW_LAYERS: usize = 3;
 
-/// One brightness channel with a one-pixel border repeating the edge, for cheap bilinear
-/// reads (the repeated border means the frame's own edge is never mistaken for an edge).
-pub struct Plane {
-    pw: usize,
-    ph: usize,
-    data: Vec<f32>,
-}
-
-impl Plane {
-    /// The brightness of each pixel of `px` (`w × h`): premultiplied luminance, or alpha.
-    pub fn new(px: &[[f32; 4]], w: usize, h: usize, alpha: bool) -> Plane {
-        let (pw, ph) = (w + 2, h + 2);
-        let mut data = vec![0.0f32; pw * ph];
-        let l = |p: &[f32; 4]| {
-            if alpha {
-                p[3]
-            } else {
-                LUMA_709[0] * p[0] + LUMA_709[1] * p[1] + LUMA_709[2] * p[2]
-            }
-        };
-        majestic_core::par::rows(&mut data, pw, |py0, band| {
-            for (r, row) in band.chunks_exact_mut(pw).enumerate() {
-                let y = (py0 + r).saturating_sub(1).min(h.saturating_sub(1));
-                for (px_, o) in row.iter_mut().enumerate() {
-                    let x = px_.saturating_sub(1).min(w.saturating_sub(1));
-                    if let Some(p) = px.get(y * w + x) {
-                        *o = l(p);
-                    }
-                }
-            }
-        });
-        Plane { pw, ph, data }
-    }
-
-    /// Bilinear brightness at frame point (`fx`, `fy`) (pixel centres at `x + 0.5`), clamped
-    /// to the border.
-    #[inline(always)]
-    pub fn at(&self, fx: f32, fy: f32) -> f32 {
-        let x = fast::clamp(fx + 0.5, 0.0, (self.pw - 1) as f32);
-        let y = fast::clamp(fy + 0.5, 0.0, (self.ph - 1) as f32);
-        let (x0, y0) = (
-            (x as usize).min(self.pw.saturating_sub(2)),
-            (y as usize).min(self.ph.saturating_sub(2)),
-        );
-        let (tx, ty) = (x - x0 as f32, y - y0 as f32);
-        let i = y0 * self.pw + x0;
-        let (Some(a), Some(b), Some(c), Some(d)) = (
-            self.data.get(i),
-            self.data.get(i + 1),
-            self.data.get(i + self.pw),
-            self.data.get(i + self.pw + 1),
-        ) else {
-            return 0.0;
-        };
-        let t = a + (b - a) * tx;
-        let u = c + (d - c) * tx;
-        t + (u - t) * ty
-    }
-}
-
 /// The edge lines: per pixel, premultiplied light of the line's colour times its strength
 /// (before Core Intensity). `step` is `d` in buffer pixels, `thr` the threshold 0–1.
 pub fn edge_light(
@@ -165,25 +105,39 @@ pub fn edge_light(
     if w == 0 || h == 0 {
         return out;
     }
-    let plane = Plane::new(px, w, h, alpha);
+    let light: Vec<f32> = majestic_core::par::map(px.len(), |i| {
+        let p = &px[i];
+        if alpha { p[3] } else { LUMA_709[0] * p[0] + LUMA_709[1] * p[1] + LUMA_709[2] * p[2] }
+    });
     let inv = 1.0 / fast::max(1.0 - thr, 0.05);
     let d = fast::max(step, 0.25);
+    // `d` lies between two pixels, the same two for every pixel of a row: `far` whole pixels
+    // away and one more, `t` of the way. Past the frame its outermost pixels repeat, so that its
+    // own edge is never mistaken for one.
+    let far = d as usize;
+    let t = d - far as f32;
+    let m = far + 1;
+    let line = |y: isize| &light[y.clamp(0, h as isize - 1) as usize * w..][..w];
     majestic_core::par::rows(&mut out.data, w, |y0, band| {
+        let mut wide = vec![0.0f32; w + 2 * m];
         for (y, row) in band
             .chunks_exact_mut(w)
             .enumerate()
             .map(|(i, r)| (y0 + i, r))
         {
             let yc = y as f32 + 0.5;
-            for (x, o) in row.iter_mut().enumerate() {
+            let own = line(y as isize);
+            wide[..m].fill(own[0]);
+            wide[m..m + w].copy_from_slice(own);
+            wide[m + w..].fill(own[w - 1]);
+            let (left, right) = (wide[..w + 1].windows(2), wide[m + far..].windows(2));
+            let (y, near, next) = (y as isize, far as isize, m as isize);
+            let above = line(y - near).iter().zip(line(y - next));
+            let below = line(y + near).iter().zip(line(y + next));
+            for (x, ((((o, l), r), a), b)) in row.iter_mut().zip(left).zip(right).zip(above).zip(below).enumerate() {
                 let xc = x as f32 + 0.5;
-                let (r, l, dn, up) = (
-                    plane.at(xc + d, yc),
-                    plane.at(xc - d, yc),
-                    plane.at(xc, yc + d),
-                    plane.at(xc, yc - d),
-                );
-                let (gx, gy) = (r - l, dn - up);
+                let gx = r[0] + (r[1] - r[0]) * t - (l[1] + (l[0] - l[1]) * t);
+                let gy = b.0 + (b.1 - b.0) * t - (a.0 + (a.1 - a.0) * t);
                 let m = fast::clamp(((gx * gx + gy * gy).sqrt() - thr) * inv, 0.0, 1.0);
                 if m <= 0.0 {
                     continue;

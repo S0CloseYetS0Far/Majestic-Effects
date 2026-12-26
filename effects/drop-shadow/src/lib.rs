@@ -71,16 +71,13 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     if sigma > 0.05 {
         majestic_core::blur::gaussian1(&mut alpha, w, h, sigma, sigma);
     }
-    let at = |x: isize, y: isize| if x < 0 || y < 0 || x as usize >= w || y as usize >= h { 0.0 } else { alpha[y as usize * w + x as usize] };
-    par::each(frame.pixels, |i, px| {
-        // Bilinear at the moved point (pixel centres at +0.5; transparent outside).
-        let (fx, fy) = ((i % w) as f32 - ox, (i / w) as f32 - oy);
-        let (x0, y0) = (fx.floor(), fy.floor());
-        let (tx, ty) = (fx - x0, fy - y0);
-        let (x0, y0) = (x0 as isize, y0 as isize);
-        let top = at(x0, y0) * (1.0 - tx) + at(x0 + 1, y0) * tx;
-        let bottom = at(x0, y0 + 1) * (1.0 - tx) + at(x0 + 1, y0 + 1) * tx;
-        let sh = top * (1.0 - ty) + bottom * ty;
+    // Every pixel reads the same way between two others (pixel centres at +0.5): `right` and
+    // `down` whole pixels away and `tx`, `ty` of the way to the next. Transparent outside.
+    let (right, down) = ((-ox).floor(), (-oy).floor());
+    let (tx, ty) = (-ox - right, -oy - down);
+    let (right, down) = (right as isize, down as isize);
+    let row_at = |y: isize| usize::try_from(y).ok().and_then(|y| alpha.get(y * w..y * w + w));
+    let draw = |px: &mut majestic_core::Px, sh: f32| {
         let sa = if opacity <= 1.0 { (sh * grow).clamp(0.0, 1.0) * opacity } else { (sh * grow * opacity).clamp(0.0, 1.0) };
         let shadow_px = [c[0] * sa, c[1] * sa, c[2] * sa, sa];
         if only {
@@ -90,6 +87,25 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             let k = 1.0 - px[3];
             for j in 0..4 {
                 px[j] = px[j] * layer + shadow_px[j] * (1.0 - (1.0 - k) * layer);
+            }
+        }
+    };
+    par::rows(frame.pixels, w, |y0, band| {
+        // The two moved rows, mixed.
+        let mut line = vec![0.0f32; w + 1];
+        for (i, row) in band.chunks_exact_mut(w).enumerate() {
+            line.fill(0.0);
+            let y = ((y0 + i) as isize).saturating_add(down);
+            for (from, k) in [(row_at(y), 1.0 - ty), (row_at(y.saturating_add(1)), ty)] {
+                let Some(from) = from else { continue };
+                let (skip, start) = (right.unsigned_abs().min(w + 1), right >= 0);
+                let (to, from) = if start { (&mut line[..], from.get(skip..).unwrap_or(&[])) } else { (&mut line[skip..], from) };
+                for (o, a) in to.iter_mut().zip(from) {
+                    *o += a * k;
+                }
+            }
+            for (px, two) in row.iter_mut().zip(line.windows(2)) {
+                draw(px, two[0] * (1.0 - tx) + two[1] * tx);
             }
         }
     });

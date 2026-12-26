@@ -30,6 +30,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::layers;
 
 use majestic_core::fast::sin_turns;
@@ -153,11 +154,11 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let roll = num("rotate", 0.0, -1e6, 1e6) / 360.0;
     let (rsn, rcs) = (sin_turns(roll), sin_turns(roll + 0.25));
     let drift_y = (t * fin(p.f("driftY"), 0.0) * s) as f32 / size;
-    let phase = (fin(p.f("phase"), 0.0).clamp(-1000.0, 1000.0) + t * fin(p.f("phaseSpeed"), 0.0).clamp(-100.0, 100.0)).rem_euclid(1.0) as f32;
+    let phase = (fin(p.f("phase"), 0.0).clamp(-1000.0, 1000.0) + t * fin(p.f("phaseSpeed"), 0.0).clamp(-100.0, 100.0)).fraction() as f32;
     let color_noise = num("colorNoise", 0.0, 0.0, 1000.0) / 100.0;
     let band = num("bandFreq", 100.0, 1.0, 1000.0) / 100.0;
     let rgb_freq = [("freqRed", 0.0), ("freqGreen", 1.0 / 3.0), ("freqBlue", 2.0 / 3.0)].map(|(id, o)| (num(id, 100.0, 0.0, 1000.0) / 100.0 * 3.0 * band, o));
-    let spin = (t * fin(p.f("spin"), 0.0).clamp(-3600.0, 3600.0) / 360.0).rem_euclid(1.0) as f32;
+    let spin = (t * fin(p.f("spin"), 0.0).clamp(-3600.0, 3600.0) / 360.0).fraction() as f32;
     let inner = num("innerRadius", 0.0, 0.0, 100.0) / 100.0;
     let far = num("distance", 100.0, 1.0, 1000.0) / 100.0;
     let gain = num("brightness", 100.0, 0.0, 1000.0) / 100.0;
@@ -168,7 +169,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let graded = gain != 1.0 || lift != 0.0 || turned.is_some();
     let under = num("bgBrightness", 100.0, 0.0, 1000.0) / 100.0;
     // Perspective's camera: turned about the upright axis, and how wide it sees.
-    let swing = (num("swing", 0.0, -1e6, 1e6) / 360.0).rem_euclid(1.0);
+    let swing = (num("swing", 0.0, -1e6, 1e6) / 360.0).fraction();
     let (ssn, scs) = (sin_turns(swing), sin_turns(swing + 0.25));
     let wide = num("lens", 100.0, 20.0, 300.0) / 100.0;
     // Phase cycles the colour position, mirrored so there is no seam.

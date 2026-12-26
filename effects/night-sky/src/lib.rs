@@ -308,7 +308,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             }
             let c = inv(v);
             let b = dot(c, ngp) as f32;
-            let band = (-(b / 0.17) * (b / 0.17)).exp();
+            let band = fast::exp(-(b / 0.17) * (b / 0.17));
             if band < 0.003 {
                 return [0.0; 4];
             }
@@ -441,7 +441,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         if win <= 0.0 {
                             continue;
                         }
-                        let v = glare * g * 0.3 * (-d / gr).exp() * win * win;
+                        let v = glare * g * 0.3 * fast::exp(-d / gr) * win * win;
                         if let Some(o) = band.get_mut((y - by) * sw + x) {
                             for c in 0..3 {
                                 o[c] += v * colour[c];
@@ -518,12 +518,12 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     for x in from..to {
                         let dx = x as f32 + 0.5 - px;
                         let k = match shape {
-                            Shape::Core { peak, sig2 } => peak * (-(dx * dx + dy * dy) / (2.0 * sig2)).exp(),
+                            Shape::Core { peak, sig2 } => peak * fast::exp(-(dx * dx + dy * dy) / (2.0 * sig2)),
                             Shape::Halo { g, gr } => {
                                 let dy = dy / tall;
                                 let d = (dx * dx + dy * dy).sqrt();
                                 let win = (1.0 - d / radius).max(0.0);
-                                glare * g * 0.3 * (-d / gr).exp() * win * win
+                                glare * g * 0.3 * fast::exp(-d / gr) * win * win
                             }
                             Shape::Streaks { g } => {
                                 let mut best = 0.0f32;
@@ -531,7 +531,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                                     let along = dx * d[0] + dy * d[1];
                                     let across = dx * d[1] - dy * d[0];
                                     if along >= 0.0 && across * across < 9.0 {
-                                        best = best.max((1.0 - along / (radius * d[2])).max(0.0).powi(2) * (-across * across / 0.8).exp());
+                                        best = best.max((1.0 - along / (radius * d[2])).max(0.0).powi(2) * fast::exp(-across * across / 0.8));
                                     }
                                 }
                                 streaks * g * 0.6 * best

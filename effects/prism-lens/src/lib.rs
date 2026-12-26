@@ -127,8 +127,14 @@ pub struct Facet {
 /// polygon's own radius in that direction: 1 at a corner, `cos(π/n)` mid-edge.
 pub fn polygon_radius(lx: f32, ly: f32, sides: f32) -> f32 {
     let t = fast::atan2_turns(ly, lx) * sides;
-    let a = (t - t.floor() - 0.5) * std::f32::consts::TAU / sides;
-    (std::f32::consts::PI / sides).cos() / a.cos().max(1e-4)
+    let a = (t - t.floor() - 0.5) / sides;
+    apothem(sides) / fast::max(fast::sin_cos_turns(a).1, 1e-4)
+}
+
+/// How far the middle of a side is from the centre, the corners being at 1.
+#[inline(always)]
+fn apothem(sides: f32) -> f32 {
+    fast::sin_cos_turns(0.5 / sides).1
 }
 
 /// The source light at (`x`, `y`), wrapped, on its copy `shrink` times the size.
@@ -355,6 +361,8 @@ fn draw(frame: &mut Frame, p: &Params, covers: bool, time: f64) -> Result<Vec<f3
         let (y0, y1) = (at((f.cy - reach).floor(), ah), at((f.cy + reach).ceil() + grid - 1.0, ah));
         let feather = (soft * f.r).max(1.0);
         let shift = chroma / f.r;
+        // Nearer the centre than this, no side of the polygon is felt.
+        let whole = f.r * apothem(sides) - feather;
         for y in y0.max(by)..y1.min(end) {
             let row = band.get_mut((y - by) * aw..(y - by) * aw + aw).unwrap_or_default();
             for (x, o) in row.iter_mut().enumerate().take(x1).skip(x0) {
@@ -366,7 +374,7 @@ fn draw(frame: &mut Frame, p: &Params, covers: bool, time: f64) -> Result<Vec<f3
                 if d >= f.r {
                     continue;
                 }
-                let edge = if polygon { f.r * polygon_radius(lx, ly, sides) } else { f.r };
+                let edge = if polygon && d > whole { f.r * polygon_radius(lx, ly, sides) } else { f.r };
                 let m = fast::clamp((edge - d) / feather, 0.0, 1.0) * f.opacity;
                 if m <= 0.0 {
                     continue;
@@ -429,19 +437,29 @@ fn draw(frame: &mut Frame, p: &Params, covers: bool, time: f64) -> Result<Vec<f3
             let c = p.color(["gradColor1", "gradColor2", "gradColor3"][i - 1]);
             (fin(at[0], 0.0) as f32, fin(at[1], 0.0) as f32, c)
         });
-        par::each(&mut acc, |i, g| {
-            let (x, y) = ((i % w) as f32, (i / w) as f32);
-            let (mut sum, mut total) = ([0.0f32; 3], 0.0f32);
-            for (sx, sy, c) in &stops {
-                // Nearer points weigh more.
-                let k = 1.0 / ((x - sx).powi(2) + (y - sy).powi(2)).max(1.0);
-                total += k;
-                for j in 0..3 {
-                    sum[j] += c[j] * k;
+        par::rows(&mut acc, w, |y0, band| {
+            for (r, row) in band.chunks_exact_mut(w).enumerate() {
+                let down = stops.map(|s| ((y0 + r) as f32 - s.1).powi(2));
+                for (x, g) in row.iter_mut().enumerate() {
+                    // No light, nothing to colour.
+                    if g[0] == 0.0 && g[1] == 0.0 && g[2] == 0.0 {
+                        continue;
+                    }
+                    let (mut sum, mut total) = ([0.0f32; 3], 0.0f32);
+                    for ((sx, _, c), dy2) in stops.iter().zip(&down) {
+                        // Nearer points weigh more.
+                        let dx = x as f32 - sx;
+                        let k = 1.0 / fast::max(dx * dx + dy2, 1.0);
+                        total += k;
+                        for j in 0..3 {
+                            sum[j] += c[j] * k;
+                        }
+                    }
+                    let inv = 1.0 / total;
+                    for j in 0..3 {
+                        g[j] *= 1.0 + (sum[j] * inv - 1.0) * tone;
+                    }
                 }
-            }
-            for j in 0..3 {
-                g[j] *= 1.0 + (sum[j] / total - 1.0) * tone;
             }
         });
     }
@@ -452,19 +470,36 @@ fn draw(frame: &mut Frame, p: &Params, covers: bool, time: f64) -> Result<Vec<f3
         let (sw, sh) = (w.div_ceil(4), h.div_ceil(4));
         let mut halo = Image::new(sw, sh);
         par::rows(&mut halo.data, sw, |y0, band| {
-            for (i, g) in acc.iter().enumerate().skip(y0 * 4 * w).take(band.len() / sw * 4 * w) {
-                if let Some(o) = band.get_mut((i / w / 4 - y0) * sw + i % w / 4) {
-                    for j in 0..3 {
-                        o[j] += fast::max(g[j] - over, 0.0) / 16.0;
+            for (r, row) in band.chunks_exact_mut(sw).enumerate() {
+                for line in acc[(y0 + r) * 4 * w..].chunks_exact(w).take(4) {
+                    for (o, four) in row.iter_mut().zip(line.chunks(4)) {
+                        for g in four {
+                            if g[0] > over || g[1] > over || g[2] > over {
+                                for j in 0..3 {
+                                    o[j] += fast::max(g[j] - over, 0.0) / 16.0;
+                                }
+                            }
+                        }
                     }
                 }
             }
         });
         majestic_core::blur::gaussian(&mut halo, glow_sigma, glow_sigma);
-        par::each(&mut acc, |i, g| {
-            let l = bilinear(&halo, ((i % w) as f64 + 0.5) / 4.0, ((i / w) as f64 + 0.5) / 4.0);
-            for j in 0..3 {
-                g[j] += l[j] * glow;
+        let halo = Padded::new(&halo, Edge::Transparent);
+        par::rows(&mut acc, w, |y0, band| {
+            let mut line = Vec::new();
+            for (r, row) in band.chunks_exact_mut(w).enumerate() {
+                // Four pixels between every two of the small picture's, the same way each time.
+                halo.level_line(((y0 + r) as f32 + 0.5) / 4.0, glow).mixed(&mut line);
+                for (i, two) in line.windows(2).enumerate() {
+                    let first = (4 * i).saturating_sub(2);
+                    for (k, g) in row.iter_mut().enumerate().take(4 * i + 2).skip(first) {
+                        let t = (k + 2 - 4 * i) as f32 * 0.25 + 0.125;
+                        for j in 0..3 {
+                            g[j] += two[0][j] + (two[1][j] - two[0][j]) * t;
+                        }
+                    }
+                }
             }
         });
     }

@@ -183,7 +183,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
             let r2 = (dx * dx + dy * dy) / (size * size);
             if plain {
-                let mut v = (-r2 * 60.0).exp() * 1.5 + (-r2 * 3.0).exp() * 0.25;
+                let mut v = majestic_core::fast::exp(-r2 * 60.0) * 1.5 + majestic_core::fast::exp(-r2 * 3.0) * 0.25;
                 for q in &pr {
                     let along = dx * q.dir[0] + dy * q.dir[1];
                     let t = along / q.len;
@@ -192,7 +192,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     }
                     let across = (dx * q.dir[1] - dy * q.dir[0]).abs();
                     let width = q.width * (1.0 - t * 0.85);
-                    v += (-(across / width).powi(2)).exp() * (1.0 - t * t);
+                    v += majestic_core::fast::exp(-(across / width).powi(2)) * (1.0 - t * t);
                 }
                 let v = v * k;
                 if v <= 1e-4 {
@@ -209,8 +209,8 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 }
                 continue;
             }
-            let mut v = (-r2 * core_fall).exp() * 1.5 * (core_fall / 60.0);
-            let halo = (-r2 * 3.0 * spread).exp() * 0.25 * glow;
+            let mut v = majestic_core::fast::exp(-r2 * core_fall) * 1.5 * (core_fall / 60.0);
+            let halo = majestic_core::fast::exp(-r2 * 3.0 * spread) * 0.25 * glow;
             // Ragged, billowing flames: one noise value shared by the streaks.
             let lumps = if puffs != [0.0; 2] {
                 noise.fbm(dx / size * 9.0, dy / size * 9.0, (look % 997) as f32 * 1.7, detail, 0.6)
@@ -227,7 +227,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 let across = (dx * q.dir[1] - dy * q.dir[0]).abs();
                 let width = q.width * (1.0 - t * 0.85);
                 let width = width * (1.0 + puffs[side] * lumps).max(0.05);
-                v += (-(across / width).powi(2)).exp() * (1.0 - t * t) * gains[side] * (1.0 + 2.0 * puffs[side] * lumps).max(0.0);
+                v += majestic_core::fast::exp(-(across / width).powi(2)) * (1.0 - t * t) * gains[side] * (1.0 + 2.0 * puffs[side] * lumps).max(0.0);
             }
             let flame_v = v * k;
             let v = (v + halo) * k;

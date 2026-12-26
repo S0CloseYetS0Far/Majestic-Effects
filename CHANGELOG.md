@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.27.0 — 2026-12-26
+
+**Faster in Standard mode**, with the same looks: the 64 plug-ins together take a quarter less time
+than in 1.26. Time added to a 1080p video frame, old and new:
+
+| Effect at its defaults | 1.26 | 1.27 |
+|---|---|---|
+| M_Dissolve (at 40 %) | 2.3 s | 0.7 s |
+| M_Blur | 2.3 s | 1.1 s |
+| M_Glint | 3.1 s | 1.5 s |
+| M_NeonEdges | 2.1 s | 1.1 s |
+| M_DropShadow | 1.4 s | 0.7 s |
+| M_PrismLens | 2.7 s | 1.7 s |
+| M_ChromaSplit | 2.5 s | 1.6 s |
+| M_BokehLights | 1.3 s | 0.8 s |
+| M_Scramble | 1.4 s | 0.9 s |
+| M_Caustics | 1.5 s | 1.0 s |
+| M_CloudsFX | 1.7 s | 1.3 s |
+| M_LightRays | 2.9 s | 2.3 s |
+
+* M_ChromaSplit had become slower in 1.26 through its new *Reflect* edges. It is now faster than
+  before that too.
+* Wide blurs with repeated edges are worked out at half size in Standard mode. Over 426 looks on
+  test footage the picture stayed within one step of 255 of 1.26, except for a single pixel in one
+  M_Textures pattern.
+* Fast mode renders at the same speed as before; M_Glint is a little faster.
+
 ## 1.26.0 — 2026-12-26
 
 All 78 effects were tried on real footage with cuts, which showed what test pictures didn't.

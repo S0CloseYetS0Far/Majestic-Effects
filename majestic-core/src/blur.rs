@@ -82,7 +82,7 @@ fn box_line(src: &[Px], dst: &mut [Px], r: usize, alpha: f32, norm: f64) {
     let n = dst.len();
     let (Some(window), Some(left), Some(first), Some(right)) = (
         src.get(1..2 * r + 2),
-        src.get(..n),
+        src.get(..n + 1),
         src.get(1..n + 1),
         src.get(2 * r + 2..2 * r + 2 + n),
     ) else {
@@ -96,11 +96,21 @@ fn box_line(src: &[Px], dst: &mut [Px], r: usize, alpha: f32, norm: f64) {
         }
     }
     // Output i: window src[i + 1 ..= i + 2r + 1], end taps src[i] and src[i + 2r + 2].
-    for (((o, l), f), rt) in dst.iter_mut().zip(left).zip(first).zip(right) {
-        for c in 0..4 {
-            o[c] = ((s[c] + (alpha * (l[c] + rt[c])) as f64) * norm) as f32;
-            s[c] += (rt[c] - f[c]) as f64;
-        }
+    // One index for all four lines and each channel written out: far fewer instructions than
+    // four moving pointers.
+    let [mut s0, mut s1, mut s2, mut s3] = s;
+    // The pixel leaving next is the end tap of the output after that.
+    let _ = first;
+    let mut l = src[0];
+    for i in 0..n {
+        let (rt, f) = (right[i], left[i + 1]);
+        let out = |s: f64, l: f32, r: f32| ((s + (alpha * (l + r)) as f64) * norm) as f32;
+        dst[i] = [out(s0, l[0], rt[0]), out(s1, l[1], rt[1]), out(s2, l[2], rt[2]), out(s3, l[3], rt[3])];
+        s0 += (rt[0] - f[0]) as f64;
+        s1 += (rt[1] - f[1]) as f64;
+        s2 += (rt[2] - f[2]) as f64;
+        s3 += (rt[3] - f[3]) as f64;
+        l = f;
     }
 }
 
@@ -152,6 +162,23 @@ fn blur_lines(lines: &mut [Px], len: usize, variance: f64, past: Past, passes: u
     if passes == PASSES && variance <= SMALL_PASSES as f64 * SMALL_VARIANCE {
         let passes = small_passes(variance);
         let (a, mid) = three_tap_weights(variance / passes as f64);
+        // One walk for all the passes: the same sums with a third of the memory reads, which is
+        // what a plug-in's interpreter is slowest at. (The processor itself prefers one simple
+        // pass after another.)
+        if cfg!(target_arch = "wasm32") {
+            let mut wide = vec![[0.0f32; 4]; if m > 0 { full } else { 0 }];
+            for row in lines.chunks_exact_mut(len) {
+                if m == 0 {
+                    at_once(row, a, mid, passes);
+                    continue;
+                }
+                wide[m..m + len].copy_from_slice(row);
+                past.fill(&mut wide, m);
+                at_once(&mut wide, a, mid, passes);
+                row.copy_from_slice(&wide[m..m + len]);
+            }
+            return;
+        }
         // A transparent pixel at each end, never written.
         let mut from = vec![[0.0f32; 4]; full + 2];
         let mut to = from.clone();
@@ -190,6 +217,58 @@ fn blur_lines(lines: &mut [Px], len: usize, variance: f64, past: Past, passes: u
             std::mem::swap(&mut a, &mut b);
         }
         row.copy_from_slice(&a[pad + m..pad + m + len]);
+    }
+}
+
+/// `passes` (1 to [`SMALL_PASSES`]) 3-tap passes over `line` in place, transparent past its ends.
+fn at_once(line: &mut [Px], a: f32, mid: f32, passes: usize) {
+    match passes {
+        1 => walk::<1>(line, a, mid),
+        2 => walk::<2>(line, a, mid),
+        3 => walk::<3>(line, a, mid),
+        _ => walk::<4>(line, a, mid),
+    }
+}
+
+/// `P` passes at once: each hands its result, one pixel behind what it was given, to the next.
+fn walk<const P: usize>(line: &mut [Px], a: f32, mid: f32) {
+    let n = line.len();
+    // The last two pixels each pass was given.
+    let (mut left, mut own) = ([[0.0f32; 4]; P], [[0.0f32; 4]; P]);
+    let pass = |left: &mut Px, own: &mut Px, v: Px| {
+        let out = |c: usize| mid * own[c] + a * (left[c] + v[c]);
+        let out = [out(0), out(1), out(2), out(3)];
+        (*left, *own) = (*own, v);
+        out
+    };
+    // Near the ends a pass may not have started yet, or be past the last pixel already.
+    let near_an_end = |i: usize, left: &mut [Px; P], own: &mut [Px; P], line: &mut [Px]| {
+        let mut v = [0.0; 4];
+        for p in 0..P.min(i + 1) {
+            if p == 0 && i < n {
+                v = line[i];
+            }
+            if i - p >= n {
+                v = [0.0; 4];
+            }
+            v = pass(&mut left[p], &mut own[p], v);
+        }
+        if i >= P {
+            line[i - P] = v;
+        }
+    };
+    for i in 0..P.min(n) {
+        near_an_end(i, &mut left, &mut own, line);
+    }
+    for i in P..n {
+        let mut v = line[i];
+        for p in 0..P {
+            v = pass(&mut left[p], &mut own[p], v);
+        }
+        line[i - P] = v;
+    }
+    for i in n.max(P.min(n))..n + P {
+        near_an_end(i, &mut left, &mut own, line);
     }
 }
 
@@ -236,12 +315,62 @@ pub fn boxes(img: &mut Image, sigma_x: f64, sigma_y: f64, past: Past, passes: us
     let (vx, vy) = (var(sigma_x), var(sigma_y));
     let (w, h) = (img.width, img.height);
     let passes = passes.clamp(1, PASSES);
+    // The plug-ins pay for every instruction: a wide Gaussian is worked out at half size there.
+    if cfg!(target_arch = "wasm32") && passes == PASSES && past == Past::Edge && by_halves(img, sigma_x, sigma_y) {
+        return;
+    }
     if vx > 0.0 {
         crate::par::rows(&mut img.data, w, |_, band| blur_lines(band, w, vx, past, passes));
     }
     if vy > 0.0 && h > 1 {
         crate::par::columns(&mut img.data, w, |lines| blur_lines(lines, h, vy, past, passes));
     }
+}
+
+/// The least standard deviation (pixels) [`by_halves`] works at half size.
+const HALVES_FROM: f64 = 5.0;
+
+/// A wide Gaussian blur with repeated edges ([`Past::Edge`]) done on a half-size copy (which may
+/// halve again), in place. Going down and up is a blur of its own, taken off what is left to do.
+/// False, and nothing done, when the blur is too small or the picture has an odd side, whose
+/// last pixels would count double.
+fn by_halves(img: &mut Image, sigma_x: f64, sigma_y: f64) -> bool {
+    let (w, h) = (img.width, img.height);
+    let wide = |s: f64| s.is_finite() && s >= HALVES_FROM;
+    if !wide(sigma_x) || !wide(sigma_y) || w % 2 + h % 2 != 0 || w < 4 || h < 4 {
+        return false;
+    }
+    // Variance in full-size pixels²: 3/4 from the way down, 3/4 from the way back up.
+    let left = |s: f64| (s * s - 1.5).sqrt() / 2.0;
+    // The outermost pixels go round the small copy as they are: they are what repeats outside,
+    // not their average with the pixel next to them.
+    let small = crate::pyramid::down2_smooth(img);
+    let (cw, ch) = (w / 2 + 2, h / 2 + 2);
+    let shrunk = |line: Vec<Px>| crate::pyramid::down2_smooth(&Image { width: line.len(), height: 1, data: line }).data;
+    let ends = [0, h - 1].map(|y| shrunk(img.data[y * w..][..w].to_vec()));
+    let [l, r] = [0, w - 1].map(|x| shrunk((0..h).map(|y| img.data[y * w + x]).collect()));
+    let mut half = Image::new(cw, ch);
+    for (y, row) in half.data.chunks_exact_mut(cw).enumerate() {
+        let (middle, first, last) = match y {
+            0 => (&ends[0][..], img.data[0], img.data[w - 1]),
+            _ if y == ch - 1 => (&ends[1][..], img.data[(h - 1) * w], img.data[h * w - 1]),
+            _ => (&small.data[(y - 1) * (cw - 2)..][..cw - 2], l[y - 1], r[y - 1]),
+        };
+        row[0] = first;
+        row[1..cw - 1].copy_from_slice(middle);
+        row[cw - 1] = last;
+    }
+    boxes(&mut half, left(sigma_x), left(sigma_y), Past::Edge, PASSES);
+    crate::par::rows(&mut img.data, w, |y0, band| {
+        let mut scratch = Vec::with_capacity(cw + 1);
+        // The ring round the small copy is two pixels wide at full size.
+        let mut line = vec![[0.0; 4]; w + 4];
+        for (i, row) in band.chunks_exact_mut(w).enumerate() {
+            crate::pyramid::up2_row(&half, y0 + i + 2, &mut line, &mut scratch);
+            row.copy_from_slice(&line[2..w + 2]);
+        }
+    });
+    true
 }
 
 /// The most variance (σ ≈ 0.82 px) one 3-tap pass can give.
@@ -312,6 +441,53 @@ mod tests {
             assert!(got > last, "variance must increase");
             last = got;
         }
+    }
+
+    #[test]
+    fn small_passes_at_once_are_the_passes_one_by_one() {
+        for n in [1usize, 2, 3, 4, 5, 9, 40] {
+            for passes in 1..=SMALL_PASSES {
+                let line: Vec<Px> = (0..n).map(|i| [0, 1, 2, 3].map(|c| ((i * 7919 + c * 31) % 101) as f32 / 100.0)).collect();
+                let variance = passes as f64 * 0.5;
+                let (a, mid) = three_tap_weights(variance / passes as f64);
+                assert_eq!(small_passes(variance), passes.min((variance / SMALL_VARIANCE).ceil() as usize));
+                let mut one_by_one = line.clone();
+                for _ in 0..passes {
+                    let from = one_by_one.clone();
+                    let at = |i: usize| i.checked_sub(1).and_then(|i| from.get(i)).copied().unwrap_or([0.0; 4]);
+                    for (i, o) in one_by_one.iter_mut().enumerate() {
+                        let (l, m, r) = (at(i), at(i + 1), at(i + 2));
+                        *o = [0, 1, 2, 3].map(|c| mid * m[c] + a * (l[c] + r[c]));
+                    }
+                }
+                let mut once = line;
+                at_once(&mut once, a, mid, passes);
+                assert_eq!(once, one_by_one, "{n} pixels, {passes} passes");
+            }
+        }
+    }
+
+    /// Halving first gives the same picture, up to the frame's edges.
+    #[test]
+    fn a_wide_blur_at_half_size_looks_the_same() {
+        let (w, h) = (160usize, 90usize);
+        let px: Vec<Px> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let block = if (x / 23 + y / 17) % 2 == 0 { 1.0 } else { 0.0 };
+                [block, ((i * 7919) % 101) as f32 / 100.0, (x % 2) as f32, 1.0]
+            })
+            .collect();
+        for (sigma, up_to) in [(5.0, 1.5), (8.0, 0.75), (11.0, 0.5), (17.0, 0.5), (40.0, 0.5)] {
+            let mut full = Image { width: w, height: h, data: px.clone() };
+            let mut half = full.clone();
+            boxes(&mut full, sigma, sigma, Past::Edge, PASSES);
+            assert!(by_halves(&mut half, sigma, sigma));
+            let worst = full.data.iter().zip(&half.data).flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs())).fold(0.0, f32::max);
+            println!("{sigma}: {:.3}/255", worst * 255.0);
+            assert!(worst < up_to / 255.0, "{sigma}: {}", worst * 255.0);
+        }
+        assert!(!by_halves(&mut Image::new(9, 8), 20.0, 20.0));
     }
 
     /// Tiled and mirrored edges blur as if the picture had been enlarged by hand.
@@ -453,9 +629,12 @@ fn lines1(v: &mut [f32], len: usize, variance: f64) {
         for _ in 0..PASSES {
             // Running sum over the window, plus the fractional end taps.
             let mut s: f64 = a[1..2 * r + 2].iter().map(|x| f64::from(*x)).sum();
-            for i in 0..len {
-                b[pad + i] = ((s + f64::from(alpha * (a[i] + a[i + 2 * r + 2]))) * norm) as f32;
-                s += f64::from(a[i + 2 * r + 2] - a[i + 1]);
+            // The value leaving next is the end tap after that.
+            let mut end = a[0];
+            for ((o, first), next) in b[pad..pad + len].iter_mut().zip(&a[1..]).zip(&a[2 * r + 2..]) {
+                *o = ((s + f64::from(alpha * (end + next))) * norm) as f32;
+                s += f64::from(next - first);
+                end = *first;
             }
             std::mem::swap(&mut a, &mut b);
         }

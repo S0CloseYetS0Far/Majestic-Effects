@@ -43,6 +43,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::fast::{atan2_turns, sin_turns};
 use majestic_core::noise::{hash2, unit};
 use majestic_core::params::{self, AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider};
@@ -175,7 +176,7 @@ impl Warp {
             spin: (f("vortexSpeed", 0.0).clamp(-100.0, 100.0) * t) as f32,
             edge: pct("lensEdge", 50.0).clamp(0.001, 1.0),
             polar: [
-                (f("polarAngle", 0.0) / 360.0).rem_euclid(1.0) as f32,
+                (f("polarAngle", 0.0) / 360.0).fraction() as f32,
                 f("polarRepeats", 1.0).clamp(0.01, 100.0) as f32,
                 pct("polarInner", 0.0),
                 pct("polarOuter", 100.0),
@@ -191,7 +192,7 @@ impl Warp {
             k: (f("amount", 50.0).clamp(-400.0, 400.0) / 100.0) as f32,
             height: (f("height", 20.0).max(0.0) * s) as f32,
             wavelength: (f("wavelength", 80.0).max(1.0) * s) as f32,
-            phase: (f("speed", 1.0) * t + shift).rem_euclid(1.0) as f32,
+            phase: (f("speed", 1.0) * t + shift).fraction() as f32,
             dir: [a.sin() as f32, -a.cos() as f32],
             half_diag: ((w * w + h * h) as f32).sqrt() / 2.0,
             size: [w as f32, h as f32],
@@ -200,7 +201,7 @@ impl Warp {
                 [a2.sin() as f32, -a2.cos() as f32]
             },
             wavelength2: (f("wavelength", 80.0).max(1.0) * s * f("wave2", 70.0).clamp(5.0, 500.0) / 100.0) as f32,
-            phase2: (f("speed", 1.0) * t * f("wave2Speed", 130.0).clamp(-1000.0, 1000.0) / 100.0 + shift).rem_euclid(1.0) as f32,
+            phase2: (f("speed", 1.0) * t * f("wave2Speed", 130.0).clamp(-1000.0, 1000.0) / 100.0 + shift).fraction() as f32,
             cycles: (f("speed", 1.0) * t) as f32,
             drops: f("drops", 6.0).clamp(1.0, 64.0) as u32,
             seed: f("seed", 0.0).clamp(0.0, 1e9) as u32,
@@ -228,9 +229,9 @@ impl Warp {
         let d = [p[0] - self.c[0], p[1] - self.c[1]];
         let r = (d[0] * d[0] + d[1] * d[1]).sqrt();
         // Angle (from straight up, clockwise) across the width, radius down the height.
-        let ang = (atan2_turns(d[0], -d[1]) + 0.5).rem_euclid(1.0);
+        let ang = (atan2_turns(d[0], -d[1]) + 0.5).fraction();
         let [turn, repeats, lo, hi] = self.polar;
-        let ang = if turn == 0.0 && repeats == 1.0 { ang } else { ((ang - turn) * repeats).rem_euclid(1.0) };
+        let ang = if turn == 0.0 && repeats == 1.0 { ang } else { ((ang - turn) * repeats).fraction() };
         let span = if (hi - lo).abs() < 1e-3 { 1e-3 } else { hi - lo };
         [ang, (r / self.half_diag.max(1.0) - lo) / span]
     }
@@ -346,7 +347,7 @@ impl Warp {
                     if x.abs() > 3.0 || r < 1e-3 {
                         continue;
                     }
-                    let mut amp = self.height * (1.0 - age) * (-x * x).exp() * sin_turns(x);
+                    let mut amp = self.height * (1.0 - age) * majestic_core::fast::exp(-x * x) * sin_turns(x);
                     let [si, so] = self.soft;
                     if so > 0.0 {
                         amp *= ((self.radius - r) / so).clamp(0.0, 1.0);
@@ -380,7 +381,7 @@ impl Warp {
 
     /// Puddle's rings are born at speed 0 too, so its phase only comes from *Wave Phase*.
     fn phase_shift(&self) -> f32 {
-        (self.phase - self.cycles.rem_euclid(1.0)).rem_euclid(1.0)
+        (self.phase - self.cycles.fraction()).fraction()
     }
 
     /// True when the warp moves nothing.

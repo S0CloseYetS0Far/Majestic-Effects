@@ -178,13 +178,23 @@ pub fn coarse_field(w: usize, h: usize, step: usize, f: impl Fn(f32, f32) -> [f3
     });
     let inv = 1.0 / step as f32;
     crate::par::rows(&mut out, w, |y0, band| {
-        for (i, o) in band.iter_mut().enumerate() {
-            let (x, y) = (i % w, y0 + i / w);
-            let (gx, gy) = (x / step, y / step);
-            let (tx, ty) = ((x % step) as f32 * inv, (y % step) as f32 * inv);
-            let g = |a: usize, b: usize| grid.get(b * gw + a).copied().unwrap_or([0.0; 4]);
-            let (p00, p10, p01, p11) = (g(gx, gy), g(gx + 1, gy), g(gx, gy + 1), g(gx + 1, gy + 1));
-            *o = [0, 1, 2, 3].map(|c| (p00[c] * (1.0 - tx) + p10[c] * tx) * (1.0 - ty) + (p01[c] * (1.0 - tx) + p11[c] * tx) * ty);
+        // The two grid rows around, mixed; then `step` pixels from each value to the next.
+        let mut line = vec![[0.0f32; 4]; gw];
+        for (i, row) in band.chunks_exact_mut(w).enumerate() {
+            let y = y0 + i;
+            let ty = (y % step) as f32 * inv;
+            let (above, below) = grid[y / step * gw..].split_at(gw);
+            for ((o, a), b) in line.iter_mut().zip(above).zip(below) {
+                *o = [0, 1, 2, 3].map(|c| a[c] * (1.0 - ty) + b[c] * ty);
+            }
+            for (few, two) in row.chunks_mut(step).zip(line.windows(2)) {
+                let (a, b) = (two[0], two[1]);
+                for (k, o) in few.iter_mut().enumerate() {
+                    let tx = k as f32 * inv;
+                    let sx = 1.0 - tx;
+                    *o = [a[0] * sx + b[0] * tx, a[1] * sx + b[1] * tx, a[2] * sx + b[2] * tx, a[3] * sx + b[3] * tx];
+                }
+            }
         }
     });
     out

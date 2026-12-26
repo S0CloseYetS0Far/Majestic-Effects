@@ -183,7 +183,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 let (dx, dy) = (px_x - spot[0], px_y - spot[1]);
                 let q = (dx * dx + dy * dy) / (spot_r * spot_r);
                 let q = if soft_power == 1.0 { q } else { q.powf(soft_power) };
-                spot_k * (-q).exp()
+                spot_k * fast::exp(-q)
             } else {
                 0.0
             };
@@ -191,7 +191,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             for col in &cols {
                 let Some(&(edge, ray)) = col.get(x) else { continue };
                 let d = edge - y;
-                let f = if d >= 0.0 { (-d / height).exp() } else { (-(d / below).powi(2)).exp() };
+                let f = if d >= 0.0 { fast::exp(-d / height) } else { fast::exp(-(d / below).powi(2)) };
                 let k = (d / height + shift_color).clamp(0.0, 1.0);
                 for j in 0..3 {
                     light[j] += f * ray * (lo[j] + (hi[j] - lo[j]) * k) * gain[j];

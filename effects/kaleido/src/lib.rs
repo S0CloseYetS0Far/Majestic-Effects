@@ -35,6 +35,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::fast::{atan2_turns, sin_turns};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider};
 use majestic_core::sample::{Edge, Padded, Wrap};
@@ -135,7 +136,7 @@ pub fn folded(mode: usize, d: [f32; 2], size: f32, segments: f32) -> [f32; 2] {
         _ => {
             let r = (u[0] * u[0] + u[1] * u[1]).sqrt();
             let seg = 1.0 / segments.max(1.0);
-            let ang = atan2_turns(u[1], u[0]).rem_euclid(1.0);
+            let ang = atan2_turns(u[1], u[0]).fraction();
             let i = (ang / seg).floor();
             let mut a = ang - i * seg;
             if (i as i64) % 2 == 1 {
@@ -163,7 +164,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let src_pt = p.point("source", [w as f64, h as f64]);
     let t = fin(time, 0.0);
     let spin = fin(p.f("spin"), 30.0).clamp(-3600.0, 3600.0) * t;
-    let rot = ((fin(p.f("rotation"), 0.0) + spin) / 360.0).rem_euclid(1.0) as f32;
+    let rot = ((fin(p.f("rotation"), 0.0) + spin) / 360.0).fraction() as f32;
     let (sn, cs) = (sin_turns(rot), sin_turns(rot + 0.25));
     let (cx, cy, mut sx, mut sy) = (c[0] as f32, c[1] as f32, src_pt[0] as f32, src_pt[1] as f32);
     let shift = |id: &str| (fin(p.f(id), 0.0).clamp(-1e5, 1e5) * s) as f32;
@@ -173,7 +174,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let zoom = pct("zoom", 1.0, 10_000.0);
     let stretch = [pct("stretchX", 10.0, 1000.0), pct("stretchY", 10.0, 1000.0)];
     let amount = pct("amount", 0.0, 400.0);
-    let turn = (fin(p.f("mirrorRotation"), 0.0) / 360.0).rem_euclid(1.0) as f32;
+    let turn = (fin(p.f("mirrorRotation"), 0.0) / 360.0).fraction() as f32;
     let (ms, mc) = (sin_turns(turn), sin_turns(turn + 0.25));
     // Radial works in pixels (cell = 1 px), the tilings in cells.
     let unit = if mode == 0 { 1.0 } else { size };
@@ -214,7 +215,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             }
             // The read point, relative to the source point.
             let (mut ox, mut oy) = if mode == 5 {
-                let ang = (atan2_turns(dy, dx) - rot).rem_euclid(1.0);
+                let ang = (atan2_turns(dy, dx) - rot).fraction();
                 let k = (ang / seg).floor();
                 let mut a = (ang - k * seg) / seg;
                 if (k as i64) % 2 == 1 {

@@ -28,6 +28,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::finish::FILTER;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, join, point, popup, slider};
 use majestic_core::noise::{hash2, unit};
@@ -271,7 +272,7 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         // (Turns clockwise from Start Angle, distance) of a pixel, if it is in the sorted part.
         let polar = move |x: f32, y: f32| {
             let r = (x - cx).hypot(y - cy);
-            let t = (majestic_core::fast::atan2_turns(y - cy, x - cx) - start).rem_euclid(1.0);
+            let t = (majestic_core::fast::atan2_turns(y - cy, x - cx) - start).fraction();
             (r >= inner && t <= sweep).then_some((t, r))
         };
         // Rays and rings about a pixel apart (rays: at half the farthest radius).
@@ -294,7 +295,7 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             along(frame.pixels, w, count, sort, |x, y| {
                 polar(x, y).map(|(t, r)| {
                     let l = (r / thick) as usize;
-                    (l, if vary > 0.0 { (t - own(l)).rem_euclid(1.0) } else { t })
+                    (l, if vary > 0.0 { (t - own(l)).fraction() } else { t })
                 })
             });
         }

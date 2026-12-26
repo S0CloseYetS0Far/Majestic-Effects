@@ -26,6 +26,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::color::LUMA_709;
 use majestic_core::fast::sin_turns;
 use majestic_core::noise::{hash2, hash32, unit};
@@ -83,7 +84,7 @@ majestic_core::export_effect!(crate::DEF, crate::render);
 
 /// A hue on the colour wheel (0–1) as RGB.
 pub fn hue(h: f32) -> [f32; 3] {
-    let h6 = h.rem_euclid(1.0) * 6.0;
+    let h6 = h.fraction() * 6.0;
     let x = 1.0 - (h6 % 2.0 - 1.0).abs();
     match h6 as u32 {
         0 => [1.0, x, 0.0],
@@ -139,7 +140,7 @@ fn draw_one(band: &mut [majestic_core::Px], w: usize, by: usize, end: usize, at:
                 let dx = x as f32 + 0.5 - cx;
                 let d2 = dx * dx + dy * dy;
                 for j in 0..3 {
-                    o[j] += (-d2 * inv_core[j]).exp() * col[j];
+                    o[j] += majestic_core::fast::exp(-d2 * inv_core[j]) * col[j];
                 }
             }
         }
@@ -160,7 +161,7 @@ fn draw_one(band: &mut [majestic_core::Px], w: usize, by: usize, end: usize, at:
                 // Each direction is a ray both ways (a spike pair).
                 let along = (dx * cos + dy * sin).abs();
                 let across = (dx * sin - dy * cos) * inv_thin;
-                let g = (-across * across).exp() * 0.8 * gain;
+                let g = majestic_core::fast::exp(-across * across) * 0.8 * gain;
                 for j in 0..3 {
                     let f = (1.0 - along * inv_len[j]).max(0.0);
                     o[j] += f * f * g * col[j];
@@ -198,7 +199,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (wf, hf) = (w as f32, h as f32);
     let pct = |id: &str| (p.f(id) / 100.0) as f32;
     let axis = p.e("layout") == 1;
-    let turned = (p.f("spikeTurn") / 360.0).rem_euclid(1.0) as f32;
+    let turned = (p.f("spikeTurn") / 360.0).fraction() as f32;
     let shift = [(p.f("moveX") as f32 * t + p.f("startX") as f32) * s, (p.f("moveY") as f32 * t + p.f("startY") as f32) * s];
     // Axis Star: horizontal, vertical and the two diagonals, each with its own length and strength.
     let star: [(f32, f32, f32); 4] = [(0.0, pct("sizeX"), pct("brightX")), (0.25, pct("sizeY"), pct("brightY")), (0.125, pct("sizeD1"), pct("brightD1")), (0.375, pct("sizeD2"), pct("brightD2"))];

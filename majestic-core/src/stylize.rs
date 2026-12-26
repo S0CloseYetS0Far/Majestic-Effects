@@ -24,6 +24,7 @@ pub fn box_means(c: &[[f32; 3]], w: usize, h: usize, k: usize) -> Vec<[f32; 5]> 
 /// The mean of `x .. x + k` at every `x` of every line (`len` long, the last value repeated).
 fn line_means(src: &[[f32; 5]], len: usize, k: usize) -> Vec<[f32; 5]> {
     let mut out = vec![[0.0f32; 5]; src.len()];
+    let inv = 1.0 / k as f64;
     crate::par::rows(&mut out, len, |y0, band| {
         for (i, row) in band.chunks_exact_mut(len).enumerate() {
             let line = &src[(y0 + i) * len..(y0 + i + 1) * len];
@@ -34,12 +35,18 @@ fn line_means(src: &[[f32; 5]], len: usize, k: usize) -> Vec<[f32; 5]> {
                     acc[c] += f64::from(v[c]);
                 }
             }
-            for (x, o) in row.iter_mut().enumerate() {
-                *o = acc.map(|a| (a / k as f64) as f32);
-                let (add, sub) = (line[(x + k).min(len - 1)], line[x]);
+            let mut step = |o: &mut [f32; 5], add: &[f32; 5], sub: &[f32; 5]| {
                 for c in 0..5 {
+                    o[c] = (acc[c] * inv) as f32;
                     acc[c] += f64::from(add[c]) - f64::from(sub[c]);
                 }
+            };
+            let (whole, rest) = row.split_at_mut(len.saturating_sub(k));
+            for ((o, sub), add) in whole.iter_mut().zip(line).zip(&line[k.min(len)..]) {
+                step(o, add, sub);
+            }
+            for (o, sub) in rest.iter_mut().zip(&line[len.saturating_sub(k)..]) {
+                step(o, &line[len - 1], sub);
             }
         }
     });
@@ -50,23 +57,34 @@ fn line_means(src: &[[f32; 5]], len: usize, k: usize) -> Vec<[f32; 5]> {
 pub fn kuwahara(c: &[[f32; 3]], w: usize, h: usize, r: usize) -> Vec<[f32; 3]> {
     let k = r + 1;
     let m = box_means(c, w, h, k);
-    let get = |x: isize, y: isize| {
-        let (x, y) = (x.clamp(0, w as isize - 1) as usize, y.clamp(0, h as isize - 1) as usize);
-        m.get(y * w + x).copied().unwrap_or([0.0; 5])
-    };
-    crate::par::map(w * h, |i| {
-            let (x, y) = ((i % w) as isize, (i / w) as isize);
-            let r = r as isize;
-            let mut best = ([0.0f32; 3], f32::INFINITY);
-            for (ox, oy) in [(-r, -r), (0, -r), (-r, 0), (0, 0)] {
-                let q = get(x + ox, y + oy);
-                let var = q[4] - q[3] * q[3];
-                if var < best.1 {
-                    best = ([q[0], q[1], q[2]], var);
+    let mut out = vec![[0.0f32; 3]; w * h];
+    crate::par::rows(&mut out, w, |y0, band| {
+        for (i, row) in band.chunks_exact_mut(w).enumerate() {
+            let y = y0 + i;
+            // The windows above and below, each starting `r` to the left or at the pixel.
+            let above = &m[y.saturating_sub(r) * w..][..w];
+            let below = &m[y * w..][..w];
+            let calmest = |o: &mut [f32; 3], q: [&[f32; 5]; 4]| {
+                let mut best = (q[0], f32::INFINITY);
+                for q in q {
+                    let var = q[4] - q[3] * q[3];
+                    if var < best.1 {
+                        best = (q, var);
+                    }
                 }
+                *o = if best.1 < f32::INFINITY { [best.0[0], best.0[1], best.0[2]] } else { [0.0; 3] };
+            };
+            let edge = r.min(w);
+            let (first, rest) = row.split_at_mut(edge);
+            for (x, o) in first.iter_mut().enumerate() {
+                calmest(o, [&above[0], &above[x], &below[0], &below[x]]);
             }
-            best.0
-        })
+            for ((((o, a), b), c), d) in rest.iter_mut().zip(above).zip(&above[edge..]).zip(below).zip(&below[edge..]) {
+                calmest(o, [a, b, c, d]);
+            }
+        }
+    });
+    out
 }
 
 fn straight(p: &Px) -> [f32; 3] {

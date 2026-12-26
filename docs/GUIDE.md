@@ -1872,21 +1872,21 @@ dialogs); copy curves through the Bezier field instead.
 
   | Effect | Standard | Fast (12 threads) | Notes (Standard) |
   |---|---|---|---|
-  | M_BloomGlow | 1.5 s | 8 ms | 5–6 s with a radius under about 50 px and 5–6 Blur Layers |
-  | M_LightRays | 3 s | 23 ms | |
-  | M_NeonEdges | 2.5 s | 17 ms | |
-  | M_CameraFlare | 1 s | 5 ms | 1.5 s with 16 rays and 16 ghosts |
-  | M_SpeedBlur | 1.5 s | 25 ms | Directional, at any length or angle. Zoom and Spin about 3.5 s. |
-  | M_NoiseWarp | 1 s | 10 ms | |
-  | M_ChromaSplit | 2 s | 17 ms | |
+  | M_BloomGlow | 1.1 s | 8 ms | 5–6 s with a radius under about 50 px and 5–6 Blur Layers |
+  | M_LightRays | 2.3 s | 23 ms | |
+  | M_NeonEdges | 1.1 s | 17 ms | |
+  | M_CameraFlare | 0.6 s | 5 ms | 1.5 s with 16 rays and 16 ghosts |
+  | M_SpeedBlur | 1.4 s | 25 ms | Directional, at any length or angle. Zoom and Spin about 3.5 s. |
+  | M_NoiseWarp | 0.8 s | 10 ms | |
+  | M_ChromaSplit | 1.6 s | 17 ms | |
   | M_EmulsionGrain | 1.5 s | 19 ms | 3 s with large grain |
-  | M_LensVignette | 0.3 s | 2 ms | |
-  | M_ColorRamp | 0.5 s | 3 ms | |
-  | M_PatternMaker | 1.3 s | 10 ms | Cells 2 s, Cracks 2.5 s, up to 5.5 s with 8 octaves at full Roughness |
-  | M_ShapeReveal | 0.5 s | 2 ms | |
-  | M_NoiseReveal | 1.2 s | 10 ms | 3 s with 8 octaves of Detail |
+  | M_LensVignette | 0.2 s | 2 ms | |
+  | M_ColorRamp | 0.4 s | 3 ms | |
+  | M_PatternMaker | 1.1 s | 10 ms | Cells 2 s, Cracks 2.5 s, up to 5.5 s with 8 octaves at full Roughness |
+  | M_ShapeReveal | 0.3 s | 2 ms | |
+  | M_NoiseReveal | 0.9 s | 10 ms | 3 s with 8 octaves of Detail |
   | M_TileScatter | 0.4 s | 7 ms | 0.8 s with a few large tiles all moving |
-  | M_BlowoutFade | 1.2 s | 12 ms | Defocus 0.8 s; Flash + Defocus with a wide glow and blur 1.8 s |
+  | M_BlowoutFade | 1.5 s | 12 ms | Defocus 0.8 s; Flash + Defocus with a wide glow and blur 1.8 s |
   | M_GlitchJitter | 1 s | 63 ms | Up to 5 s in a slot where every operator fires with a large blur |
   | M_FlowMotionBlur | (helper) | 35 ms | Optical flow both ways is most of it. |
   | M_FlowRetime | (helper) | 42 ms | An in-between frame by Motion Flow; whole frames and Frame Blend take a few ms |

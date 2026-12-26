@@ -52,16 +52,29 @@ pub fn down2_map(src: &[Px], width: usize, height: usize, f: impl Fn(Px) -> Px +
                 let Some(row) = src.get(y * width..y * width + width) else {
                     continue;
                 };
-                for (x, p) in row.iter().enumerate() {
-                    let v = f(*p);
-                    if let Some(o) = dst.get_mut(x / 2) {
+                // Two at a time, added in the order they lie in.
+                for (o, two) in dst.iter_mut().zip(row.chunks(2)) {
+                    let mut sum = *o;
+                    let a = f(two[0]);
+                    for c in 0..4 {
+                        sum[c] += a[c];
+                    }
+                    if let Some(q) = two.get(1) {
+                        let b = f(*q);
                         for c in 0..4 {
-                            o[c] += v[c];
+                            sum[c] += b[c];
                         }
                     }
+                    *o = sum;
                 }
             }
-            for (cx, o) in dst.iter_mut().enumerate() {
+            // Only the last one of an odd row covers fewer.
+            let inv = 1.0 / count(0, cy);
+            let whole = width / 2;
+            for o in &mut dst[..whole] {
+                *o = [o[0] * inv, o[1] * inv, o[2] * inv, o[3] * inv];
+            }
+            for (cx, o) in dst.iter_mut().enumerate().skip(whole) {
                 let inv = 1.0 / count(cx, cy);
                 *o = o.map(|v| v * inv);
             }
@@ -75,11 +88,31 @@ pub fn down2_map(src: &[Px], width: usize, height: usize, f: impl Fn(Px) -> Px +
 /// the outer two. Its footprint overlaps its neighbours', so it is much less sensitive to
 /// where detail falls on the coarse grid than [`down2`]. Past the edges the edge pixel repeats.
 pub fn down2_smooth(img: &Image) -> Image {
-    // Rows first, then the columns through a transpose (the image is already at most a
-    // quarter of the frame here).
+    // Rows first, then the columns: each new row mixes four whole rows.
     let rows = down2_rows_smooth(img);
-    let t = crate::blur::transpose(&rows);
-    crate::blur::transpose(&down2_rows_smooth(&t))
+    let (cw, h) = (rows.width, rows.height);
+    let mut out = Image::new(cw, h.div_ceil(2));
+    if cw == 0 || h == 0 {
+        return out;
+    }
+    crate::par::rows(&mut out.data, cw, |y0, band| {
+        for (j, dst) in band.chunks_exact_mut(cw).enumerate() {
+            let y = 2 * (y0 + j) as isize;
+            let row = |i: isize| &rows.data[i.clamp(0, h as isize - 1) as usize * cw..][..cw];
+            let (a, b, c, d) = (row(y - 1), row(y), row(y + 1), row(y + 2));
+            for ((((o, a), b), c), d) in dst.iter_mut().zip(a).zip(b).zip(c).zip(d) {
+                *o = smooth4(a, b, c, d);
+            }
+        }
+    });
+    out
+}
+
+/// The kernel of [`down2_smooth`] on four pixels in a line.
+#[inline(always)]
+fn smooth4(a: &Px, b: &Px, c: &Px, d: &Px) -> Px {
+    let v = |ch: usize| (a[ch] + d[ch]) * 0.125 + (b[ch] + c[ch]) * 0.375;
+    [v(0), v(1), v(2), v(3)]
 }
 
 fn down2_rows_smooth(img: &Image) -> Image {
@@ -100,12 +133,18 @@ fn down2_rows_smooth(img: &Image) -> Image {
                     .copied()
                     .unwrap_or([0.0; 4])
             };
-            for (i, o) in dst.iter_mut().enumerate() {
+            let edge = |i: usize| {
                 let x = 2 * i as isize;
-                let (a, b, c, d) = (at(x - 1), at(x), at(x + 1), at(x + 2));
-                for ch in 0..4 {
-                    o[ch] = (a[ch] + d[ch]) * 0.125 + (b[ch] + c[ch]) * 0.375;
-                }
+                smooth4(&at(x - 1), &at(x), &at(x + 1), &at(x + 2))
+            };
+            dst[0] = edge(0);
+            // Pixels 2i − 1 … 2i + 2 are all there for these.
+            let inner = (w - 1) / 2;
+            for (o, q) in dst[1..].iter_mut().zip(src[1..].windows(4).step_by(2)) {
+                *o = smooth4(&q[0], &q[1], &q[2], &q[3]);
+            }
+            for i in inner.max(1)..cw {
+                dst[i] = edge(i);
             }
         }
     });
@@ -177,17 +216,22 @@ pub fn up2_row(img: &Image, y: usize, out: &mut [Px], scratch: &mut Vec<Px>) {
             0.75 * p[3] + 0.25 * q[3],
         ]
     }));
-    for (x, o) in out.iter_mut().enumerate() {
-        let (i, k) = taps(x, cw);
-        let (Some(p), Some(q)) = (scratch.get(i), scratch.get(k)) else {
-            continue;
-        };
-        *o = [
-            0.75 * p[0] + 0.25 * q[0],
-            0.75 * p[1] + 0.25 * q[1],
-            0.75 * p[2] + 0.25 * q[2],
-            0.75 * p[3] + 0.25 * q[3],
-        ];
+    // Each coarse pixel gives two: a quarter of the way to its neighbour on either side.
+    let Some(last) = scratch.last().copied() else { return };
+    scratch.push(last);
+    let mut left = scratch[0];
+    for (pair, two) in out.chunks_mut(2).zip(scratch.windows(2)) {
+        let (mid, right) = (two[0], two[1]);
+        let m = [0.75 * mid[0], 0.75 * mid[1], 0.75 * mid[2], 0.75 * mid[3]];
+        pair[0] = [m[0] + 0.25 * left[0], m[1] + 0.25 * left[1], m[2] + 0.25 * left[2], m[3] + 0.25 * left[3]];
+        if let Some(o) = pair.get_mut(1) {
+            *o = [m[0] + 0.25 * right[0], m[1] + 0.25 * right[1], m[2] + 0.25 * right[2], m[3] + 0.25 * right[3]];
+        }
+        left = mid;
+    }
+    // Past twice the coarse width the edge pixel repeats.
+    if let Some(rest) = out.get_mut(2 * cw..) {
+        rest.fill(last);
     }
 }
 

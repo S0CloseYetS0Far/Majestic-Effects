@@ -40,6 +40,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, point, popup, slider};
 use majestic_core::sample::{Edge, Padded, Wrap};
 use majestic_core::{Error, Frame, MAX_PIXELS};
@@ -254,7 +255,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let stretch = 1.0 + (fin(p.f("stretch"), 33.0).clamp(0.0, 400.0) / 100.0) as f32;
     let ratio = fin(p.f("ratio"), 2.0).clamp(1.2, 20.0) as f32;
     // Levels zoomed through: with time, and by Zoom.
-    let phase = (fin(time, 0.0) * fin(p.f("speed"), 0.25) + (fin(p.f("infZoom"), 100.0).clamp(0.1, 100_000.0) / 100.0).ln() / f64::from(ratio).ln()).rem_euclid(1.0) as f32;
+    let phase = (fin(time, 0.0) * fin(p.f("speed"), 0.25) + (fin(p.f("infZoom"), 100.0).clamp(0.1, 100_000.0) / 100.0).ln() / f64::from(ratio).ln()).fraction() as f32;
     let strands = [0.0f32, -1.0, 1.0, -2.0, 2.0][p.e("spiral").min(4)];
     let level = ratio.powf(phase);
     // The join of Stretch Edges' middle and sides, rounded over this much of the half width.
@@ -448,7 +449,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     let m = vx.abs().max(vy.abs()).max(1e-6);
                     // Bring the point into the ring (1/ratio, 1] of the frame at this zoom.
                     // A spiral moves a level (or two) once round: the strands join up.
-                    let z = if strands == 0.0 { level } else { ratio.powf((phase + strands * majestic_core::fast::atan2_turns(y - zc[1], x - zc[0])).rem_euclid(1.0)) };
+                    let z = if strands == 0.0 { level } else { ratio.powf((phase + strands * majestic_core::fast::atan2_turns(y - zc[1], x - zc[0])).fraction()) };
                     let mut k = m / z;
                     let mut sc = 1.0 / z;
                     while k <= 1.0 / ratio {

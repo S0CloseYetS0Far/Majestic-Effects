@@ -46,6 +46,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::blur::{Past, boxes, gaussian_edges};
 use majestic_core::color::LUMA_709;
 use majestic_core::fast::sin_turns;
@@ -175,7 +176,7 @@ fn sort_shaped(o: &mut [Px], w: usize, h: usize, l: &Lines, sort: &(dyn Fn(&mut 
         let r = (dx * dx + dy * dy).sqrt();
         let a = majestic_core::fast::atan2_turns(dy, dx) + 0.5;
         let a = a - a.floor();
-        if r < l.inner || (l.sweep < 1.0 && (a - start_turn).rem_euclid(1.0) > l.sweep) {
+        if r < l.inner || (l.sweep < 1.0 && (a - start_turn).fraction() > l.sweep) {
             return (OUT, 0.0);
         }
         if l.shape == 1 { ((a * turns) as u32, r) } else { (r.min(1e6) as u32, a) }

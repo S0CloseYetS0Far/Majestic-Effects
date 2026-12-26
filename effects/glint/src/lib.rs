@@ -43,11 +43,10 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use majestic_core::color::{Brightness, soft_threshold};
-use majestic_core::fast::sin_turns;
+use majestic_core::fast::{self, sin_turns};
 use majestic_core::finish::{LIGHT, SCREEN_FIRST};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, popup, slider, join};
-use majestic_core::sample::{Edge, Padded};
-use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px, par};
+use majestic_core::{Error, Frame, Image, MAX_PIXELS, par};
 
 const OWN: &[ParamDef] = &[
     slider("threshold", "Threshold %", 70.0, 0.0, 100.0, 0.0, 100.0, 1),
@@ -119,6 +118,43 @@ pub const SAMPLES_PER_PIXEL: usize = 12;
 
 /// How much light a spike carries in all: its weights add up to this.
 pub const SPIKE_GAIN: f32 = 2.0;
+
+/// How much of a light lands `dx`, `dy` pixels from it, per colour.
+struct Mark {
+    dx: i32,
+    dy: i32,
+    c: [f32; 3],
+}
+
+/// The spikes' samples, each shared out over the four pixels around it, by row and column.
+fn kernel(lines: &[Spike]) -> Vec<Mark> {
+    let mut all: Vec<Mark> = Vec::with_capacity(lines.iter().map(|l| 4 * l.taps.len()).sum());
+    for l in lines {
+        for (j, t) in l.taps.iter().enumerate() {
+            let dist = (j + 1) as f32 * l.step;
+            let (x, y) = (l.dir[0] * dist, l.dir[1] * dist);
+            let (x0, y0) = (x.floor(), y.floor());
+            let (fx, fy) = (x - x0, y - y0);
+            for (ox, oy, k) in [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)] {
+                // (Upright and level spikes miss the pixel beside them by a rounding error.)
+                if k > 1e-6 {
+                    all.push(Mark { dx: x0 as i32 + ox, dy: y0 as i32 + oy, c: t.map(|v| v * k) });
+                }
+            }
+        }
+    }
+    all.sort_by_key(|m| (m.dy, m.dx));
+    all.dedup_by(|b, a| {
+        let same = (a.dx, a.dy) == (b.dx, b.dy);
+        if same {
+            for ch in 0..3 {
+                a.c[ch] += b.c[ch];
+            }
+        }
+        same
+    });
+    all
+}
 
 /// The value for a spike `turn` turns clockwise from the first one, from the four directions'
 /// values `[Y, Diagonal 1, X, Diagonal 2]` (0°, 45°, 90°, 135°), interpolating between them.
@@ -304,67 +340,53 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let (sw, sh) = (small.width, small.height);
     let mut streak = Image::new(sw, sh);
     let lit = small.data.iter().filter(|q| q[0].max(q[1]).max(q[2]) > 1e-6).count();
+    // Every sample of every spike as whole-pixel steps and weights: a sample sits at the same
+    // place between pixels wherever it is read, so its bilinear weights are worked out once, and
+    // samples that share a pixel are added up.
+    let marks = kernel(&lines);
     if lit * 4 < sw * sh {
-        // Few lights (the usual case): each lit pixel spreads its light along the spikes,
-        // splatting with bilinear weights, which is exactly the transpose of gathering with
-        // bilinear reads. Cost follows the number of lights, not the frame size.
-        // Each band of rows draws its own rows of every splat, in the same order.
+        // Few lights (the usual case): each lit pixel spreads its light along the spikes. Cost
+        // follows the number of lights, not the frame size. Each band of rows draws its own rows.
         let lights: Vec<usize> = (0..sw * sh).filter(|&i| small.data[i][0].max(small.data[i][1]).max(small.data[i][2]) > 1e-6).collect();
-        let reach = longest * shrink + 2.0;
         par::rows(&mut streak.data, sw, |b0, band| {
-            let b1 = b0 + band.len() / sw;
+            let b1 = (b0 + band.len() / sw) as i32;
             for &i in &lights {
                 let q = &small.data[i];
-                let (sx, sy) = ((i % sw) as f32, (i / sw) as f32);
-                if sy + reach < b0 as f32 || sy - reach > b1 as f32 {
-                    continue;
-                }
-                for l in &lines {
-                    let d = l.dir;
-                    for (j, c) in l.taps.iter().enumerate() {
-                        let dist = (j + 1) as f32 * l.step;
-                        let ty = sy + d[1] * dist;
-                        let y0 = ty.floor();
-                        let yi = y0 as isize;
-                        if yi + 1 < b0 as isize || yi >= b1 as isize {
-                            continue;
-                        }
-                        let tx = sx + d[0] * dist;
-                        let x0 = tx.floor();
-                        let (fx, fy) = (tx - x0, ty - y0);
-                        let add = [q[0] * c[0], q[1] * c[1], q[2] * c[2]];
-                        for (ox, oy, k) in [(0, 0, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)] {
-                            let (xx, yy) = (x0 as isize + ox, yi + oy);
-                            if xx < 0 || yy < b0 as isize || xx as usize >= sw || yy as usize >= b1 || k <= 0.0 {
-                                continue;
-                            }
-                            if let Some(o) = band.get_mut((yy as usize - b0) * sw + xx as usize) {
-                                for ch in 0..3 {
-                                    o[ch] += add[ch] * k;
-                                }
-                            }
+                let (sx, sy) = ((i % sw) as i32, (i / sw) as i32);
+                // The marks go from top to bottom.
+                let from = marks.partition_point(|m| sy + m.dy < b0 as i32);
+                for m in marks[from..].iter().take_while(|m| sy + m.dy < b1) {
+                    let x = sx + m.dx;
+                    if x < 0 || x >= sw as i32 {
+                        continue;
+                    }
+                    if let Some(o) = band.get_mut((sy + m.dy) as usize * sw - b0 * sw + x as usize) {
+                        for ch in 0..3 {
+                            o[ch] += q[ch] * m.c[ch];
                         }
                     }
                 }
             }
         });
     } else {
-        let src = Padded::new(&small, Edge::Transparent);
+        // The same sums from the other side, a row at a time.
         par::rows(&mut streak.data, sw, |y0, band| {
-            for (i, o) in band.iter_mut().enumerate() {
-                let (x, y) = ((i % sw) as f32 + 0.5, (y0 + i / sw) as f32 + 0.5);
-                let mut acc = [0.0f32; 3];
-                for l in &lines {
-                    let d = l.dir;
-                    for (j, c) in l.taps.iter().enumerate() {
-                        let dist = (j + 1) as f32 * l.step;
-                        let q = src.at(x - d[0] * dist, y - d[1] * dist);
-                        for k in 0..3 {
-                            acc[k] += q[k] * c[k];
-                        }
+            for (r, row) in band.chunks_exact_mut(sw).enumerate() {
+                let y = (y0 + r) as i32;
+                for m in &marks {
+                    let from = y - m.dy;
+                    if from < 0 || from >= sh as i32 || m.dx.unsigned_abs() as usize >= sw {
+                        continue;
+                    }
+                    let src = &small.data[from as usize * sw..][..sw];
+                    let (to, src) = if m.dx >= 0 { (&mut row[m.dx as usize..], src) } else { (&mut row[..], &src[m.dx.unsigned_abs() as usize..]) };
+                    let c = m.c;
+                    for (o, q) in to.iter_mut().zip(src) {
+                        o[0] += q[0] * c[0];
+                        o[1] += q[1] * c[1];
+                        o[2] += q[2] * c[2];
                     }
                 }
-                *o = [acc[0], acc[1], acc[2], 0.0];
             }
         });
     }
@@ -386,21 +408,21 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         });
     }
     let add = p.e("blend") == 1;
-    par::each(frame.pixels, |i, px| {
-        let g = &big.data[i];
-        let gl: Px = [g[0] * strength, g[1] * strength, g[2] * strength, 0.0];
-        if only {
-            let a = (gl[0].max(gl[1]).max(gl[2])).clamp(0.0, 1.0);
-            *px = [gl[0], gl[1], gl[2], a];
-            return;
+    par::rows(frame.pixels, 1, |i0, band| {
+        for (px, g) in band.iter_mut().zip(&big.data[i0..]) {
+            let gl = [g[0] * strength, g[1] * strength, g[2] * strength];
+            let lit = fast::clamp(fast::max(fast::max(gl[0], gl[1]), gl[2]), 0.0, 1.0);
+            if only {
+                *px = [gl[0], gl[1], gl[2], lit];
+                continue;
+            }
+            for k in 0..3 {
+                let v = if add { px[k] + gl[k] } else { px[k] + gl[k] - px[k] * fast::min(gl[k], 1.0) };
+                px[k] = if v.is_finite() { fast::max(v, 0.0) } else { 0.0 };
+            }
+            // Glints can light up transparent areas.
+            px[3] = fast::max(px[3], lit);
         }
-        for k in 0..3 {
-            let v = if add { px[k] + gl[k] } else { px[k] + gl[k] - px[k] * gl[k].min(1.0) };
-            px[k] = if v.is_finite() { v.max(0.0) } else { 0.0 };
-        }
-        // Glints can light up transparent areas.
-        let lit = gl[0].max(gl[1]).max(gl[2]).clamp(0.0, 1.0);
-        px[3] = px[3].max(lit);
     });
     Ok(())
 }

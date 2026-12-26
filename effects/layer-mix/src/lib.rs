@@ -37,6 +37,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::color::{Brightness, luma, soft_threshold};
 use majestic_core::finish::hue_sat;
 use majestic_core::matte::{Refine, refine};
@@ -228,7 +229,7 @@ pub fn math(op: usize, a: f32, b: f32) -> f32 {
         6 => (a + b) / 2.0,
         7 => (a - b).abs(),
         8 => a + b - a * b,
-        9 => (a + b).rem_euclid(1.0),
+        9 => (a + b).fraction(),
         10 => 1.0 - (1.0 - (a + b).rem_euclid(2.0)).abs(),
         11 => {
             let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;

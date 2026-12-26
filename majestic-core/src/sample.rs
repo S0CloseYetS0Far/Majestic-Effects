@@ -356,6 +356,16 @@ impl Padded {
         }
     }
 
+    /// The level line at frame height `fy`, to read many points of: what depends on the height
+    /// alone is worked out once. `gain` multiplies everything read.
+    pub fn level_line(&self, fy: f32, gain: f32) -> LevelLine<'_> {
+        let y = fy + 0.5;
+        let y0 = whole(y).min(self.ph as u32 - 2);
+        let ty = y - y0 as f32;
+        let row = |j: usize| self.data.get(j * self.pw..(j + 1) * self.pw).unwrap_or(&[]);
+        LevelLine { top: row(y0 as usize), low: row(y0 as usize + 1), k: [(1.0 - ty) * gain, ty * gain] }
+    }
+
     /// Whether `(fx, fy)` is a point [`Padded::at_inside`] reads exactly.
     pub fn inside(&self, fx: f32, fy: f32) -> bool {
         (-0.5..=(self.pw - 1) as f32 - 0.5).contains(&fx)
@@ -409,6 +419,38 @@ impl Padded {
     }
 }
 
+/// A level line through a [`Padded`] picture (see [`Padded::level_line`]).
+pub struct LevelLine<'a> {
+    top: &'a [Px],
+    low: &'a [Px],
+    k: [f32; 2],
+}
+
+impl LevelLine<'_> {
+    /// The colours at the pixels' own columns, the border's included: `line[i]` is what
+    /// [`LevelLine::rgb`] reads at `i − ½`.
+    pub fn mixed(&self, line: &mut Vec<[f32; 3]>) {
+        line.clear();
+        let k = self.k;
+        line.extend(self.top.iter().zip(self.low).map(|(a, b)| [0, 1, 2].map(|c| a[c] * k[0] + b[c] * k[1])));
+    }
+
+    /// The colour at frame column `fx`, as [`Padded::at_inside`] reads it, without alpha.
+    #[inline(always)]
+    pub fn rgb(&self, fx: f32) -> [f32; 3] {
+        let x = fx + 0.5;
+        let x0 = (whole(x) as usize).min(self.top.len().saturating_sub(2));
+        let (Some([a, b]), Some([c, d])) = (self.top.get(x0..x0 + 2), self.low.get(x0..x0 + 2)) else {
+            return [0.0; 3];
+        };
+        let tx = x - x0 as f32;
+        let sx = 1.0 - tx;
+        let k = [sx * self.k[0], tx * self.k[0], sx * self.k[1], tx * self.k[1]];
+        let at = |i: usize| a[i] * k[0] + b[i] * k[1] + c[i] * k[2] + d[i] * k[3];
+        [at(0), at(1), at(2)]
+    }
+}
+
 /// `x` without its fraction; 0 for negative numbers and NaN.
 #[inline(always)]
 fn whole(x: f32) -> u32 {
@@ -452,6 +494,26 @@ pub fn weighted(p: [Px; 4], w: [f32; 4]) -> Px {
 #[cfg(test)]
 mod line_tests {
     use super::*;
+
+    #[test]
+    fn a_level_line_reads_like_single_points() {
+        let px: Vec<Px> = (0..70).map(|i| [i as f32, (i * i % 13) as f32, 1.0, 0.5]).collect();
+        let src = Padded::of(10, 7, &px, Edge::Transparent);
+        for y in [-0.5, 0.0, 0.5, 3.2, 6.9, 7.5] {
+            let line = src.level_line(y, 0.5);
+            for x in [-0.5, 0.0, 0.5, 4.7, 9.9, 10.5] {
+                let (a, b) = (line.rgb(x), src.at(x, y));
+                assert!((0..3).all(|c| (a[c] - 0.5 * b[c]).abs() < 1e-4), "{x} {y}: {a:?} {b:?}");
+            }
+            let mut all = vec![];
+            line.mixed(&mut all);
+            assert_eq!(all.len(), 12);
+            for (i, a) in all.iter().enumerate() {
+                let b = line.rgb(i as f32 - 0.5);
+                assert!((0..3).all(|c| (a[c] - b[c]).abs() < 1e-4), "{i} {y}: {a:?} {b:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_line_is_the_sum_of_its_samples() {

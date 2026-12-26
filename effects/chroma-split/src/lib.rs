@@ -266,8 +266,13 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         }
         all
     };
+    let (wf, hf) = (w as f32, h as f32);
+    let sample = |x: f32, y: f32| match wrap {
+        Wrap::No => src.at(x, y),
+        _ => src.at(wrap.fold(x, wf), wrap.fold(y, hf)),
+    };
     // Nothing but the two shifts: the short loop.
-    if lens.is_none() && !reshaped && wrap == Wrap::No && spectrum.is_empty() {
+    if lens.is_none() && !reshaped && spectrum.is_empty() {
         majestic_core::par::rows(frame.pixels, w, |y0, band| {
             for (y, row) in band
                 .chunks_exact_mut(w)
@@ -291,9 +296,16 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
                     let mut out = [0.0f32; 4];
                     for ch in 0..3 {
                         // Moving channel `ch` by `wt · shift` means reading it at p − wt · shift.
-                        let s = src.at(px - wt[ch] * sx, py - wt[ch] * sy);
-                        out[ch] = s[ch];
-                        out[3] = out[3].max(s[3]);
+                        let (x, y) = (px - wt[ch] * sx, py - wt[ch] * sy);
+                        // Only past the frame do the edges come into it.
+                        let [v, a] = if x >= 0.0 && x <= wf && y >= 0.0 && y <= hf {
+                            src.pair_inside(x, y, ch)
+                        } else {
+                            let s = sample(x, y);
+                            [s[ch], s[3]]
+                        };
+                        out[ch] = v;
+                        out[3] = majestic_core::fast::max(out[3], a);
                     }
                     *o = if amount >= 1.0 {
                         out
@@ -305,11 +317,6 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         });
         return Ok(());
     }
-    let (wf, hf) = (w as f32, h as f32);
-    let sample = |x: f32, y: f32| match wrap {
-        Wrap::No => src.at(x, y),
-        _ => src.at(wrap.fold(x, wf), wrap.fold(y, hf)),
-    };
     // More than 16 steps read the nearest pixel: they overlap so much that it does not show, and
     // four reads a step would pass the host's render budget.
     let near = if spectrum.len() > 16 { majestic_core::par::to_vec(frame.pixels) } else { Vec::new() };

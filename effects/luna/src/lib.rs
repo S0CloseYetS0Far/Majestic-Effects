@@ -29,6 +29,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::fill::{coarse_field, grid_step};
 use majestic_core::noise::Gradient;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, color, point, popup, slider};
@@ -94,7 +95,7 @@ pub fn phase_of(year: i32, month: i32, day: i32, hour: f64) -> f64 {
     let (y, m) = if month <= 2 { (year - 1, month + 12) } else { (year, month) };
     let a = (f64::from(y) / 100.0).floor();
     let jd = (365.25 * f64::from(y + 4716)).floor() + (30.6001 * f64::from(m + 1)).floor() + f64::from(day) + 2.0 - a + (a / 4.0).floor() - 1524.5 + hour / 24.0;
-    ((jd - 2_451_550.26) / 29.530_588_853).rem_euclid(1.0) * 360.0
+    ((jd - 2_451_550.26) / 29.530_588_853).fraction() * 360.0
 }
 
 /// Lommel–Seeliger brightness (×2, so a full moon is 1) for incidence cosine `mu0` and view
@@ -251,7 +252,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 // Light around it.
                 let mut g = [0.0f32; 3];
                 if glow > 0.0 && d < glow_reach {
-                    let k = glow * (-(d - rad).max(0.0) / glow_size).exp() * bright;
+                    let k = glow * fast::exp(-(d - rad).max(0.0) / glow_size) * bright;
                     for ch in 0..3 {
                         g[ch] += k * col[ch];
                     }
@@ -262,11 +263,11 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         // Red reaches a little further than green, blue less.
                         for ch in 0..3 {
                             let q = q / (1.0 + fringe * (1.0 - ch as f32));
-                            let shape = if $extra && ring { ring_at(q) } else { (-q * q).exp() };
+                            let shape = if $extra && ring { ring_at(q) } else { fast::exp(-q * q) };
                             g[ch] += halo * shape * bright * tint[ch];
                         }
                     } else {
-                        let k = halo * (-q * q).exp() * bright;
+                        let k = halo * fast::exp(-q * q) * bright;
                         for ch in 0..3 {
                             g[ch] += k * tint[ch];
                         }

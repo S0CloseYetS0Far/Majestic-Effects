@@ -220,12 +220,12 @@ fn draw(frame: &mut Frame, p: &Params, time: f64, atmosphere: f64) -> Result<(),
             let c = d / wid;
             // Softness bends the core's edge: under 100 % flat then sharp, over it hazy.
             let c2 = if soft == 1.0 { c * c } else { (c * c).powf(1.0 / soft) };
-            let k_core = (-c2 * 2.0).exp() * core_k;
+            let k_core = fast::exp(-c2 * 2.0) * core_k;
             let g = d / (wid * glow);
-            let mut k_edge = (-g * 2.0).exp() * edge_k;
+            let mut k_edge = fast::exp(-g * 2.0) * edge_k;
             if atmos > 0.0 && d < reach {
                 let n = haze.fbm((qx + p0x) / haze_cell, (qy + p0y) / haze_cell, haze_z, haze_octaves, 0.5);
-                k_edge += atmos * 0.35 * (-g * 0.5).exp() * fast::clamp(0.5 + n * 1.5, 0.0, 1.0);
+                k_edge += atmos * 0.35 * fast::exp(-g * 0.5) * fast::clamp(0.5 + n * 1.5, 0.0, 1.0);
             }
             let k = fade * bright;
             let l = [0, 1, 2].map(|ch| (core[ch] * k_core + edge[ch] * k_edge) * k);

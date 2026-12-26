@@ -39,6 +39,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::finish::FILTER;
 use majestic_core::color::LUMA_709;
 use majestic_core::noise::{hash2, hash32, unit};
@@ -475,7 +476,7 @@ fn vhs_rows<const EXTRA: bool>(v: &Vhs, out: &mut Image) {
         // Fast forward: three wide noisy bands climbing the picture, their lines torn.
         let mut searching = 0.0;
         if EXTRA && forward > 0.0 {
-            let u = (y as f32 / h as f32 * 3.0 + t as f32 * 2.3).rem_euclid(1.0);
+            let u = (y as f32 / h as f32 * 3.0 + t as f32 * 2.3).fraction();
             searching = forward * (1.0 - (u - 0.5).abs() * 5.0).clamp(0.0, 1.0);
             shift += searching * (rnd(y as u32 / 3, fr, seed ^ 0xff) - 0.5) * 60.0 * s;
         }
@@ -734,7 +735,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     } else if mode == 1 {
         // TV: ghost, static, rolling bar, scan lines.
         let roll = fin(p.f("roll"), 0.3) as f32;
-        let bar_y = ((t as f32 * roll).rem_euclid(1.0)) * h as f32;
+        let bar_y = ((t as f32 * roll).fraction()) * h as f32;
         let bar_h = h as f32 / 6.0;
         let ghost = (num("ghostSpacing", 4.0, -1000.0, 1000.0) * s).round() as isize;
         let ghost_k = pct("ghost", 15.0);
@@ -750,7 +751,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let grain = (num("noiseSize", 1.0, 1.0, 100.0) * s).round().max(1.0) as u32;
         // Vertical hold: the picture and a black blanking gap roll past.
         let gap = if v_hold != 0.0 { (h / 10).max(1) } else { 0 };
-        let rolled = ((t * v_hold).rem_euclid(1.0) * (h + gap) as f64) as usize;
+        let rolled = ((t * v_hold).fraction() * (h + gap) as f64) as usize;
         par::rows(&mut out.data, w, |y0, band| for (y, line) in band.chunks_exact_mut(w).enumerate().map(|(i, r)| (y0 + i, r)) {
             let d = ((y as f32 - bar_y).abs()).min(h as f32 - (y as f32 - bar_y).abs());
             let bar = bright * (-(d / bar_h).powi(2)).exp();
@@ -819,11 +820,11 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         }
     } else if mode == 2 {
         let (sn, cs) = num("lineAngle", 0.0, -3600.0, 3600.0).to_radians().sin_cos();
-        let roll = (t * fin(p.f("lineRoll"), 0.0).clamp(-200.0, 200.0)).rem_euclid(1.0) as f32;
+        let roll = (t * fin(p.f("lineRoll"), 0.0).clamp(-200.0, 200.0)).fraction() as f32;
         let sharp = 1.0 + 9.0 * pct("lineSharp", 0.0);
         let fringe = pct("lineFringe", 0.0) / 3.0;
         let dip_at = |u: f32| {
-            let d = 0.5 + 0.5 * ((u / spacing - roll).rem_euclid(1.0) * std::f32::consts::TAU).cos();
+            let d = 0.5 + 0.5 * ((u / spacing - roll).fraction() * std::f32::consts::TAU).cos();
             1.0 - lines * ((d - 0.5) * sharp + 0.5).clamp(0.0, 1.0)
         };
         par::rows(&mut out.data, w, |y0, band| for (y, line) in band.chunks_exact_mut(w).enumerate().map(|(i, r)| (y0 + i, r)) {

@@ -55,6 +55,7 @@
 // Tests may unwrap and panic: a failing test is supposed to stop.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::color::{Blend, Brightness, blend, light_alpha, luma, soft_threshold, unpremultiply};
 use majestic_core::fast::atan2_turns;
 use majestic_core::finish::{ADD_FIRST, LIGHT};
@@ -247,6 +248,24 @@ fn gather<const SAME: bool, const TURN: bool>(img: &Image, c: [f64; 2], ratio: f
             .map(|(i, r)| (y0 + i, r))
         {
             let dy = y as f32 + 0.5 - cy;
+            if inside && SAME {
+                // The usual case: the first sample is the pixel itself, and each other one runs
+                // along a level line of its own.
+                let own = &img.data[y * img.width..][..img.width];
+                let lines: [_; TAPS] = std::array::from_fn(|k| src.level_line(cy + dy * f[k], w[k][0]));
+                for (x, (o, p)) in row.iter_mut().zip(own).enumerate() {
+                    let dx = x as f32 + 0.5 - cx;
+                    let mut acc = [p[0] * w[0][0], p[1] * w[0][0], p[2] * w[0][0]];
+                    for k in 1..TAPS {
+                        let s = lines[k].rgb(cx + dx * f[k]);
+                        acc[0] += s[0];
+                        acc[1] += s[1];
+                        acc[2] += s[2];
+                    }
+                    *o = [acc[0], acc[1], acc[2], 0.0];
+                }
+                continue;
+            }
             for (x, o) in row.iter_mut().enumerate() {
                 let dx = x as f32 + 0.5 - cx;
                 // Only the colour is gathered: the rays' coverage is worked out from it at the end.
@@ -438,13 +457,13 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let (cx, cy, sw) = (c[0] as f32, c[1] as f32, source.width);
         // In frame pixels, so a preview at half resolution fades over the same distance.
         let fade = (frame.scale as f32 * if half { 4.0 } else { 8.0 }).max(1.0);
-        let shift = (p.f("shimmerShift") / 360.0).rem_euclid(1.0) as f32;
+        let shift = (p.f("shimmerShift") / 360.0).fraction() as f32;
         majestic_core::par::each(&mut source.data, |i, o| {
             if o[0].max(o[1]).max(o[2]) <= 0.0 {
                 return;
             }
             let (dx, dy) = ((i % sw) as f32 + 0.5 - cx, (i / sw) as f32 + 0.5 - cy);
-            let t = (atan2_turns(dy, dx) - shift).rem_euclid(1.0) * RING as f32;
+            let t = (atan2_turns(dy, dx) - shift).fraction() * RING as f32;
             let (k, f) = (t as usize % RING, t.fract());
             let n = ring[k] + (ring[(k + 1) % RING] - ring[k]) * f;
             // At the point itself every direction meets: no beams there.
@@ -501,6 +520,13 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 up2_row(&r, y, &mut line, &mut scratch);
             } else if let Some(src) = r.data.get(y * w..y * w + w) {
                 line.copy_from_slice(src);
+            }
+            if !only && !dark && mode == Blend::Add {
+                for (o, g) in row.iter_mut().zip(&line) {
+                    let rgb = [g[0] * k[0], g[1] * k[1], g[2] * k[2]];
+                    *o = blend(*o, [rgb[0], rgb[1], rgb[2], light_alpha(rgb)], Blend::Add);
+                }
+                continue;
             }
             for (o, g) in row.iter_mut().zip(&line) {
                 let rgb = [g[0] * k[0], g[1] * k[1], g[2] * k[2]];

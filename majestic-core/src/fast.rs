@@ -25,6 +25,62 @@ pub fn clamp(x: f32, lo: f32, hi: f32) -> f32 {
     min(max(x, lo), hi)
 }
 
+/// The part of a number after its whole part, counted upwards from the whole number below: 0.75
+/// for −0.25. The same as `rem_euclid(1.0)`, which calls a slow library function.
+pub trait Fraction {
+    /// 0–1 (1 itself only for a negative number too small to tell from 0).
+    fn fraction(self) -> Self;
+}
+
+impl Fraction for f32 {
+    #[inline(always)]
+    fn fraction(self) -> f32 {
+        self - self.floor()
+    }
+}
+
+impl Fraction for f64 {
+    #[inline(always)]
+    fn fraction(self) -> f64 {
+        self - self.floor()
+    }
+}
+
+/// Sine and cosine of `t` turns to within 10⁻⁶, without a library call: the angle is brought
+/// into the eighth of a turn round the nearest quarter, where short Taylor polynomials reach
+/// that far, and the quarter says which is which.
+#[inline(always)]
+pub fn sin_cos_turns(t: f32) -> (f32, f32) {
+    let quarters = (4.0 * t + 0.5).floor();
+    let x = (4.0 * t - quarters) * std::f32::consts::FRAC_PI_2;
+    let z = x * x;
+    let s = x * (1.0 - z * (1.0 / 6.0 - z * (1.0 / 120.0 - z * (1.0 / 5040.0))));
+    let c = 1.0 - z * (0.5 - z * (1.0 / 24.0 - z * (1.0 / 720.0 - z * (1.0 / 40320.0))));
+    match quarters as i32 & 3 {
+        0 => (s, c),
+        1 => (c, -s),
+        2 => (-s, -c),
+        _ => (-c, s),
+    }
+}
+
+/// `e^x` to within 10⁻⁶ of it, without a library call, for the usual fades `exp(−…)`: 0 below
+/// −87 and for NaN, and `x` is taken as 88 above that. `e^x = 2^n · e^r` with `|r| ≤ ln 2 / 2`,
+/// where a Taylor polynomial of degree 6 reaches that far; `2^n` is written straight into the
+/// exponent bits.
+#[inline(always)]
+pub fn exp(x: f32) -> f32 {
+    if !(x > -87.0) {
+        return 0.0;
+    }
+    let x = min(x, 88.0);
+    let n = (x * std::f32::consts::LOG2_E + 0.5).floor();
+    // ln 2 in two parts, so that taking n of them off loses nothing.
+    let r = x - n * 0.693_145_75 - n * 1.428_606_8e-6;
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r * (1.0 / 720.0))))));
+    p * f32::from_bits(((n as i32 + 127) as u32) << 23)
+}
+
 /// `sin(2π·t)` to about ±0.001, without a library call (several times cheaper in the
 /// interpreter). `t` is reduced to `x` in −½…½, `y = 2x`, and `sin(πy)` is approximated by the
 /// parabola `s = 4y(1 − |y|)` (exact at 0, ±½ and ±1), corrected by `s + 0.225·(s|s| − s)`,
@@ -74,6 +130,35 @@ pub fn atan2_turns(y: f32, x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fraction_is_the_euclidean_remainder() {
+        for v in [0.0f32, 0.25, -0.25, 7.125, -7.125, 1.0, -1.0, -1e-9, 1e-9, 123456.7, -98765.4, 3e9] {
+            assert_eq!(v.fraction(), v.rem_euclid(1.0), "{v}");
+            assert_eq!(f64::from(v).fraction(), f64::from(v).rem_euclid(1.0), "{v}");
+        }
+    }
+
+    #[test]
+    fn exp_matches_the_library() {
+        for i in -8699..8800 {
+            let x = i as f32 / 100.0;
+            let want = f64::from(x).exp();
+            assert!((f64::from(exp(x)) / want - 1.0).abs() < 1e-6, "{x}: {}, not {want}", exp(x));
+        }
+        assert_eq!([exp(0.0), exp(-87.5), exp(f32::NEG_INFINITY), exp(f32::NAN)], [1.0, 0.0, 0.0, 0.0]);
+        assert!(exp(1e9).is_finite());
+    }
+
+    #[test]
+    fn sin_cos_turns_matches_the_library() {
+        for i in -4000..4000 {
+            let t = i as f32 / 1999.0;
+            let (s, c) = (f64::from(t) * std::f64::consts::TAU).sin_cos();
+            let (a, b) = sin_cos_turns(t);
+            assert!((f64::from(a) - s).abs() < 1e-6 && (f64::from(b) - c).abs() < 1e-6, "{t}: {a} {b}, not {s} {c}");
+        }
+    }
 
     #[test]
     fn atan2_turns_matches_atan2() {

@@ -33,6 +33,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::color::LUMA_709;
 use majestic_core::fast::{atan2_turns, sin_turns};
 use majestic_core::finish::hue_sat;
@@ -221,7 +222,7 @@ pub fn ease(t: f32, slow_in: f32, slow_out: f32) -> f32 {
 fn gauss_line(n: usize, c: f32, k: f32) -> Vec<f32> {
     (0..n).map(|i| {
         let d = i as f32 + 0.5 - c;
-        (-d * d * k).exp()
+        majestic_core::fast::exp(-d * d * k)
     }).collect()
 }
 
@@ -415,7 +416,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 0 => 6,
                 n => n,
             };
-            let rot = (p.f("spikeRotation") / 360.0).rem_euclid(1.0) as f32;
+            let rot = (p.f("spikeRotation") / 360.0).fraction() as f32;
             let len = size / 4.0;
             let n = len.ceil().clamp(4.0, 16.0) as usize;
             let lengths = ["lengthRed", "lengthGreen", "lengthBlue"].map(|id| (p.f(id) / 100.0) as f32);
@@ -533,14 +534,14 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
                 let d0 = ((x - ccx).powi(2) + (y - ccy).powi(2)).sqrt() / size;
                 let mut acc = [0.0f32; 3];
-                let hot = (-d0 * d0 * 2.0).exp() * 2.0 + (-d0 * 0.6).exp() * 0.4;
+                let hot = majestic_core::fast::exp(-d0 * d0 * 2.0) * 2.0 + majestic_core::fast::exp(-d0 * 0.6) * 0.4;
                 for c in 0..3 {
                     acc[c] += hot * hot_k * tint[c];
                 }
                 if ray_k > 0.0 {
                     let a = atan2_turns(y - ccy, x - ccx);
                     let v = noise.at(sin_turns(a + 0.25) * 7.0, sin_turns(a) * 7.0, 0.5).max(0.0);
-                    let ray = v * v * 6.0 * (-d0 * 0.8).exp() * ray_k;
+                    let ray = v * v * 6.0 * majestic_core::fast::exp(-d0 * 0.8) * ray_k;
                     for c in 0..3 {
                         acc[c] += ray * tint[c];
                     }

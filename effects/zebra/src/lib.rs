@@ -36,6 +36,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::color::LUMA_709;
 use majestic_core::blur::gaussian_edges;
 use majestic_core::fast::sin_turns;
@@ -144,8 +145,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let (chroma_k, luma_k) = (pct("scaleChroma", 100.0), pct("scaleLuma", 100.0));
     let freq = fin(p.f("frequency"), 4.0).clamp(0.01, 200.0) as f32;
     let each = ["freqRed", "freqGreen", "freqBlue"].map(|id| freq * fin(p.f(id), 1.0).clamp(0.0, 20.0) as f32);
-    let drift = ((fin(p.f("phase"), 0.0) + fin(time, 0.0) * fin(p.f("phaseSpeed"), 0.0)).rem_euclid(1.0)) as f32;
-    let phases = ["phaseRed", "phaseGreen", "phaseBlue"].map(|id| fin(p.f(id), 0.0).rem_euclid(1.0) as f32);
+    let drift = ((fin(p.f("phase"), 0.0) + fin(time, 0.0) * fin(p.f("phaseSpeed"), 0.0)).fraction()) as f32;
+    let phases = ["phaseRed", "phaseGreen", "phaseBlue"].map(|id| fin(p.f(id), 0.0).fraction() as f32);
     let (bright, offset, by_source) = (pct("brightness", 100.0), pct("offset", 0.0), pct("scaleSource", 0.0).clamp(0.0, 1.0));
     // The plain zebra and hotspots.
     if mode <= 2 && fin(p.f("sourceBlur"), 0.0) <= 0.0 && mix == 0.0 && !matte {
@@ -164,7 +165,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 } else {
                     let (x, y) = ((i % w) as f32, (y0 + i / w) as f32);
                     let u = (x * cs + y * sn) / (stripe * 2.0) + phase;
-                    match (mode, u.rem_euclid(1.0) < 0.5) {
+                    match (mode, u.fraction() < 0.5) {
                         (0, true) => [1.0; 3],
                         (0, false) => [0.0; 3],
                         (_, true) => [col[0], col[1], col[2]],
@@ -201,7 +202,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     }
                     let (x, y) = ((i % w) as f32, (y0 + i / w) as f32);
                     let u = (x * cs + y * sn) / (stripe * 2.0) + phase;
-                    let on = u.rem_euclid(1.0) < 0.5;
+                    let on = u.fraction() < 0.5;
                     match (mode, on) {
                         (0, true) => [1.0; 3],
                         (0, false) => [0.0; 3],

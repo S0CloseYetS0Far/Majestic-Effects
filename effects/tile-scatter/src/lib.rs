@@ -57,6 +57,7 @@
 // Tests may unwrap and panic: a failing test is supposed to stop.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::fast;
 use majestic_core::noise::{hash2, hash32, unit};
 use majestic_core::params::{
@@ -212,7 +213,7 @@ pub fn render(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
             4 => {
                 let ring = i.min(j).min(cols - 1 - i).min(rows - 1 - j) as f32;
                 let rings = cols.min(rows).div_ceil(2).max(1) as f32;
-                let a = ((cy - hf / 2.0).atan2(cx - wf / 2.0) / std::f32::consts::TAU).rem_euclid(1.0);
+                let a = ((cy - hf / 2.0).atan2(cx - wf / 2.0) / std::f32::consts::TAU).fraction();
                 (ring + a) / rings
             }
             5 => {

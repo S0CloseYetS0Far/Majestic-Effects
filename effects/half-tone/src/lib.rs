@@ -35,6 +35,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::finish::FILTER;
 use majestic_core::blur::gaussian_edges;
 use majestic_core::color::luma;
@@ -210,7 +211,7 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     let own = [["redShiftX", "redShiftY"], ["greenShiftX", "greenShiftY"], ["blueShiftX", "blueShiftY"]];
     for (screen, ids) in screens.iter_mut().zip(own) {
         screen.wide = wide;
-        screen.phase = num("ringPhase", 0.0).rem_euclid(1.0);
+        screen.phase = num("ringPhase", 0.0).fraction();
         screen.count = num("ringCount", 0.0).max(0.0);
         screen.shift = [0, 1].map(|k| moved[k] + if ink_mode == 1 || ink_mode == 3 { num(ids[k], 0.0).clamp(-100.0, 100.0) * size } else { 0.0 });
     }

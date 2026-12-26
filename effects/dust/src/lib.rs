@@ -20,6 +20,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::fast::Fraction as _;
 use majestic_core::fast::sin_turns;
 use majestic_core::finish::hue_sat;
 use majestic_core::noise::{Gradient, hash2, hash32, unit};
@@ -155,7 +156,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         let (depth, ends) = if drift == 0.0 {
             (depth, 1.0)
         } else {
-            let d = (depth + drift * t).rem_euclid(1.0);
+            let d = (depth + drift * t).fraction();
             (d, (d.min(1.0 - d) * 8.0).min(1.0))
         };
         let speed = (0.3 + depth * 1.4) * (1.0 + vary_speed * (unit(hash32(hh ^ 5)) * 2.0 - 1.0));

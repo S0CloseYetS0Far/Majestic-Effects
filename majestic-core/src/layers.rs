@@ -70,14 +70,21 @@ pub fn layered<P: Copy>(w: usize, h: usize, weights: &[f32], [lattice, grain]: [
         });
         let inv = 1.0 / step as f32;
         par::rows(&mut out, w, |y0, band| {
-            for (i, v) in band.iter_mut().enumerate() {
-                let (x, y) = (i % w, y0 + i / w);
-                let at = |a: usize, b: usize| grid.get(b * gw + a).copied().unwrap_or(0.0);
-                let (gx, gy) = (x / step, y / step);
-                let (tx, ty) = ((x % step) as f32 * inv, (y % step) as f32 * inv);
-                let top = at(gx, gy) + (at(gx + 1, gy) - at(gx, gy)) * tx;
-                let bottom = at(gx, gy + 1) + (at(gx + 1, gy + 1) - at(gx, gy + 1)) * tx;
-                *v += top + (bottom - top) * ty;
+            // The two grid rows around, mixed; then `step` pixels from each value to the next.
+            let mut line = vec![0.0f32; gw];
+            for (i, row) in band.chunks_exact_mut(w).enumerate() {
+                let y = y0 + i;
+                let ty = (y % step) as f32 * inv;
+                let (above, below) = grid[y / step * gw..].split_at(gw);
+                for ((o, a), b) in line.iter_mut().zip(above).zip(below) {
+                    *o = a + (b - a) * ty;
+                }
+                for (few, two) in row.chunks_mut(step).zip(line.windows(2)) {
+                    let (a, more) = (two[0], (two[1] - two[0]) * inv);
+                    for (k, v) in few.iter_mut().enumerate() {
+                        *v += a + more * k as f32;
+                    }
+                }
             }
         });
     }
