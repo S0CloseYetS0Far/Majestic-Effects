@@ -1,6 +1,6 @@
 //! `--stress [cases] [M_Name …]`: every effect with settings at and past their limits, broken
 //! numbers, odd frame sizes, damaged pixels and missing neighbour frames. Prints each panic,
-//! hang, memory blow-up and invalid pixel with the settings that caused it (once per place).
+//! hang, memory blow-up, refusal and invalid pixel with the settings that caused it (once per place).
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -17,7 +17,7 @@ use crate::{Effect, Kind, alloc};
 static PLACE: Mutex<String> = Mutex::new(String::new());
 
 /// A small generator (xorshift64*), so that a run can be repeated exactly.
-struct Rng(u64);
+pub struct Rng(pub u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -26,7 +26,7 @@ impl Rng {
         self.0 ^= self.0 >> 27;
         self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
-    fn unit(&mut self) -> f64 {
+    pub fn unit(&mut self) -> f64 {
         (self.next() >> 11) as f64 / (1u64 << 53) as f64
     }
     fn pick<T: Copy>(&mut self, of: &[T]) -> T {
@@ -89,7 +89,7 @@ fn picture((w, h): (usize, usize), kind: u8, t: f64) -> Vec<Px> {
 }
 
 /// The place of a parameter's first number in the flat list.
-fn at(params: &[ParamDef], i: usize) -> usize {
+pub fn at(params: &[ParamDef], i: usize) -> usize {
     params[..i].iter().map(|p| p.kind.width()).sum()
 }
 
@@ -139,6 +139,8 @@ fn run(e: &Effect, c: &Case) -> (Option<String>, f64) {
     let area = c.size.0 * c.size.1;
     let bad = if r.is_err() {
         Some(format!("PANIC {}", PLACE.lock().map(|p| p.clone()).unwrap_or_default()))
+    } else if matches!(r, Ok(Err(majestic_core::Error::TooLarge))) {
+        Some("REFUSED as too large".into())
     } else if secs > 0.35 + area as f64 * 4e-6 {
         Some("SLOW".into())
     } else if used > 256 + (area * 16 * 24 >> 20) {
@@ -222,7 +224,8 @@ pub fn stress(effects: &[Effect], cases: usize, only: &[String]) -> usize {
         // Many settings at once.
         for i in 0..cases {
             let hostile = i % 4 == 3;
-            let size = rng.pick(&sizes);
+            // Now and then a whole frame: only there an effect can want too much memory.
+            let size = if i % 50 == 49 { (1920, 1080) } else { rng.pick(&sizes) };
             let mut c = plain(size);
             let share = rng.pick(&[0.1, 0.4, 1.0]);
             for (j, p) in params.iter().enumerate() {

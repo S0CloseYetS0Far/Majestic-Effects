@@ -309,7 +309,7 @@ fn edges_cast_rays_from_outlines_only() {
             img.data[y * w + x] = [1.0; 4];
         }
     }
-    let e = edge_source(&img.data, w, h, 0.1, 1);
+    let e = edge_source(&img.data, w, h, 0.1, 1, 1.0);
     assert!(e[60 * w + 30][0] > 0.5 && e[60 * w + 60][0] == 0.0);
 }
 

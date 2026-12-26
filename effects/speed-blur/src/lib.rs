@@ -217,39 +217,28 @@ pub fn passes_for(px: f64) -> usize {
 /// four sample points move linearly along a row (`s = base + step · x`), so each costs one
 /// multiply-add per coordinate instead of a full matrix product, and rows whose samples all
 /// fall inside the padded frame skip the clamping.
-fn gather_pass(img: &Padded, w: usize, h: usize, c: [f64; 2], taps: &[Affine; TAPS], share: &[f32; TAPS]) -> Image {
-    let mut out = Image::new(w, h);
-    if w == 0 {
-        return out;
-    }
+///
+/// This makes row `y` of the result.
+fn gather_line(img: &Padded, y: usize, row: &mut [[f32; 4]], c: [f64; 2], taps: &[Affine; TAPS], share: &[f32; TAPS]) {
     let (cx, cy) = (c[0] as f32, c[1] as f32);
-    majestic_core::par::rows(&mut out.data, w, |y0, band| {
-        for (y, row) in band
-            .chunks_exact_mut(w)
-            .enumerate()
-            .map(|(i, r)| (y0 + i, r))
-        {
-            let dy = y as f32 + 0.5 - cy;
-            // Sample point of tap k at column x: base[k] + step[k] · x.
-            let dx0 = 0.5 - cx;
-            let bx: [f32; TAPS] =
-                std::array::from_fn(|k| cx + taps[k][0] * dx0 + taps[k][1] * dy + taps[k][4]);
-            let by: [f32; TAPS] =
-                std::array::from_fn(|k| cy + taps[k][2] * dx0 + taps[k][3] * dy + taps[k][5]);
-            let sx: [f32; TAPS] = std::array::from_fn(|k| taps[k][0]);
-            let sy: [f32; TAPS] = std::array::from_fn(|k| taps[k][2]);
-            let last = (w - 1) as f32;
-            let inside = (0..TAPS).all(|k| {
-                img.inside(bx[k], by[k]) && img.inside(bx[k] + sx[k] * last, by[k] + sy[k] * last)
-            });
-            if inside {
-                gather_row::<true>(img, row, &bx, &by, &sx, &sy, share);
-            } else {
-                gather_row::<false>(img, row, &bx, &by, &sx, &sy, share);
-            }
-        }
+    let dy = y as f32 + 0.5 - cy;
+    // Sample point of tap k at column x: base[k] + step[k] · x.
+    let dx0 = 0.5 - cx;
+    let bx: [f32; TAPS] =
+        std::array::from_fn(|k| cx + taps[k][0] * dx0 + taps[k][1] * dy + taps[k][4]);
+    let by: [f32; TAPS] =
+        std::array::from_fn(|k| cy + taps[k][2] * dx0 + taps[k][3] * dy + taps[k][5]);
+    let sx: [f32; TAPS] = std::array::from_fn(|k| taps[k][0]);
+    let sy: [f32; TAPS] = std::array::from_fn(|k| taps[k][2]);
+    let last = row.len().saturating_sub(1) as f32;
+    let inside = (0..TAPS).all(|k| {
+        img.inside(bx[k], by[k]) && img.inside(bx[k] + sx[k] * last, by[k] + sy[k] * last)
     });
-    out
+    if inside {
+        gather_row::<true>(img, row, &bx, &by, &sx, &sy, share);
+    } else {
+        gather_row::<false>(img, row, &bx, &by, &sx, &sy, share);
+    }
 }
 
 #[inline(always)]
@@ -315,6 +304,7 @@ pub fn biased_blur(img: &Image, motion: Motion, lo: f64, hi: f64, passes: usize,
     let lead = if span > 0.0 { lo / span } else { 0.0 };
     let c = motion.center();
     let mut cur = Padded::new(img, edge);
+    let mut next = if passes > 1 { Padded::empty(w, h) } else { Padded::empty(0, 0) };
     let mut out = Image::new(0, 0);
     let mut step = delta;
     for j in 0..passes {
@@ -322,12 +312,20 @@ pub fn biased_blur(img: &Image, motion: Motion, lo: f64, hi: f64, passes: usize,
         let taps: [Affine; TAPS] = std::array::from_fn(|k| motion.affine(start + k as f64 * step));
         let light: [f64; TAPS] = std::array::from_fn(|k| (bias * k as f64 * step / span.max(1e-12)).exp());
         let all: f64 = light.iter().sum();
-        // (The last pass's picture, now in `cur`, goes first: one canvas less at once.)
-        drop(std::mem::replace(&mut out, Image::new(0, 0)));
-        out = gather_pass(&cur, w, h, c, &taps, &light.map(|v| (v / all) as f32));
+        let share = light.map(|v| (v / all) as f32);
         step *= TAPS as f64;
         if j + 1 < passes {
-            cur = Padded::new(&out, edge);
+            next.fill(edge, |y, row| gather_line(&cur, y, row, c, &taps, &share));
+            std::mem::swap(&mut cur, &mut next);
+        } else {
+            // (The spare picture goes first: one canvas less at once.)
+            next = Padded::empty(0, 0);
+            out = Image::new(w, h);
+            par::rows(&mut out.data, w, |y0, band| {
+                for (i, row) in band.chunks_exact_mut(w).enumerate() {
+                    gather_line(&cur, y0 + i, row, c, &taps, &share);
+                }
+            });
         }
     }
     out
@@ -964,9 +962,18 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
 }
 
 /// How many times to halve a `w × h` picture grown by `m` on each side so that a plug-in's
-/// memory (1 GiB) and instructions are enough for it. The native program has no such limits.
+/// memory (1 GiB) and instructions are enough for it. The native program only does so where the
+/// grown picture is many times the frame: a wide spin would need gigabytes, and take seconds.
 fn too_big(p: &Params, w: usize, h: usize, m: [usize; 2], scale: f64) -> Option<u32> {
-    cfg!(target_arch = "wasm32").then(|| halvings(p, w, h, m, scale)).filter(|n| *n > 0)
+    let n = if cfg!(target_arch = "wasm32") { halvings(p, w, h, m, scale) } else { native_halvings(w, h, m) };
+    (n > 0).then_some(n)
+}
+
+fn native_halvings(w: usize, h: usize, m: [usize; 2]) -> u32 {
+    let area = (w + 2 * m[0]) as f64 * (h + 2 * m[1]) as f64;
+    let frame = (w * h) as f64;
+    let most = (frame * 8.0).min(36e6).max(frame);
+    (0..4).find(|n| area / 4f64.powi(*n) <= most).unwrap_or(4) as u32
 }
 
 fn halvings(p: &Params, w: usize, h: usize, m: [usize; 2], scale: f64) -> u32 {

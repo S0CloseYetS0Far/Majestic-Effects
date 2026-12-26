@@ -355,7 +355,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                 let at = |x: isize, y: isize| l.get(y.clamp(0, h as isize - 1) as usize * w + x.clamp(0, w as isize - 1) as usize).copied().unwrap_or(0.0);
                 par::map(w * h, |i| {
                     let (x, y) = ((i % w) as isize, (i / w) as isize);
-                    let g = ((at(x + 1, y) - at(x - 1, y)).powi(2) + (at(x, y + 1) - at(x, y - 1)).powi(2)).sqrt() * 2.0;
+                    // (A preview's pixels are further apart, so its slopes are steeper.)
+                    let g = ((at(x + 1, y) - at(x - 1, y)).powi(2) + (at(x, y + 1) - at(x, y - 1)).powi(2)).sqrt() * 2.0 * s.min(1.0);
                     [g * tint[0], g * tint[1], g * tint[2], 0.0]
                 })
             }
@@ -651,9 +652,11 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             if thick > 0 {
                 core = widen(&core, w, h, thick);
             }
+            // In a preview the thinnest line, one pixel, is wider than the bolt: it glows less.
+            let thin = (p.f("boltWidth") as f32 * s).min(1.0);
             let mut base2 = Image::new(w, h);
             par::each(&mut base2.data, |i, o| {
-                let v = core[i];
+                let v = core[i] * thin;
                 *o = [v, v, v, 0.0];
             });
             let sig = layer_sigmas(f64::from(size * 0.3) * p.f("zapGlow") / 100.0, 3);
@@ -662,7 +665,7 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             let (bolt, halo) = (p.color("boltColor"), p.color("boltGlow"));
             par::each(&mut g.data, |i, q| {
                 for c in 0..3 {
-                    q[c] = q[c] * 3.0 * halo[c] + core[i] * bolt[c];
+                    q[c] = q[c] * 3.0 * halo[c] + core[i] * thin * bolt[c];
                 }
             });
             g

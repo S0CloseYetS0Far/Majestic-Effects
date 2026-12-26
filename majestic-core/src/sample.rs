@@ -244,12 +244,92 @@ impl Padded {
         Padded { pw, ph, data }
     }
 
+    /// An empty (transparent) `w × h` picture, for [`Padded::fill`].
+    pub fn empty(w: usize, h: usize) -> Padded {
+        Padded { pw: w + 2, ph: h + 2, data: vec![[0.0; 4]; (w + 2) * (h + 2)] }
+    }
+
+    /// Draws the picture anew in the memory it already has: `f(y, row)` sets every pixel of
+    /// frame row `y`. The border then follows from `edge`.
+    pub fn fill(&mut self, edge: Edge, f: impl Fn(usize, &mut [Px]) + Sync) {
+        let (pw, ph) = (self.pw, self.ph);
+        if pw < 3 || ph < 3 {
+            return;
+        }
+        let border = |v: Px| if edge == Edge::Repeat { v } else { [0.0; 4] };
+        crate::par::rows(&mut self.data[pw..pw * (ph - 1)], pw, |y0, band| {
+            for (i, row) in band.chunks_exact_mut(pw).enumerate() {
+                f(y0 + i, &mut row[1..pw - 1]);
+                (row[0], row[pw - 1]) = (border(row[1]), border(row[pw - 2]));
+            }
+        });
+        for x in 0..pw {
+            self.data[x] = border(self.data[pw + x]);
+            self.data[(ph - 1) * pw + x] = border(self.data[(ph - 2) * pw + x]);
+        }
+    }
+
     /// [`Padded::at`] for a point known to lie within the frame or its one-pixel border
     /// (`−0.5 ≤ fx ≤ width + 0.5`, likewise `fy`): no clamping. A point outside still reads
     /// safely (an edge pixel or transparent), just not exactly.
     #[inline(always)]
     pub fn at_inside(&self, fx: f32, fy: f32) -> Px {
         self.at_padded(fx + 0.5, fy + 0.5)
+    }
+
+    /// `sum` plus `n` samples along a straight line: the points `from − t·v` for
+    /// `t = at[0], at[0] + at[1], …`, all of them inside (see [`Padded::at_inside`]).
+    #[inline(always)]
+    pub fn line_inside(&self, sum: Px, from: [f32; 2], v: [f32; 2], at: [f32; 2], n: usize) -> Px {
+        self.line_of::<true>(sum, from, v, at, n)
+    }
+
+    /// [`Padded::line_inside`] for points anywhere (read as [`Padded::at`] does).
+    #[inline(always)]
+    pub fn line(&self, sum: Px, from: [f32; 2], v: [f32; 2], at: [f32; 2], n: usize) -> Px {
+        self.line_of::<false>(sum, from, v, at, n)
+    }
+
+    #[inline(always)]
+    fn line_of<const INSIDE: bool>(&self, sum: Px, from: [f32; 2], v: [f32; 2], at: [f32; 2], n: usize) -> Px {
+        #[cfg(target_arch = "x86_64")]
+        if self.data.len() > self.pw + 1 {
+            use std::arch::x86_64::*;
+            let (pw, last) = (self.pw, self.data.len() - self.pw - 2);
+            let mut out = sum;
+            // SAFETY: SSE2 is part of every x86-64 processor. `i` is at most `last`, so the
+            // four pixels read, up to `i + pw + 1`, lie inside `data`.
+            unsafe {
+                let mut acc = _mm_loadu_ps(sum.as_ptr());
+                let one = _mm_set1_ps(1.0);
+                let (right, bottom) = ((self.pw - 1) as f32, (self.ph - 1) as f32);
+                for k in 0..n {
+                    let t = at[0] + k as f32 * at[1];
+                    let (mut x, mut y) = (from[0] + 0.5 - t * v[0], from[1] + 0.5 - t * v[1]);
+                    if !INSIDE {
+                        (x, y) = (crate::fast::clamp(x, 0.0, right), crate::fast::clamp(y, 0.0, bottom));
+                    }
+                    let (x0, y0) = (whole(x).min(pw as u32 - 2), whole(y).min(self.ph as u32 - 2));
+                    let i = (y0 as usize * pw + x0 as usize).min(last);
+                    let (tx, ty) = (_mm_set1_ps(x - x0 as f32), _mm_set1_ps(y - y0 as f32));
+                    let (sx, sy) = (_mm_sub_ps(one, tx), _mm_sub_ps(one, ty));
+                    let p = self.data.as_ptr().add(i).cast::<f32>();
+                    let q = p.add(pw * 4);
+                    let top = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(p), sx), _mm_mul_ps(_mm_loadu_ps(p.add(4)), tx));
+                    let low = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(q), sx), _mm_mul_ps(_mm_loadu_ps(q.add(4)), tx));
+                    acc = _mm_add_ps(acc, _mm_add_ps(_mm_mul_ps(top, sy), _mm_mul_ps(low, ty)));
+                }
+                _mm_storeu_ps(out.as_mut_ptr(), acc);
+            }
+            return out;
+        }
+        (0..n).fold(sum, |mut acc, k| {
+            let t = at[0] + k as f32 * at[1];
+            let (x, y) = (from[0] - t * v[0], from[1] - t * v[1]);
+            let q = if INSIDE { self.at_inside(x, y) } else { self.at(x, y) };
+            (0..4).for_each(|c| acc[c] += q[c]);
+            acc
+        })
     }
 
     /// Channel `c` and alpha of [`Padded::at_inside`], for effects that read each colour at a
@@ -366,6 +446,46 @@ pub fn weighted(p: [Px; 4], w: [f32; 4]) -> Px {
         let [a, b, c, d] = p;
         let at = |i: usize| a[i] * w[0] + b[i] * w[1] + c[i] * w[2] + d[i] * w[3];
         [at(0), at(1), at(2), at(3)]
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+
+    #[test]
+    fn a_line_is_the_sum_of_its_samples() {
+        let px: Vec<Px> = (0..70).map(|i| [i as f32, (i * i % 13) as f32, 1.0, 0.5]).collect();
+        for edge in [Edge::Repeat, Edge::Transparent] {
+            let src = Padded::of(10, 7, &px, edge);
+            for (from, v, at, n) in [
+                ([5.0, 3.5], [1.0, 0.5], [-2.0, 0.7], 6),
+                ([1.0, 1.0], [-3.0, 2.0], [-4.0, 1.3], 9),
+                ([9.9, 6.9], [f32::NAN, 1e9], [0.0, 1.0], 3),
+                ([-0.5, -0.5], [0.0, 0.0], [0.0, 0.0], 1),
+                ([10.5, 7.5], [0.0, 0.0], [0.0, 0.0], 1),
+            ] {
+                let mut sum = [1.0f32; 4];
+                let mut inside = true;
+                for k in 0..n {
+                    let t = at[0] + k as f32 * at[1];
+                    let (x, y) = (from[0] - t * v[0], from[1] - t * v[1]);
+                    inside &= src.inside(x, y);
+                    let q = src.at(x, y);
+                    (0..4).for_each(|c| sum[c] += q[c]);
+                }
+                let near = |a: Px| (0..4).all(|c| (a[c] - sum[c]).abs() < 1e-3);
+                assert!(near(src.line([1.0; 4], from, v, at, n)), "{from:?} {v:?}");
+                assert!(!inside || near(src.line_inside([1.0; 4], from, v, at, n)), "{from:?} {v:?}");
+            }
+        }
+        // A picture drawn in place is the same as a new one, border included.
+        for edge in [Edge::Repeat, Edge::Transparent] {
+            let mut own = Padded::empty(10, 7);
+            own.fill(edge, |y, row| row.copy_from_slice(&px[y * 10..y * 10 + 10]));
+            assert_eq!(own.data, Padded::of(10, 7, &px, edge).data);
+        }
+        Padded::empty(0, 0).fill(Edge::Repeat, |_, _| ());
     }
 }
 

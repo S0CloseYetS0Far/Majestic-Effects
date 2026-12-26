@@ -709,3 +709,25 @@ fn wrapped_surroundings_fit_a_plug_in() {
         assert!(halvings(&p, 3840, 2160, [2000, 2000], 1.0) > 0);
     }
 }
+
+#[test]
+fn a_wrapped_picture_never_grows_past_what_a_computer_has() {
+    // Little is grown: full size, also on the largest frames.
+    assert_eq!(native_halvings(1920, 1080, [900, 900]), 0);
+    assert_eq!(native_halvings(8192, 8192, [0, 0]), 0);
+    // Four frames more on every side would be 168 million pixels.
+    let (m, n) = ([7680, 4320], native_halvings(1920, 1080, [7680, 4320]));
+    assert!((1920 + 2 * m[0]) * (1080 + 2 * m[1]) >> (2 * n) <= 36_000_000, "{n}");
+}
+
+#[test]
+fn the_longest_wrapped_spin_blurs_instead_of_giving_up() {
+    // Eighty-one frames of this one are more than an effect accepts.
+    let (w, h) = (1280, 720);
+    let flat = with(PARAMS, [w as f64, h as f64], &[("type", &[2.0]), ("spin", &[360.0]), ("edges", &[2.0])]);
+    let mut px: Vec<[f32; 4]> = (0..w * h).map(|i| [((i % w / 80 + i / w / 80) % 2) as f32, 0.0, 0.0, 1.0]).collect();
+    let before = px.clone();
+    let mut frame = Frame { width: w, height: h, pixels: &mut px, scale: 1.0 };
+    render(&mut frame, &Params::new(PARAMS, &flat), 0.0).unwrap();
+    assert!(px != before);
+}

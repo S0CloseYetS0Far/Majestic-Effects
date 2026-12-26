@@ -161,7 +161,7 @@ fn motion_to(
     // From the cache when the same two pictures were tracked before (scrubbing back and forth,
     // or the next frame, which needs two of this frame's three pyramids).
     let f = flowcache::flow(cur, &flowcache::pyramid(side.pixels, w, h), s);
-    Some(f.as_ref().clone().scaled((step / gap) as f32))
+    Some(f.scaled((step / gap) as f32))
 }
 
 /// The motion to the next frame and to the previous one (one frame each), mirroring a missing

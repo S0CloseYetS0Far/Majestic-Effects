@@ -182,49 +182,60 @@ pub fn scaled_table(t: &[f32; 64], quality: f32) -> [f32; 64] {
     t.map(|v| ((v * s + 50.0) / 100.0).floor().clamp(1.0, 255.0))
 }
 
-/// One 8 × 8 block (values 0–255 − 128) through DCT, quantisation and back, in place.
-pub fn jpeg_block(b: &mut [f32; 64], q: &[f32; 64], cos: &[[f32; 8]; 8]) {
+/// One N × N block (values 0–255 − 128) through DCT, quantisation and back, in place. A real
+/// block is 8 × 8. The 4 × 4 or 2 × 2 pixels one has in a preview go through the coarse part of
+/// the same table (as a JPEG decoded at half or quarter size does). `cos` is [`cosines`]`::<N>()`.
+pub fn jpeg_block<const N: usize>(b: &mut [[f32; N]; N], q: &[f32; 64], cos: &[[f32; N]; N]) {
     let c = |k: usize| if k == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
+    let norm = (2.0 / N as f32).sqrt();
+    // A smaller block's coefficients are smaller by as much.
+    let gain = 8.0 / N as f32;
     // Forward DCT, separable: rows then columns.
-    let mut tmp = [0.0f32; 64];
-    for y in 0..8 {
-        for u in 0..8 {
+    let mut tmp = [[0.0f32; N]; N];
+    for y in 0..N {
+        for u in 0..N {
             let mut s = 0.0;
-            for x in 0..8 {
-                s += b[y * 8 + x] * cos[x][u];
+            for x in 0..N {
+                s += b[y][x] * cos[x][u];
             }
-            tmp[y * 8 + u] = s * c(u) * 0.5;
+            tmp[y][u] = s * c(u) * norm;
         }
     }
-    let mut coef = [0.0f32; 64];
-    for u in 0..8 {
-        for v in 0..8 {
+    let mut coef = [[0.0f32; N]; N];
+    for u in 0..N {
+        for v in 0..N {
             let mut s = 0.0;
-            for y in 0..8 {
-                s += tmp[y * 8 + u] * cos[y][v];
+            for y in 0..N {
+                s += tmp[y][u] * cos[y][v];
             }
-            coef[v * 8 + u] = (s * c(v) * 0.5 / q[v * 8 + u]).round() * q[v * 8 + u];
+            let step = q[v * 8 + u] / gain;
+            coef[v][u] = (s * c(v) * norm / step).round() * step;
         }
     }
     // Inverse.
-    for v in 0..8 {
-        for x in 0..8 {
+    for v in 0..N {
+        for x in 0..N {
             let mut s = 0.0;
-            for u in 0..8 {
-                s += c(u) * coef[v * 8 + u] * cos[x][u];
+            for u in 0..N {
+                s += c(u) * coef[v][u] * cos[x][u];
             }
-            tmp[v * 8 + x] = s * 0.5;
+            tmp[v][x] = s * norm;
         }
     }
-    for x in 0..8 {
-        for y in 0..8 {
+    for x in 0..N {
+        for y in 0..N {
             let mut s = 0.0;
-            for v in 0..8 {
-                s += c(v) * tmp[v * 8 + x] * cos[y][v];
+            for v in 0..N {
+                s += c(v) * tmp[v][x] * cos[y][v];
             }
-            b[y * 8 + x] = s * 0.5;
+            b[y][x] = s * norm;
         }
     }
+}
+
+/// The DCT's waves: `cos[x][u]`.
+pub fn cosines<const N: usize>() -> [[f32; N]; N] {
+    std::array::from_fn(|x| std::array::from_fn(|u| ((2 * x + 1) as f32 * u as f32 * std::f32::consts::PI / (2 * N) as f32).cos()))
 }
 
 /// *High Frequencies* and *Broken Blocks* of the JPEG look.
@@ -237,11 +248,12 @@ struct Broken {
     seed: u32,
 }
 
-fn jpeg(img: &Image, quality: f32, factor: usize, broken: Broken) -> Image {
+/// The JPEG look with blocks of N × N, each pixel of them `factor` wide.
+fn jpeg<const N: usize>(img: &Image, quality: f32, factor: usize, broken: Broken) -> Image {
     let (w, h) = (img.width, img.height);
     // Work on a copy averaged over factor × factor (bigger blocks).
     let (sw, sh) = (w.div_ceil(factor), h.div_ceil(factor));
-    let (bw, bh) = (sw.div_ceil(8) * 8, sh.div_ceil(8) * 8);
+    let (bw, bh) = (sw.next_multiple_of(N), sh.next_multiple_of(N));
     // Y, Cb, Cr together.
     let mut planes = vec![[0.0f32; 3]; bw * bh];
     par::each(&mut planes, |i, o| {
@@ -264,57 +276,49 @@ fn jpeg(img: &Image, quality: f32, factor: usize, broken: Broken) -> Image {
             }
             *o = acc.map(|v| v / n.max(1.0) - 128.0);
     });
-    let mut cos = [[0.0f32; 8]; 8];
-    for (x, row) in cos.iter_mut().enumerate() {
-        for (u, v) in row.iter_mut().enumerate() {
-            *v = ((2 * x + 1) as f32 * u as f32 * std::f32::consts::PI / 16.0).cos();
-        }
-    }
+    let cos = cosines::<N>();
     let (qy, qc) = (scaled_table(&QY, quality), scaled_table(&QC, quality));
     // One row of blocks per row of the split.
     // Scaling the fine detail up or down: the table divides and multiplies, so a coefficient's
     // result scales when only the multiplying side does.
-    par::rows(&mut planes, bw * 8, |row0, band| {
-        for (n, strip) in band.chunks_exact_mut(bw * 8).enumerate() {
+    par::rows(&mut planes, bw * N, |row0, band| {
+        for (n, strip) in band.chunks_exact_mut(bw * N).enumerate() {
             for c in 0..3 {
                 let q = if c == 0 { &qy } else { &qc };
-                for bx in (0..bw).step_by(8) {
-                    let mut b = [0.0f32; 64];
-                    for k in 0..64 {
-                        b[k] = strip[k / 8 * bw + bx + k % 8][c];
-                    }
+                for bx in (0..bw).step_by(N) {
+                    let mut b: [[f32; N]; N] = std::array::from_fn(|y| std::array::from_fn(|x| strip[y * bw + bx + x][c]));
                     let before = b;
                     jpeg_block(&mut b, q, &cos);
-                    if broken.high != 1.0 {
+                    // (In a preview's smaller blocks a pixel is such an average already.)
+                    if broken.high != 1.0 && N == 8 {
                         // Sharpen or remove what the block holds above its 2 × 2 averages.
-                        let coarse = b;
-                        for k in 0..64 {
-                            let at = |dx: usize, dy: usize| coarse[(k / 8 / 2 * 2 + dy) * 8 + k % 8 / 2 * 2 + dx];
-                            let m = (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) / 4.0;
-                            b[k] = m + (coarse[k] - m) * broken.high;
+                        for (y, x) in (0..N * N / 4).map(|i| (i / (N / 2) * 2, i % (N / 2) * 2)) {
+                            let m = (b[y][x] + b[y][x + 1] + b[y + 1][x] + b[y + 1][x + 1]) / 4.0;
+                            for v in [(y, x), (y, x + 1), (y + 1, x), (y + 1, x + 1)] {
+                                b[v.0][v.1] = m + (b[v.0][v.1] - m) * broken.high;
+                            }
                         }
                     }
                     if broken.errors > 0.0 {
                         // A broken block: its data slips and its level (or colour) jumps.
                         let by = (row0 + n) as u32;
-                        let h = hash2(bx as u32 / 8, by, broken.seed);
+                        let h = hash2((bx / N) as u32, by, broken.seed);
                         if unit(h) < broken.errors {
-                            let slip = (hash32(h) % 64) as usize;
+                            // (Of the 64 numbers of a full block.)
+                            let slip = (hash32(h) % 64) as usize * N / 8 * N / 8;
                             let jump = (unit(hash32(h ^ (c as u32 + 1))) - 0.5) * 200.0;
                             let old = b;
-                            for k in 0..64 {
-                                b[k] = old[(k + slip) % 64] + jump;
+                            for k in 0..N * N {
+                                let from = (k + slip) % (N * N);
+                                b[k / N][k % N] = old[from / N][from % N] + jump;
                             }
                         }
                     }
                     let part = broken.affect[usize::from(c > 0)];
-                    if part != 1.0 {
-                        for k in 0..64 {
-                            b[k] = before[k] + (b[k] - before[k]) * part;
+                    for (y, row) in b.iter().enumerate() {
+                        for (x, v) in row.iter().enumerate() {
+                            strip[y * bw + bx + x][c] = if part == 1.0 { *v } else { before[y][x] + (v - before[y][x]) * part };
                         }
-                    }
-                    for k in 0..64 {
-                        strip[k / 8 * bw + bx + k % 8][c] = b[k];
                     }
                 }
             }
@@ -677,7 +681,16 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             errors: pct("jpegErrors", 0.0),
             seed: seed ^ clock ^ 0x1be6,
         };
-        jpeg(&src, fin(p.f("quality"), 15.0) as f32, factor, broken)
+        // Blocks of 8 full-size pixels, also in a half or quarter size preview.
+        let small = if s <= 0.3 { 4 } else if s <= 0.7 { 2 } else { 1 };
+        let quality = fin(p.f("quality"), 15.0) as f32;
+        if factor % small == 0 {
+            jpeg::<8>(&src, quality, factor / small, broken)
+        } else if factor * 2 % small == 0 {
+            jpeg::<4>(&src, quality, factor * 2 / small, broken)
+        } else {
+            jpeg::<2>(&src, quality, factor, broken)
+        }
     } else {
         Image::from_pixels(w, h, &src.data)
     };

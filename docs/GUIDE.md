@@ -1849,9 +1849,10 @@ dialogs); copy curves through the Bezier field instead.
   layer's buffer. A text layer's buffer is larger than its letters but not always the whole
   composition, and footage and solids stop exactly at their edges. For glows, rays and flares
   that should fill the frame, use an **adjustment layer** above the picture. In **Fast** mode,
-  BloomGlow, NeonEdges and directional SpeedBlur (with Edges set to Transparent) can
-  grow the layer by as far as their glow or streak reaches, so they aren't cut off at a
-  text box. That is the one place Fast and Standard can look different.
+  these effects grow the layer by as far as they reach, so nothing is cut off at the edge of a
+  logo, an image or a small solid: M_BloomGlow, M_GlowFX, M_NeonEdges, M_Glint, M_LightRays,
+  M_DropShadow, M_Blur, M_Defocus, M_SpeedBlur, M_MatteOps and M_Shake (with an *Edges* control,
+  only when it's set to Transparent). That is the one place Fast and Standard can look different.
 * **Speed.** EffectCraft runs plug-ins in a sandboxed interpreter (no native code, no GPU), so
   in Standard mode they're slower than built-in effects. Fast mode runs the same code as
   machine code on every core. EffectCraft has no GPU interface for plug-ins or helpers, so
@@ -2021,7 +2022,8 @@ The package holds the plug-ins, the helper, the presets, the M_EaseGraph panel
   helpers (`testing.rs`).
 * `helper/` is the native helper: its own Cargo workspace that links every effect crate and
   speaks EffectCraft's external-helper protocol (`docs/external-helpers.md` in EffectCraft).
-  `helper/src/main.rs` explains the protocol handling, the padding, the `input_at` /
+  `helper/src/padding.rs` says how much room each effect needs round a small layer, and
+  `helper/src/main.rs` explains the protocol handling, the `input_at` /
   `layer_input` / `params_at` callbacks (with nested renders served while it waits) and the
   time-only name.
   `cargo test` in `helper/` runs protocol tests against a scripted EffectCraft.
@@ -2051,6 +2053,10 @@ The package holds the plug-ins, the helper, the presets, the M_EaseGraph panel
   `--worst 90` lists the settings that take more than 90 ms at 1080p. `tools/bench` with
   `--sweep <plugin.wasm>` checks each setting's end against EffectCraft's time and memory limits,
   and with `--mix 250 <plugin.wasm>` that many random combinations of settings.
+* To look for mistakes that never crash: `effectcraft-helper-majestic.exe --audit 300` lists
+  controls that change nothing in any of 300 random settings, and settings whose half-size
+  preview looks unlike the full picture. Not every line is a mistake: grain, moiré and very thin
+  lines always differ a little.
 
 ## Licence
 

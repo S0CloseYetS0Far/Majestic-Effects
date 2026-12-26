@@ -10,9 +10,9 @@
 //! * **Same effects, same ids.** Each effect is described with the manifest of its plug-in, so
 //!   a project saved with one opens with the other, and both give the same picture.
 //! * **Light past the layer's edge.** Plug-ins can't grow a layer's buffer; helpers can ask for
-//!   transparent padding before each render. BloomGlow, NeonEdges and directional SpeedBlur ask
-//!   for as much as their glow or streak reaches, so a glow on a title isn't cut off at the
-//!   text layer's box.
+//!   transparent padding before each render. The effects that draw
+//!   past the picture (glows, rays, blurs, shadows) ask for as much as they reach, so nothing is
+//!   cut off at the edge of a logo or a small solid (see `padding.rs`).
 //! * **Other frames.** M_FlowMotionBlur, M_FlowRetime and M_GlitchJitter are helper only (no
 //!   `.wasm`): they read frames at any time (the glitch's Time operator jumps several frames),
 //!   and the Flow effects, through a layer parameter, another layer's frames, which is how they
@@ -39,9 +39,13 @@
 //! do, without offering any effect twice.
 //!
 //! Other commands: `--bench [W H]` times every effect at its defaults on a test picture,
-//! `--list` prints the effects, `--version` the version.
+//! `--stress` and `--audit` look for crashes and for mistakes that never crash (see their
+//! modules), `--worst` lists the slowest settings, `--list` prints the effects, `--version` the
+//! version.
 
 mod alloc;
+mod audit;
+mod padding;
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, Lines, Read, Seek, SeekFrom, Write};
@@ -55,8 +59,6 @@ use serde_json::{Value, json};
 
 type RenderFn = fn(&mut Frame, &Params, f64) -> Result<(), Error>;
 type TimeFn = fn(&mut Frame, &Params, f64, &mut dyn TimeHost) -> Result<(), Error>;
-/// Padding in buffer pixels from the (unpadded) parameters and the buffer scale.
-type PadFn = fn(&Params, f64) -> f64;
 
 /// What an effect needs to render.
 #[global_allocator]
@@ -73,7 +75,7 @@ enum Kind {
 struct Effect {
     def: &'static EffectDef,
     kind: Kind,
-    padding: Option<PadFn>,
+    padding: Option<padding::PadFn>,
     /// No WebAssembly plug-in exists for it (it needs frames at other times, or files): the
     /// Standard install's second copy of this program serves it.
     helper_only: bool,
@@ -85,32 +87,6 @@ const MAX_PADDING: f64 = 2048.0;
 const MAX_DEPTH: usize = 16;
 /// The largest image read from the exchange file.
 const MAX_IMAGE: usize = 1 << 28;
-
-fn bloom_padding(p: &Params, scale: f64) -> f64 {
-    // The widest glow layer has σ = Radius / 3, so it fades out by about Radius.
-    p.f("radius") * widest(p) * scale
-}
-
-/// How much further than its Radius a glow's widest colour reaches, the longer way.
-fn widest(p: &Params) -> f64 {
-    let most = |ids: [&str; 2]| ids.map(|id| p.f(id)).into_iter().fold(0.0, f64::max) / 100.0;
-    let rgb = most(["widthRed", "widthGreen"]).max(p.f("widthBlue") / 100.0);
-    most(["widthX", "widthY"]) * rgb
-}
-
-fn neon_padding(p: &Params, scale: f64) -> f64 {
-    (p.f("radius") * widest(p) + p.f("width")) * scale
-}
-
-fn speed_padding(p: &Params, scale: f64) -> f64 {
-    // Only a directional blur with transparent edges streaks past the layer's box (a repeated
-    // edge would repeat the padding instead of the picture).
-    if p.e("type") == 0 && p.e("edges") == 0 {
-        p.f("length") * scale
-    } else {
-        0.0
-    }
-}
 
 fn effects() -> Vec<Effect> {
     macro_rules! fx {
@@ -132,11 +108,11 @@ fn effects() -> Vec<Effect> {
         };
     }
     vec![
-        fx!(majestic_bloom_glow, bloom_padding),
-        fx!(majestic_light_rays),
-        fx!(majestic_neon_edges, neon_padding),
+        fx!(majestic_bloom_glow, padding::bloom),
+        fx!(majestic_light_rays, padding::light_rays),
+        fx!(majestic_neon_edges, padding::neon),
         fx!(majestic_camera_flare),
-        fx!(majestic_speed_blur, speed_padding),
+        fx!(majestic_speed_blur, padding::speed),
         fx!(majestic_noise_warp),
         fx!(majestic_chroma_split),
         fx!(majestic_emulsion_grain),
@@ -154,11 +130,11 @@ fn effects() -> Vec<Effect> {
         fx!(majestic_half_tone),
         fx!(majestic_mosaic),
         fx!(majestic_edge_style),
-        fx!(majestic_shake),
-        fx!(majestic_blur),
+        fx!(majestic_shake, padding::shake),
+        fx!(majestic_blur, padding::blur),
         fx!(majestic_sharpen),
-        fx!(majestic_glint),
-        fx!(majestic_glow_fx),
+        fx!(majestic_glint, padding::glint),
+        fx!(majestic_glow_fx, padding::glow),
         fx!(majestic_film_damage),
         fx!(majestic_video_damage),
         fx!(majestic_pixel_sort),
@@ -169,7 +145,7 @@ fn effects() -> Vec<Effect> {
         fx!(majestic_sparkles),
         fx!(majestic_grid),
         fx!(majestic_light_leak),
-        fx!(majestic_drop_shadow),
+        fx!(majestic_drop_shadow, padding::drop_shadow),
         fx!(majestic_paint_style),
         fx!(majestic_textures),
         fx!(majestic_clouds_fx),
@@ -178,7 +154,7 @@ fn effects() -> Vec<Effect> {
         fx!(majestic_vintage_color),
         fx!(majestic_light_dissolve),
         fx!(majestic_motion_transition),
-        fx!(majestic_defocus),
+        fx!(majestic_defocus, padding::defocus),
         fx!(majestic_edge_blur),
         fx!(majestic_warp_tools),
         fx!(majestic_zebra),
@@ -189,7 +165,7 @@ fn effects() -> Vec<Effect> {
         fx!(majestic_muzzle_flash),
         fx!(majestic_shape),
         fx!(majestic_grunge),
-        fx!(majestic_matte_ops),
+        fx!(majestic_matte_ops, padding::matte),
         fx!(majestic_luna),
         fx!(majestic_prism_lens),
         fx!(majestic_point_gradient),
@@ -348,6 +324,12 @@ fn main() {
             let names = args.get(if cases.is_some() { 2 } else { 1 }..).unwrap_or_default();
             i32::from(stress::stress(&served(), cases.unwrap_or(400), names) > 0)
         }
+        Some("--audit") => {
+            let tries = args.get(1).and_then(|v| v.parse().ok());
+            let names = args.get(if tries.is_some() { 2 } else { 1 }..).unwrap_or_default();
+            audit::audit(&served(), tries.unwrap_or(60), names);
+            0
+        }
         Some("--worst") => {
             let ms = args.get(1).and_then(|v| v.parse().ok());
             let names = args.get(if ms.is_some() { 2 } else { 1 }..).unwrap_or_default();
@@ -373,7 +355,7 @@ fn main() {
             eprintln!(
                 "effectcraft-helper-majestic {VERSION}: the Majestic VFX effects as an EffectCraft effect helper.\n\
                  EffectCraft starts it itself (Effect > Scan for Effect Helpers).\n\
-                 Other uses: --bench [W H] | --check [M_Name] | --stress [cases] [M_Name ...] | --worst [ms] [M_Name ...] | --list | --version"
+                 Other uses: --bench [W H] | --check [M_Name] | --stress [cases] [M_Name ...] | --worst [ms] [M_Name ...] | --audit [tries] [M_Name ...] | --list | --version"
             );
             2
         }
@@ -949,9 +931,12 @@ fn padding(effects: &[Effect], req: &Value) -> Value {
             .as_f64()
             .filter(|s| s.is_finite() && *s > 0.0)
             .unwrap_or(1.0);
-        let px = pad(&Params::new(e.def.params, &flat), scale);
+        let side = |i: usize| req["layer_size"][i].as_f64().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1920.0) * scale;
+        let px = pad(&Params::new(e.def.params, &flat), padding::Layer { w: side(0), h: side(1), scale });
+        // In steps, so that wide blurs, worked out on smaller copies, don't shimmer while an
+        // animated setting changes the room.
         px.is_finite()
-            .then(|| px.clamp(0.0, MAX_PADDING).ceil() as u64)
+            .then(|| (px.clamp(0.0, MAX_PADDING).ceil() as u64).next_multiple_of(16))
     })()
     .unwrap_or(0);
     json!({"op": "padding", "pixels": pixels})

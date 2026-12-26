@@ -80,17 +80,17 @@ impl Flow {
         Flow {
             width: self.width,
             height: self.height,
-            d: self.d.iter().map(|v| [-v[0], -v[1]]).collect(),
+            d: par::map(self.d.len(), |i| [-self.d[i][0], -self.d[i][1]]),
         }
     }
 
-    /// Every vector times `k`.
-    pub fn scaled(mut self, k: f32) -> Flow {
-        for v in &mut self.d {
-            v[0] *= k;
-            v[1] *= k;
+    /// A copy with every vector times `k`.
+    pub fn scaled(&self, k: f32) -> Flow {
+        Flow {
+            width: self.width,
+            height: self.height,
+            d: par::map(self.d.len(), |i| [self.d[i][0] * k, self.d[i][1] * k]),
         }
-        self
     }
 
     /// The vector at a fractional point, bilinear, clamped to the edge.
@@ -273,9 +273,10 @@ fn bilerp2(d: &[[f32; 2]], w: usize, h: usize, x: f32, y: f32) -> [f32; 2] {
     o
 }
 
-/// Box mean of radius `r` along rows then columns (edge pixels repeated), in place.
-fn box_mean<const N: usize>(d: &mut [[f32; N]], w: usize, h: usize, r: usize) {
-    if r == 0 || w == 0 || h == 0 {
+/// Box mean of radius `r` along rows then columns (edge pixels repeated), in place; `other` is
+/// a second buffer of the same size, swapped with `d`.
+fn box_mean<const N: usize>(d: &mut Vec<[f32; N]>, other: &mut Vec<[f32; N]>, w: usize, h: usize, r: usize) {
+    if r == 0 || w == 0 || h == 0 || other.len() != d.len() {
         return;
     }
     let inv = 1.0 / (2 * r + 1) as f32;
@@ -312,8 +313,9 @@ fn box_mean<const N: usize>(d: &mut [[f32; N]], w: usize, h: usize, r: usize) {
             }
         }
     });
-    // Columns: each band of rows starts its own window from the unfiltered-by-columns copy.
-    let src = d.to_vec();
+    // Columns: each band of rows starts its own window from the unfiltered-by-columns buffer.
+    std::mem::swap(d, other);
+    let src = &*other;
     par::rows(d, w, |y0, band| {
         let rows = band.len() / w;
         let row_at = |y: isize| {
@@ -481,6 +483,7 @@ fn refine(a: &Level, b: &Level, d: &mut [[f32; 2]], window: usize, iterations: u
     let (w, h) = (a.w, a.h);
     let mut warped = vec![0.0f32; w * h];
     let mut sums = vec![[0.0f32; 5]; w * h];
+    let mut other = vec![[0.0f32; 5]; w * h];
     for _ in 0..iterations {
         // B pulled back along the current vectors: bilinear, with a plain four-pixel read when
         // the point is inside (nearly always).
@@ -558,9 +561,11 @@ fn refine(a: &Level, b: &Level, d: &mut [[f32; 2]], window: usize, iterations: u
                 }
             });
         }
-        box_mean(&mut sums, w, h, window);
-        let energy =
-            sums.iter().map(|m| f64::from(m[0] + m[2])).sum::<f64>() / (w * h).max(1) as f64;
+        box_mean(&mut sums, &mut other, w, h, window);
+        // Summed row by row, so any number of threads gives the same number.
+        let of = |y: usize| sums[y * w..y * w + w].iter().map(|m| f64::from(m[0] + m[2])).sum::<f64>();
+        let rows = par::jobs(h.div_ceil(16), |b| (b * 16..(b * 16 + 16).min(h)).map(of).collect::<Vec<_>>());
+        let energy = rows.iter().flatten().sum::<f64>() / (w * h).max(1) as f64;
         let lambda = (LAMBDA as f64 * energy) as f32 + 1e-9;
         // Solve the 2 × 2 system per pixel and step the vectors (rows in parallel).
         let sm = &sums;
@@ -757,6 +762,14 @@ pub fn path_blur(
         let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
         // Both ends inside the frame: every sample is.
         let inside = src.inside(cx - half * fa[0], cy - half * fa[1]) && src.inside(cx - half * fb[0], cy - half * fb[1]);
+        if inside && cfg!(target_arch = "x86_64") {
+            // The same samples as below: those before the centre follow the motion behind.
+            let (step, before) = (shutter / n as f32, n / 2);
+            let sum = src.line_inside([0.0; 4], [cx, cy], fb, [half - 0.5 * step, -step], before);
+            let sum = src.line_inside(sum, [cx, cy], fa, [step * (before as f32 + 0.5) - half, step], n - before);
+            *o = sum.map(|v| v * (1.0 / n as f32));
+            return;
+        }
         let mut acc = [0.0f32; 4];
         for k in 0..n {
             // τ in (−s/2, s/2), evenly spaced; the half after the centre follows the
@@ -955,14 +968,16 @@ mod tests {
     fn box_mean_averages_and_keeps_constants() {
         let (w, h) = (9, 7);
         let mut d = vec![[2.0f32, -1.0]; w * h];
-        box_mean(&mut d, w, h, 2);
+        let mut other = d.clone();
+        box_mean(&mut d, &mut other, w, h, 2);
         assert!(
             d.iter()
                 .all(|v| (v[0] - 2.0).abs() < 1e-6 && (v[1] + 1.0).abs() < 1e-6)
         );
         let mut d = vec![[0.0f32; 1]; w * h];
         d[3 * w + 4] = [25.0];
-        box_mean(&mut d, w, h, 2);
+        let mut other = d.clone();
+        box_mean(&mut d, &mut other, w, h, 2);
         assert!((d[3 * w + 4][0] - 1.0).abs() < 1e-6 && (d[w + 2][0] - 1.0).abs() < 1e-6);
         assert_eq!(d[0][0], 0.0);
     }

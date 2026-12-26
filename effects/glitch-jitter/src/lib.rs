@@ -517,6 +517,11 @@ fn scale_slide(src: &[Px], w: usize, h: usize, xf: &[Xf], edge: Edge) -> Vec<Px>
                 for (line, k) in lines.iter_mut().zip(k) {
                     blend(line, ys - o[1] * k);
                 }
+                #[cfg(target_arch = "x86_64")]
+                if lines.iter().all(|l| l.len() == w + 2) {
+                    add_split(orow, &lines, x0, inv, k.map(|k| o[0] * k));
+                    continue;
+                }
                 for (x, px) in orow.iter_mut().enumerate() {
                     let fx = x0 + x as f32 * inv;
                     let mut al = 0.0f32;
@@ -536,6 +541,43 @@ fn scale_slide(src: &[Px], w: usize, h: usize, xf: &[Xf], edge: Edge) -> Vec<Px>
         }
     });
     out
+}
+
+/// Adds to each pixel of `row` red, green and blue read from a line of their own, `shift` apart,
+/// and the most of their alphas: the loop at the end of [`scale_slide`], a pixel at a time
+/// instead of a number.
+#[cfg(target_arch = "x86_64")]
+fn add_split(row: &mut [Px], lines: &[Vec<Px>; 3], x0: f32, inv: f32, shift: [f32; 3]) {
+    use std::arch::x86_64::*;
+    let w = row.len();
+    assert!(lines.iter().all(|l| l.len() >= w + 2));
+    // SAFETY: SSE2 is part of every x86-64 processor. The positions are clamped to 0 ..= w + 1
+    // (`max` turns NaN into 0) and their whole parts to `w`, so both
+    // pixels read lie inside a line, which has w + 2 of them.
+    unsafe {
+        let (zero, end, half) = (_mm_setzero_ps(), _mm_set1_ps((w + 1) as f32), _mm_set1_ps(0.5));
+        let shift = _mm_setr_ps(shift[0], shift[1], shift[2], 0.0);
+        let mut whole = [0i32; 4];
+        for (x, px) in row.iter_mut().enumerate() {
+            let at = _mm_add_ps(_mm_sub_ps(_mm_set1_ps(x0 + x as f32 * inv), shift), half);
+            let at = _mm_min_ps(_mm_max_ps(at, zero), end);
+            _mm_storeu_si128(whole.as_mut_ptr().cast(), _mm_cvttps_epi32(at));
+            let i = [0, 1, 2].map(|c| (whole[c].max(0) as usize).min(w));
+            let part = _mm_sub_ps(at, _mm_setr_ps(i[0] as f32, i[1] as f32, i[2] as f32, 0.0));
+            let read = |c: usize, t: __m128| {
+                let p = lines[c].as_ptr().add(i[c]).cast::<f32>();
+                let (p, q) = (_mm_loadu_ps(p), _mm_loadu_ps(p.add(4)));
+                _mm_add_ps(p, _mm_mul_ps(_mm_sub_ps(q, p), t))
+            };
+            let r = read(0, _mm_shuffle_ps::<0b00_00_00_00>(part, part));
+            let g = read(1, _mm_shuffle_ps::<0b01_01_01_01>(part, part));
+            let b = read(2, _mm_shuffle_ps::<0b10_10_10_10>(part, part));
+            let most = _mm_max_ps(_mm_max_ps(_mm_max_ps(r, g), b), zero);
+            let blue_alpha = _mm_shuffle_ps::<0b11_11_10_10>(b, most);
+            let all = _mm_shuffle_ps::<0b10_00_01_00>(_mm_move_ss(g, r), blue_alpha);
+            _mm_storeu_ps(px.as_mut_ptr(), _mm_add_ps(_mm_loadu_ps(px.as_ptr()), all));
+        }
+    }
 }
 
 /// Rodrigues' rotation of a colour about the grey axis by `theta` radians, as a matrix.
@@ -600,28 +642,33 @@ fn small_blur(img: &[Px], w: usize, h: usize, sx: f32, sy: f32, edge: Edge, glow
         k.into_iter().map(|v| v / t).collect()
     };
     let (kx, ky) = (kernel(sx), kernel(sy));
-    let (rx, ry) = ((kx.len() / 2) as i64, (ky.len() / 2) as i64);
+    let (rx, ry) = (kx.len() / 2, (ky.len() / 2) as i64);
     let repeat = edge == Edge::Repeat;
     let mut tmp = Image::new(w, h);
     if w == 0 || h == 0 {
         return tmp;
     }
     par::rows(&mut tmp.data, w, |y0, band| {
+        // The row with what lies past its ends, so the loop below has no special cases.
+        let mut line = vec![[0.0f32; 4]; w + 2 * rx];
         for (i, orow) in band.chunks_exact_mut(w).enumerate() {
             let y = y0 + i;
             let Some(row) = img.get(y * w..y * w + w) else {
                 continue;
             };
-            for (x, o) in orow.iter_mut().enumerate() {
+            for (o, &p) in line[rx..].iter_mut().zip(row) {
+                *o = glow.map_or(p, |t| above(p, t));
+            }
+            if repeat {
+                let (first, last) = (line[rx], line[rx + w - 1]);
+                line[..rx].fill(first);
+                line[rx + w..].fill(last);
+            }
+            for (o, near) in orow.iter_mut().zip(line.windows(kx.len())) {
                 let mut acc = [0.0f32; 4];
-                for (j, k) in kx.iter().enumerate() {
-                    let sx = x as i64 + j as i64 - rx;
-                    let sx = if repeat { sx.clamp(0, w as i64 - 1) } else { sx };
-                    if let Some(&p) = usize::try_from(sx).ok().and_then(|sx| row.get(sx)) {
-                        let p = glow.map_or(p, |t| above(p, t));
-                        for c in 0..4 {
-                            acc[c] += p[c] * k;
-                        }
+                for (p, k) in near.iter().zip(&kx) {
+                    for c in 0..4 {
+                        acc[c] += p[c] * k;
                     }
                 }
                 *o = acc;

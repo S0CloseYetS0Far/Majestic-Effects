@@ -112,7 +112,7 @@ fn pencil_strokes_and_shiny_emboss() {
 fn sobel_all_matches_sobel() {
     let (w, h) = (13usize, 9usize);
     let l: Vec<f32> = (0..w * h).map(|i| ((i * 37) % 17) as f32 / 16.0).collect();
-    let all = sobel_all(&l, w, h);
+    let all = sobel_all(&l, w, h, 1.0);
     for y in 0..h {
         for x in 0..w {
             let g = sobel(&l, w, h, x, y);

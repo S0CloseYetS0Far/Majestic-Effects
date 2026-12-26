@@ -464,14 +464,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                         }
                     }
                     let (off, moved, n) = strip_at(row);
-                    let mut acc = [0.0f32; 4];
-                    for k in 0..n {
-                        let back = off - moved * blur.min(2.0) * 0.5 * k as f32 / n as f32;
-                        let q = src.at(x - back * acs, y - back * asn);
-                        for c in 0..4 {
-                            acc[c] += q[c];
-                        }
-                    }
+                    let acc = src.line([0.0; 4], [x, y], [acs, asn], [off, -moved * blur.min(2.0) * 0.5 / n as f32], n);
                     let fade = if amount < 1.0 { fade_from(pr, 0.8) } else { 1.0 };
                     acc.map(|v| v / n as f32 * fade)
                 }
@@ -596,14 +589,7 @@ impl Floating {
                     let back = [(e - e_before) * self.travel[0] * go, (e - e_before) * self.travel[1] * go].map(|v| v * self.blur * 0.5);
                     for (x, p) in line.iter_mut().enumerate().take(b).skip(a) {
                         let dx = x as f32 + 0.5 - cx;
-                        let mut q = [0.0f32; 4];
-                        for i in 0..n {
-                            let t = i as f32 / n as f32;
-                            let s = src.at(hx + (dx + back[0] * t) / grow, hy + (fy - cy + back[1] * t) / grow);
-                            for c in 0..4 {
-                                q[c] += s[c];
-                            }
-                        }
+                        let q = src.line([0.0; 4], [hx + dx / grow, hy + (fy - cy) / grow], back.map(|v| -v / grow), [0.0, 1.0 / n as f32], n);
                         let q = q.map(|v| v * alpha / n as f32);
                         for c in 0..4 {
                             p[c] = q[c] + p[c] * (1.0 - q[3].min(1.0));

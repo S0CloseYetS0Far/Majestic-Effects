@@ -172,8 +172,9 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             let (Some(anchor), Some(prev)) = (get(time - k / fps), get(time - 1.0 / fps)) else { return Ok(()) };
             // Motion into this frame: cur(p) came from prev(p + d).
             let flow = majestic_core::flow::Pair::new(&prev, cur, w, h).flow(&majestic_core::flow::Settings::default(), true);
-            let b = fin(p.f("moshBlock"), 32.0).clamp(2.0, 256.0) as usize;
-            let tall = fin(p.f("moshBlockY"), 0.0).clamp(0.0, 256.0) as usize;
+            let small = if frame.scale < 1.0 { frame.scale.max(0.01) } else { 1.0 };
+            let b = (fin(p.f("moshBlock"), 32.0).clamp(2.0, 256.0) * small).max(2.0) as usize;
+            let tall = (fin(p.f("moshBlockY"), 0.0).clamp(0.0, 256.0) * small).ceil() as usize;
             let c = if tall == 0 { b } else { tall.max(2) };
             let (bw, bh) = (w.div_ceil(b), h.div_ceil(c));
             let mut blocks = vec![[0.0f32; 3]; bw * bh];

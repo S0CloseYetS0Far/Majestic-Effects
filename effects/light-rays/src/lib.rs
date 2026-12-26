@@ -173,7 +173,8 @@ pub fn source_px(p: [f32; 4], from: usize, thr: f32) -> [f32; 4] {
 /// The edges of a frame as ray sources: each pixel's colour times its brightness (and alpha)
 /// gradient, central differences, scaled so a hard 0 → 1 edge gives 1; *Threshold* is the
 /// gradient below which nothing is cast (Edges, 1.20.0).
-pub fn edge_source(src: &[[f32; 4]], w: usize, h: usize, thr: f32, d: usize) -> Vec<[f32; 4]> {
+/// `gain` (1 or less) makes up for a preview's pixels being further apart than half the thickness.
+pub fn edge_source(src: &[[f32; 4]], w: usize, h: usize, thr: f32, d: usize, gain: f32) -> Vec<[f32; 4]> {
     let lum = |p: [f32; 4]| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2] + 0.5 * p[3];
     let at = |x: usize, y: usize| src.get(y * w + x).copied().map_or(0.0, lum);
     let mut out = vec![[0.0f32; 4]; w * h];
@@ -181,7 +182,7 @@ pub fn edge_source(src: &[[f32; 4]], w: usize, h: usize, thr: f32, d: usize) -> 
         let (x, y) = (i % w, i / w);
         let (xl, xr, yu, yd) = (x.saturating_sub(d), (x + d).min(w - 1), y.saturating_sub(d), (y + d).min(h - 1));
         let (gx, gy) = (at(xr, y) - at(xl, y), at(x, yd) - at(x, yu));
-        let g = ((gx * gx + gy * gy).sqrt() - thr * 0.5).max(0.0) * 1.5;
+        let g = ((gx * gx + gy * gy).sqrt() * gain - thr * 0.5).max(0.0) * 1.5;
         let p = src[i];
         let c = if p[3] > 1e-6 { unpremultiply(p) } else { [1.0; 3] };
         *o = [c[0] * g, c[1] * g, c[2] * g, g.min(1.0)];
@@ -387,6 +388,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let half = w.min(h) >= WORK_MIN_SIZE && !view;
     // Half the thickness each way, in buffer pixels.
     let reach = ((p.f("edgeThick") * frame.scale / 2.0).round().clamp(1.0, 100.0)) as usize;
+    let gain = if frame.scale < 1.0 { (p.f("edgeThick") * frame.scale / 2.0).clamp(0.0, 1.0) as f32 } else { 1.0 };
     let dark = p.e("mode") == 1;
     let chroma = (p.f("chroma") / 100.0) as f32;
     let cast = |px: [f32; 4]| {
@@ -411,9 +413,9 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let plain = !dark && chroma == 1.0;
     let mut source = match (from == 3, half) {
         (false, true) if plain => down2_map(frame.pixels, w, h, |px| source_px(px, from, thr)),
-        (true, true) => down2_map(&edge_source(frame.pixels, w, h, thr, reach), w, h, cast),
+        (true, true) => down2_map(&edge_source(frame.pixels, w, h, thr, reach, gain), w, h, cast),
         (true, false) => {
-            let mut e = edge_source(frame.pixels, w, h, thr, reach);
+            let mut e = edge_source(frame.pixels, w, h, thr, reach, gain);
             majestic_core::par::each(&mut e, |_, px| *px = cast(*px));
             Image { width: w, height: h, data: e }
         }

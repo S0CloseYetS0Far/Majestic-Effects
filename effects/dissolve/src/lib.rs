@@ -460,8 +460,10 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
                     o
                 }
                 5 => {
-                    let block = (1.0 + e * amount).max(1.0);
-                    let tall = (1.0 + e * amount * hr).max(1.0);
+                    // (One full-size pixel at the least.)
+                    let one = s.min(1.0);
+                    let block = (one + e * amount).max(1.0);
+                    let tall = (one + e * amount * hr).max(1.0);
                     let pad = Padded::new(&src, edge);
                     par::map(w * h, |i| {
                         let (x, y) = ((i % w) as f32, (i / w) as f32);

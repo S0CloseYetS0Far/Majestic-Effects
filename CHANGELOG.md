@@ -1,5 +1,48 @@
 # Changelog
 
+## 1.25.0 — 2026-12-26
+
+**Previews look like the final picture.** At Half or Quarter resolution some effects looked clearly
+different from the finished frame. A new check compares both for every control, and these were
+put right (at full size nothing changes):
+
+* M_LightDissolve *Zap* and *Edge Rays*, and M_LightRays from edges, were up to twice as bright.
+* M_VideoDamage's JPEG blocks and M_TimeTools' *Pixel Mosh* blocks were twice as large.
+* M_EdgeStyle's edges were twice as strong, and M_Grunge's emboss too.
+* M_Mosaic's thinnest joints were too wide with small tiles, and M_Dissolve *Pixelate* started
+  with blocks that were too large.
+
+**Nothing cut off on small layers (Fast mode).** A logo, an image or a small solid now gets room
+around it for what an effect draws past its edge. M_DropShadow showed nothing at all on such a
+layer. The others were cut off at its edge: M_GlowFX, M_Glint, M_LightRays, M_Blur, M_Defocus,
+M_MatteOps and M_Shake. M_BloomGlow, M_NeonEdges and M_SpeedBlur already had this; M_SpeedBlur
+now has it for zooms, spins and colours apart too. Full-size
+footage gets none, so it renders as fast as before. Plug-ins can't ask for this room: in Standard
+mode an adjustment layer is still the way.
+
+**Fixed in Fast mode:**
+
+* M_BloomGlow's reflected edges did nothing.
+* M_SpeedBlur with *Edges* on Tile or Reflect and a very long zoom or spin gave up at 1080p and
+  left the picture unblurred. On 4K frames such blurs took gigabytes of memory; now they need
+  at most about 1.6 GB.
+* M_Feedback could draw wrong pixels on pictures one pixel wide or high.
+
+All 78 effects were tested once more with random and extreme settings, for the first time on
+full-HD frames too: about 190,000 renders without a crash or a broken pixel.
+
+**Faster** in Fast mode at 1080p, old and new:
+
+| Setting | 1.24 | 1.25 |
+|---|---|---|
+| M_FlowMotionBlur at its defaults | 117 ms | 81 ms |
+| M_GlitchJitter at its defaults | 64 ms | 51 ms |
+| M_MotionTransition *Floating Strips* with wide strips | 107 ms | 68 ms |
+| M_SpeedBlur's zoom and spin blur alone | 38 ms | 31 ms |
+
+New for developers: the helper's `--audit` lists controls that change nothing and previews that
+look unlike the full picture.
+
 ## 1.24.0 — 2026-12-26
 
 **Closer to the effects they stand in for.** About 155 new controls in 45 effects (the guide lists

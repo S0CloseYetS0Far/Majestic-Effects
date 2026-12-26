@@ -124,7 +124,9 @@ pub fn sobel(l: &[f32], w: usize, h: usize, x: usize, y: usize) -> [f32; 2] {
 
 /// [`sobel`] for every pixel at once, reading whole rows (edges repeat): the same values,
 /// without the per-tap clamping.
-pub fn sobel_all(l: &[f32], w: usize, h: usize) -> Vec<[f32; 2]> {
+///
+/// `gain` multiplies them: a preview's pixels are further apart, so its slopes are steeper.
+pub fn sobel_all(l: &[f32], w: usize, h: usize, gain: f32) -> Vec<[f32; 2]> {
     let mut out = vec![[0.0f32; 2]; w * h];
     if w == 0 || h == 0 {
         return out;
@@ -138,7 +140,7 @@ pub fn sobel_all(l: &[f32], w: usize, h: usize) -> Vec<[f32; 2]> {
                 let (a, b) = (x.saturating_sub(1), (x + 1).min(w - 1));
                 let gx = (up[b] + 2.0 * mid[b] + down[b]) - (up[a] + 2.0 * mid[a] + down[a]);
                 let gy = (down[a] + 2.0 * down[x] + down[b]) - (up[a] + 2.0 * up[x] + up[b]);
-                *o = [gx / 4.0, gy / 4.0];
+                *o = [gx / 4.0 * gain, gy / 4.0 * gain];
             }
         }
     });
@@ -163,6 +165,7 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
         return Ok(());
     }
     let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale } else { 1.0 };
+    let gain = s.min(1.0) as f32;
     let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
     let strength = (fin(p.f("strength"), 100.0).max(0.0) / 100.0) as f32;
     let width = fin(p.f("width"), 1.0).max(0.0) * s;
@@ -190,18 +193,18 @@ fn draw(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
             if width > 0.05 {
                 majestic_core::blur::gaussian1(&mut plane, w, h, width, width);
             }
-            sobel_all(&plane, w, h)
+            sobel_all(&plane, w, h, gain)
         })
     });
     // Double Edges: the edges of the edge image, so every edge becomes two parallel lines.
-    let grads = sobel_all(&l, w, h);
+    let grads = sobel_all(&l, w, h, gain);
     let grads = if mode == 6 {
         let mut edges1: Vec<f32> = par::map(w * h, |i| (grads[i][0] * grads[i][0] + grads[i][1] * grads[i][1]).sqrt());
         let second = fin(p.f("doubleWidth"), 0.0).clamp(0.0, 200.0) * s;
         if second > 0.05 {
             majestic_core::blur::gaussian1(&mut edges1, w, h, second, second);
         }
-        sobel_all(&edges1, w, h)
+        sobel_all(&edges1, w, h, gain)
     } else {
         grads
     };

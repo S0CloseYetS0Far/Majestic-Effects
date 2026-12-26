@@ -163,6 +163,9 @@ fn mix<const B: usize>(o: &mut Px, v: Px) {
 /// The columns `x` of `0..w` where `at + x·step` lies in `lo..hi`, a little on the safe side.
 fn span(at: f64, step: f64, lo: f64, hi: f64, w: usize) -> (usize, usize) {
     let (lo, hi) = (lo + 0.01, hi - 0.01);
+    if lo >= hi {
+        return (0, 0); // a picture one pixel wide or high has no inside
+    }
     if step.abs() < 1e-9 {
         return if at >= lo && at < hi { (0, w) } else { (0, 0) };
     }

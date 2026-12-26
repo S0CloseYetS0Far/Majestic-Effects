@@ -250,7 +250,10 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64) -> Result<(), Error> {
     let combine = p.e("combine");
     let back = num("background", 100.0, 0.0, 400.0) / 100.0;
     let lamp = num("embossAngle", 135.0, -1e6, 1e6).to_radians();
-    let (lx, ly) = ((lamp.cos() * 2.828).round() as isize, (-lamp.sin() * 2.828).round() as isize);
+    // Two pixels away, or one in a preview (whose slopes are steeper the smaller it is).
+    let away = if frame.scale < 1.0 { 1.414 } else { 2.828 };
+    let emboss = emboss * if frame.scale < 0.5 { frame.scale.max(0.0) as f32 * 2.0 } else { 1.0 };
+    let (lx, ly) = ((lamp.cos() * away).round() as isize, (-lamp.sin() * away).round() as isize);
     if back != 1.0 {
         majestic_core::par::each(frame.pixels, |_, px| {
             for v in px.iter_mut().take(3) {

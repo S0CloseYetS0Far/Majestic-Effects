@@ -372,6 +372,8 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
 fn roman(frame: &mut Frame, p: &Params, size: f32, gap: f32, gap_px: Px, mix: f32) {
     let (w, h) = (frame.width, frame.height);
     let fin = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
+    // The thinnest joint, in full-size pixels.
+    let tiny = frame.scale.clamp(0.0, 1.0) as f32;
     let vary = (fin(p.f("vary"), 35.0).clamp(0.0, 100.0) / 100.0) as f32 * 0.45;
     let bevel = (fin(p.f("tileHeight"), 50.0).clamp(0.0, 200.0) / 100.0) as f32;
     let rough = (fin(p.f("roughness"), 40.0).clamp(0.0, 100.0) / 100.0) as f32;
@@ -450,7 +452,7 @@ fn roman(frame: &mut Frame, p: &Params, size: f32, gap: f32, gap_px: Px, mix: f3
                 v[c] = (v[c] * lit * grain).max(0.0);
             }
             // Grout, and cracks through some tiles.
-            let mut grout = ((gap.max(0.6) - edge) + 0.5).clamp(0.0, 1.0);
+            let mut grout = ((gap.max(0.6 * tiny) - edge) + 0.5).clamp(0.0, 1.0);
             let th = majestic_core::noise::hash2(bi.0 as u32, bi.1 as u32, seed ^ 0xc4ac);
             if majestic_core::noise::unit(th) < cracks {
                 let ang = majestic_core::noise::unit(majestic_core::noise::hash32(th)) * std::f32::consts::PI;
