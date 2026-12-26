@@ -154,3 +154,40 @@ fn a_wide_window_fetches_fewer_frames_and_still_evens_the_flicker() {
     let dark = run(1.2, &[("frames", &[15.0])])[0][0];
     assert!((bright - dark).abs() < 0.012, "{bright} vs {dark}");
 }
+
+#[test]
+fn frames_past_a_scene_cut_do_not_count() {
+    /// A dark shot until frame 10, a bright one from there on (10 fps).
+    struct Cut;
+    fn at(t: f64) -> Vec<Px> {
+        let second = (t * 10.0).round() >= 10.0;
+        (0..64 * 36)
+            .map(|i| {
+                let (x, y) = (i % 64 / 22, i / 64 / 18);
+                let v = if second { 0.55 + 0.4 * (y % 2) as f32 } else { 0.05 + 0.3 * (x % 2) as f32 };
+                [v, v, v, 1.0]
+            })
+            .collect()
+    }
+    impl TimeHost for Cut {
+        fn frame_at(&mut self, t: f64) -> Option<Vec<Px>> {
+            Some(at(t))
+        }
+        fn params_at(&mut self, _: f64) -> Option<Vec<f64>> {
+            None
+        }
+        fn frame_rate(&self) -> f64 {
+            10.0
+        }
+        fn frame_range(&self) -> Option<(f64, f64)> {
+            Some((0.0, 2.0))
+        }
+    }
+    let flat = with(PARAMS, [64.0, 36.0], &[]);
+    for t in [0.8, 0.9, 1.0, 1.1] {
+        let mut px = at(t);
+        let mut frame = Frame { width: 64, height: 36, pixels: &mut px, scale: 1.0 };
+        render(&mut frame, &Params::new(PARAMS, &flat), t, &mut Cut).unwrap();
+        assert!(px.iter().zip(at(t)).all(|(a, b)| (a[0] - b[0]).abs() < 1e-4), "at {t}: {} {}", px[0][0], at(t)[0][0]);
+    }
+}

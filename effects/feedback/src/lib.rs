@@ -375,13 +375,11 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     // A few echoes at a time: one pass over the sums, and never many frames held.
     let mut batch: Vec<Echo> = Vec::with_capacity(BATCH);
     let ctx = Ctx { w, h, c: [cx, cy], shift, wrap, blend, warp: warp.as_deref(), scatter: [diffuse * xy[0] as f32, diffuse * xy[1] as f32] };
-    for k in 1..=echoes {
+    let echoes = (1..=echoes).scan(1.0f32, |v, _| { *v *= keep; (*v >= 1e-3).then_some(()) }).count();
+    let mut echo = |i: usize, src_px: Option<Vec<Px>>| {
+        let k = i + 1;
         wt *= keep;
-        if wt < 1e-3 {
-            break;
-        }
-        let src_px = if step == 0.0 { Some(par::to_vec(frame.pixels)) } else { host.frame_at(time - k as f64 * step / fps).filter(|v| v.len() == n) };
-        let Some(src_px) = src_px else { continue };
+        let Some(src_px) = src_px.filter(|v| v.len() == n) else { return true };
         got = true;
         total += wt;
         let mut img = Image { width: w, height: h, data: src_px };
@@ -414,6 +412,15 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             ctx.add(&mut acc, &batch);
             batch.clear();
         }
+        true
+    };
+    if step == 0.0 {
+        for i in 0..echoes {
+            echo(i, Some(par::to_vec(frame.pixels)));
+        }
+    } else {
+        let times: Vec<f64> = (1..=echoes).map(|k| time - k as f64 * step / fps).collect();
+        host.frames(&times, &mut echo);
     }
     ctx.add(&mut acc, &batch);
     if !got {

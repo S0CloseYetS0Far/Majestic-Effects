@@ -82,6 +82,7 @@
 //! | `length` | Output Length | 300 | Fit: frames the whole source is spread over |
 //! | `emphasize` | Emphasize Edges % | 0 | outlines count for more when the motion is measured |
 
+use majestic_core::cut;
 use majestic_core::flow::{self, Flow, Settings};
 use majestic_core::flowcache;
 use majestic_core::params::{
@@ -527,6 +528,20 @@ pub fn render(
     } else {
         None
     };
+    // Nothing moves from one shot into the next: at a cut the nearer frame is shown whole.
+    let cut = method == Method::Flow && b.as_ref().is_some_and(|b| cut::between(&a.data, &b.data, w, h));
+    let (b, wt) = if cut {
+        if wt >= 0.5 {
+            // The first frame of the next shot, and the one after it for the motion blur.
+            a = b.unwrap_or(a);
+            let after = if blur { source(host, from, &pos, k + 2, w, h) } else { None };
+            (after.filter(|n| !cut::between(&a.data, &n.data, w, h)), 0.0)
+        } else {
+            (None, 0.0)
+        }
+    } else {
+        (b, wt)
+    };
     let (pixels, motion) = match (&b, method) {
         (Some(b), Method::Flow) if wt > 0.0 => {
             let edges = (finite_or(p.f("emphasize"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
@@ -558,7 +573,7 @@ pub fn render(
                 let (pa, pb) = (flowcache::pyramid(&a.data, w, h), flowcache::pyramid(&b.data, w, h));
                 Some(flowcache::flow(&pa, &pb, &s).as_ref().clone())
             }
-            (None, None) => source(host, from, &pos, k - 1, w, h).map(|before| {
+            (None, None) => source(host, from, &pos, k - 1, w, h).filter(|b| !cut::between(&a.data, &b.data, w, h)).map(|before| {
                 let pb = flowcache::pyramid(&before.data, w, h);
                 flowcache::flow(&pb, &flowcache::pyramid(&a.data, w, h), &s)
                     .as_ref()

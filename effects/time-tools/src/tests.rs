@@ -82,6 +82,15 @@ fn freeze_and_reverse() {
 }
 
 #[test]
+fn time_average_keeps_the_brightness_at_any_count() {
+    // A steady ramp: the mean around a frame is that frame.
+    for frames in [2.0, 3.0, 4.0, 9.0, 10.0, 31.0] {
+        let (out, _) = run(5.0, &[("mode", &[4.0]), ("frames", &[frames])]);
+        assert!(out.iter().all(|p| (p[0] - 0.5).abs() < 1e-4 && (p[3] - 1.0).abs() < 1e-4), "{frames}: {:?}", out[0]);
+    }
+}
+
+#[test]
 fn time_average_is_the_mean_around() {
     let (out, asked) = run(5.0, &[("mode", &[4.0]), ("frames", &[5.0])]);
     assert_eq!(asked.len(), 4, "the current frame isn't read again");

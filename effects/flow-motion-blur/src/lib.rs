@@ -78,6 +78,7 @@
 //! only where motion curves or changes speed within a frame. At the last frame of a clip
 //! (no next frame) it reads the previous one instead.
 
+use majestic_core::cut::{self, Thumb};
 use majestic_core::flow::{self, Flow, Settings};
 use majestic_core::finish::FILTER;
 use majestic_core::flowcache;
@@ -176,12 +177,17 @@ pub fn motion(
     s: &Settings,
 ) -> Option<(Flow, Flow)> {
     let step = n.frame_step(time)?;
+    // Another shot is no motion: the frames either side of a cut blur along their own side only.
+    let here = Thumb::new(cur, w, h);
+    let same = |side: &Side| !here.is_cut(&Thumb::new(side.pixels, w, h));
+    let (next, prev) = (n.next.filter(same), n.prev.filter(same));
+    if next.is_none() && prev.is_none() {
+        return None;
+    }
     let pc = flowcache::pyramid(cur, w, h);
-    let ahead = n
-        .next
+    let ahead = next
         .and_then(|side| motion_to(&pc, side, w, h, s, time, step));
-    let behind = n
-        .prev
+    let behind = prev
         .and_then(|side| motion_to(&pc, side, w, h, s, time, step));
     match (ahead, behind) {
         (Some(a), Some(b)) => Some((a, b)),
@@ -217,15 +223,31 @@ pub fn render(
         };
         px.filter(|v| v.len() == n)
     };
+    let cur = if own { None } else { fetch(host, time) };
     let (prev, next) = if p.e("paths") == 1 {
-        // Straight: the next frame alone (the previous one only where there is no next).
-        let next = fetch(host, tn);
+        // Straight: the next frame alone (the previous one only where there is no next, or it
+        // is another shot).
+        let from = cur.as_deref().unwrap_or(frame.pixels);
+        let next = fetch(host, tn).filter(|v| !cut::between(from, v, frame.width, frame.height));
         let prev = if next.is_none() { fetch(host, tp) } else { None };
+        (prev, next)
+    } else if own {
+        let mut got = [None, None];
+        let settings = Settings::from_params(p.e("detail"), p.f("smoothness"), p.f("limit"), frame.scale);
+        let (px, w, h) = (&*frame.pixels, frame.width, frame.height);
+        host.frames(&[tp, tn], &mut |i, f| {
+            got[i] = f.filter(|v| v.len() == n);
+            if let (0, Some(f)) = (i, &got[0]) {
+                // Half the tracking, in the cache by the time the next frame is here.
+                flowcache::flow(&flowcache::pyramid(px, w, h), &flowcache::pyramid(f, w, h), &settings);
+            }
+            true
+        });
+        let [prev, next] = got;
         (prev, next)
     } else {
         (fetch(host, tp), fetch(host, tn))
     };
-    let cur = if own { None } else { fetch(host, time) };
     if prev.is_none() && next.is_none() {
         return if own {
             Err(Error::Message(NEEDS_SOURCE))

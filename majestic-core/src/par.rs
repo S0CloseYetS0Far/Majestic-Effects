@@ -155,9 +155,15 @@ pub fn tiles<T: Send>(data: &mut [T], width: usize, f: impl Fn(usize, usize, &mu
 
 /// `(0..n).map(f).collect()`, on every core.
 #[inline]
-pub fn map<T: Send + Copy + Default>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let mut out = vec![T::default(); n];
-    each(&mut out, |i, v| *v = f(i));
+pub fn map<T: Send + Copy>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let mut out = Vec::with_capacity(n);
+    // Straight into the new memory: clearing a frame first costs as much as many passes.
+    each(&mut out.spare_capacity_mut()[..n], |i, v| {
+        v.write(f(i));
+    });
+    // SAFETY: `each` wrote all `n` values (a panic in `f` leaves before this line; the values
+    // are `Copy`, so nothing needs dropping then).
+    unsafe { out.set_len(n) };
     out
 }
 
@@ -179,9 +185,13 @@ pub fn jobs<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
 }
 
 /// A copy of `src`, made on every core.
-pub fn to_vec<T: Copy + Send + Sync + Default>(src: &[T]) -> Vec<T> {
-    let mut out = vec![T::default(); src.len()];
-    copy(&mut out, src);
+pub fn to_vec<T: Copy + Send + Sync>(src: &[T]) -> Vec<T> {
+    let mut out = Vec::with_capacity(src.len());
+    rows(&mut out.spare_capacity_mut()[..src.len()], 1, |i, band| {
+        band.write_copy_of_slice(&src[i..i + band.len()]);
+    });
+    // SAFETY: `rows` hands out every value once, and each was written.
+    unsafe { out.set_len(src.len()) };
     out
 }
 

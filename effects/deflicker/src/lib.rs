@@ -4,7 +4,8 @@
 //! frames. Native helper only: it reads the layer at other times.
 //!
 //! * **Remove**: the frame's average brightness is brought to the average of the frames
-//!   around it (*Frames* each side): slow changes stay, frame-to-frame jumps go.
+//!   around it (*Frames* each side): slow changes stay, frame-to-frame jumps go. Frames
+//!   beyond a scene cut don't count.
 //! * **Match**: the frame's average brightness is brought to that of the frame at *Match To*
 //!   (seconds of layer time), so every frame matches a chosen one.
 //!
@@ -35,6 +36,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use majestic_core::color::LUMA_709;
+use majestic_core::cut::Thumb;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, checkbox, color, layer, point, popup, slider};
 use majestic_core::time::TimeHost;
 use majestic_core::{Error, Frame, MAX_PIXELS, Px, par};
@@ -197,15 +199,35 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         let k = fin(p.f("frames"), 3.0).clamp(1.0, 15.0) as i64;
         let mut acc = here;
         let mut count = 1.0;
-        for (d, weight) in window(k) {
-            let t = time + d as f64 / fps;
-            if let Some(f) = host.frame_at(t).filter(|v| v.len() == n) {
-                let mt = matte_at(host, t);
-                let m = means_in(&f, w, mt.as_deref(), area);
+        let here = Thumb::new(frame.pixels, w, h);
+        for ahead in [false, true] {
+            // Outwards from this frame on one side, up to a cut.
+            let side: Vec<(i64, f64)> = window(k).into_iter().filter(|(d, _)| (*d > 0) == ahead).collect();
+            let times: Vec<f64> = side.iter().map(|(d, _)| time + *d as f64 / fps).collect();
+            let mut last = here.clone();
+            let mut add = |i: usize, f: Option<Vec<Px>>, mt: Option<Vec<f32>>| {
+                let Some(f) = f.filter(|v| v.len() == n) else { return true };
+                let seen = Thumb::new(&f, w, h);
+                if last.is_cut(&seen) {
+                    return false;
+                }
+                last = seen;
+                let (m, weight) = (means_in(&f, w, mt.as_deref(), area), side[i].1);
                 for c in 0..4 {
                     acc[c] += m[c] * weight;
                 }
                 count += weight;
+                true
+            };
+            if has_matte {
+                for (i, t) in times.iter().enumerate() {
+                    let f = host.frame_at(*t);
+                    if !add(i, f, matte_at(host, *t)) {
+                        break;
+                    }
+                }
+            } else {
+                host.frames(&times, &mut |i, f| add(i, f, None));
             }
         }
         acc.map(|v| v / count)

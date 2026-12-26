@@ -7,7 +7,8 @@
 //!
 //! Closeness is the distance in brightness plus *Chroma Weight* × the distance in colour
 //! (Y′CbCr, BT.709), so at 0 only brightness counts and high values match the hue. The frames
-//! are read one at a time, so the memory used doesn't grow with *Frames*.
+//! are read one at a time, so the memory used doesn't grow with *Frames*. Reading stops at a
+//! scene cut.
 //! *Alpha*: the result opaque, or with the chosen frame's own alpha.
 //! Native helper only: it reads the layer at other times.
 
@@ -21,6 +22,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+use majestic_core::cut::Thumb;
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, color, popup, slider};
 use majestic_core::time::TimeHost;
 use majestic_core::{Error, Frame, MAX_PIXELS, Px, par};
@@ -94,18 +96,23 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         });
         batch.clear();
     };
+    let mut last = Thumb::new(src, w, h);
     let mut batch: Vec<Vec<Px>> = Vec::with_capacity(4);
-    for n in 1..frames {
-        let t = time - dt * n as f64;
-        if first.is_some_and(|f| t < f - 1e-9) {
-            break;
+    let times: Vec<f64> = (1..frames).map(|n| time - dt * n as f64).take_while(|t| first.is_none_or(|f| *t >= f - 1e-9)).collect();
+    host.frames(&times, &mut |_, other| {
+        let Some(other) = other.filter(|o| o.len() == w * h) else { return true };
+        // An earlier shot has another background.
+        let seen = Thumb::new(&other, w, h);
+        if last.is_cut(&seen) {
+            return false;
         }
-        let Some(other) = host.frame_at(t).filter(|o| o.len() == w * h) else { continue };
+        last = seen;
         batch.push(other);
         if batch.len() == 4 {
             choose(&mut best, &mut batch);
         }
-    }
+        true
+    });
     if !batch.is_empty() {
         choose(&mut best, &mut batch);
     }

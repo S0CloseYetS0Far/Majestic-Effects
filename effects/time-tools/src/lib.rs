@@ -214,12 +214,12 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             let mut total = 0.0f32;
             let mut wt = 1.0f32;
             let mut seen = 0;
-            for k in 1..=echoes {
+            let echoes = (1..=echoes).scan(1.0f32, |v, _| { *v *= keep; (*v > 1e-4).then_some(()) }).count();
+            let times: Vec<f64> = (1..=echoes).map(|k| time - k as f64 * step / fps).collect();
+            host.frames(&times, &mut |i, f| {
+                let k = i + 1;
                 wt *= keep;
-                if wt <= 1e-4 {
-                    break;
-                }
-                let Some(mut f) = get(time - k as f64 * step / fps) else { continue };
+                let Some(mut f) = f.filter(|v| v.len() == n) else { return true };
                 if diffuse * xy[0].max(xy[1]) > 0.05 {
                     let mut img = majestic_core::Image::from_pixels(w, h, &f);
                     let sg = diffuse * k as f64;
@@ -260,7 +260,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
                         _ => [0, 1, 2, 3].map(|c| a[c] + q[c]),
                     };
                 });
-            }
+                true
+            });
             if seen == 0 {
                 return Ok(());
             }
@@ -350,10 +351,12 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
         4 => {
             let frames = count("frames", 10.0, (MAX_READS - 1) as f64);
             let half = frames as f64 / 2.0;
-            // This frame first, then the others a few at a time: one pass over the sums for
-            // each few, and never many frames held.
-            let mut acc = par::to_vec(cur);
-            let mut got = 0.0f32;
+            let steps: Vec<f64> = (0..frames).map(|k| (k as f64 - half + 0.5).round()).collect();
+            // This frame first (an even count goes round it), then the others a few at a time:
+            // one pass over the sums for each few, and never many frames held.
+            let own = steps.contains(&0.0);
+            let mut acc = if own { par::to_vec(cur) } else { vec![[0.0f32; 4]; n] };
+            let mut got = if own { 1.0f32 } else { 0.0 };
             let mut batch: Vec<Vec<Px>> = Vec::with_capacity(4);
             let add = |acc: &mut [Px], batch: &[Vec<Px>]| {
                 par::rows(acc, w, |y0, band| {
@@ -366,20 +369,17 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
                     }
                 });
             };
-            for k in 0..frames {
-                let dt = (k as f64 - half + 0.5).round();
-                if dt == 0.0 {
-                    got += 1.0;
-                    continue;
-                }
-                let Some(f) = get(time + dt / fps) else { continue };
+            let times: Vec<f64> = steps.iter().filter(|d| **d != 0.0).map(|d| time + d / fps).collect();
+            host.frames(&times, &mut |_, f| {
+                let Some(f) = f.filter(|v| v.len() == n) else { return true };
                 got += 1.0;
                 batch.push(f);
                 if batch.len() == 4 {
                     add(&mut acc, &batch);
                     batch.clear();
                 }
-            }
+                true
+            });
             add(&mut acc, &batch);
             if got <= 1.0 {
                 return Ok(());
@@ -451,9 +451,8 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
             }
             // The frames come one at a time, each giving its share to the pixels that want it.
             let mut out = vec![[0.0f32; 4]; n];
-            for j in (0..reads).filter(|j| used[*j]) {
-                let t = origin + f64::from((lo + j as f32 * stride).min(hi)) / fps;
-                let other = if (t - time).abs() < 1e-9 { None } else { get(t) };
+            let mut share = |j: usize, other: Option<Vec<Px>>| {
+                let other = other.filter(|v| v.len() == n);
                 let f: &[Px] = other.as_deref().unwrap_or(cur);
                 par::each(&mut out, |i, o| {
                     let d = at[i] - j as f32;
@@ -464,7 +463,21 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
                         }
                     }
                 });
+            };
+            let (mut read, mut times) = (vec![], vec![]);
+            for j in (0..reads).filter(|j| used[*j]) {
+                let t = origin + f64::from((lo + j as f32 * stride).min(hi)) / fps;
+                if (t - time).abs() < 1e-9 {
+                    share(j, None);
+                } else {
+                    read.push(j);
+                    times.push(t);
+                }
             }
+            host.frames(&times, &mut |i, f| {
+                share(read[i], f);
+                true
+            });
             out
         }
         _ => {

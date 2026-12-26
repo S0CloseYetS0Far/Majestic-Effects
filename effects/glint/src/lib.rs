@@ -50,7 +50,7 @@ use majestic_core::sample::{Edge, Padded};
 use majestic_core::{Error, Frame, Image, MAX_PIXELS, Px, par};
 
 const OWN: &[ParamDef] = &[
-    slider("threshold", "Threshold %", 75.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("threshold", "Threshold %", 70.0, 0.0, 100.0, 0.0, 100.0, 1),
     slider("spikes", "Spikes", 8.0, 1.0, 16.0, 1.0, 16.0, 0),
     angle("angle", "Angle", 0.0),
     slider("length", "Length", 150.0, 1.0, 5000.0, 5.0, 800.0, 1),
@@ -160,7 +160,7 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
         return Ok(());
     }
     let s = if frame.scale.is_finite() && frame.scale > 0.0 { frame.scale as f32 } else { 1.0 };
-    let thr = (fin(p.f("threshold"), 75.0).clamp(0.0, 100.0) / 100.0) as f32;
+    let thr = (fin(p.f("threshold"), 70.0).clamp(0.0, 100.0) / 100.0) as f32;
     let length = (fin(p.f("length"), 150.0).max(1.0) as f32) * s;
     let spikes = fin(p.f("spikes"), 4.0).clamp(1.0, 16.0).round() as usize;
     let falloff = fin(p.f("falloff"), 2.0).clamp(0.25, 8.0) as f32;

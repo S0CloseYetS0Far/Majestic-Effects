@@ -3,8 +3,9 @@ use majestic_core::params::{flat_len, manifest_json, validate, with};
 use majestic_core::sample::bilinear_edge;
 use majestic_core::testing::{check_golden, max_diff, summary, test_card};
 
+/// With transparent edges, unless `set` picks others.
 fn run(img: &Image, scale: f64, set: &[(&str, &[f64])]) -> Image {
-    let flat = with(PARAMS, [img.width as f64, img.height as f64], set);
+    let flat = with(PARAMS, [img.width as f64, img.height as f64], &[&[("edges", &[0.0][..])][..], set].concat());
     let mut out = img.clone();
     let mut frame = Frame {
         width: out.width,

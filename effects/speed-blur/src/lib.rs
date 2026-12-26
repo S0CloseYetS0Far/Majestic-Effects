@@ -87,7 +87,7 @@ const OWN: &[ParamDef] = &[
     slider("zoom", "Zoom Amount", 20.0, 0.0, 95.0, 0.0, 80.0, 1),
     slider("spin", "Spin Angle", 10.0, 0.0, 360.0, 0.0, 90.0, 1),
     popup("smear", "Smear", &["Centered", "Trailing"], 0),
-    popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels", "Tile", "Reflect"], 0),
+    popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels", "Tile", "Reflect"], 3),
     slider("mix", "Mix", 100.0, 0.0, 100.0, 0.0, 100.0, 1),
     // From - To: the picture moves from one place to the other while the shutter is open.
     slider("fromDist", "From Distance", 1.0, 0.01, 100.0, 0.1, 3.0, 3),

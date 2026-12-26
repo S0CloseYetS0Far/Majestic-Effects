@@ -370,7 +370,7 @@ the picture before looking for spots, so small glints are passed over).
 | Zoom Amount | 20 % | Zoom: how much the picture scales during the exposure. |
 | Spin Angle | 10° | Spin: how far it turns during the exposure. |
 | Smear | Centered | Centered blurs both ways; Trailing only behind the motion. |
-| Edges | Transparent | Use Repeat Edge Pixels for footage that fills the frame. |
+| Edges | Reflect | Good for footage that fills the frame. Use Transparent for logos, text and other small layers. |
 | Mix | 100 % | Blend with the original. |
 
 **Added in 1.22:** Highlight Streaks % + Streak Threshold %, Streak Blend (Add/Screen), Streaks Over
@@ -416,7 +416,7 @@ Seed (Double Bubble).
 | Fringe Size | 8 px | How far the colours separate at the farthest corner. Negative swaps the colours. |
 | Edge Falloff | 2 | How the fringe grows with distance from the centre: 1 is linear, higher keeps the middle cleaner. |
 | Spectrum | Red / Blue | Red / Blue gives red–cyan and blue–yellow fringes. Green / Magenta moves green against red and blue. |
-| Edges | Transparent | Use Repeat Edge Pixels for footage that fills the frame, so the borders don't get coloured gaps. |
+| Edges | Reflect | Keeps the borders of footage free of coloured gaps. Use Transparent for logos, text and other small layers. |
 | Mix | 100 % | Blend with the original. |
 
 **Added in 1.22:** Red/Green/Blue Shift Extra %, Rotate Shift (a lens fringe becomes a swirl),
@@ -1363,6 +1363,8 @@ a 4K frame costs about what a 1080p one did for the tracking and blur.
 **Added in 1.24:** Edges options Tile and Reflect (streaks up to half a frame), Output Black And
 White.
 
+**Scene cuts:** the frames next to a cut blur along their own shot only; the other shot is never smeared in.
+
 ### M_FlowRetime
 
 Plays the layer slower, faster or backwards and makes the missing in-between frames. **Native
@@ -1395,6 +1397,8 @@ viewer to Half resolution.
 **Added in 1.23:** Emphasize Edges (0 = as before).
 
 **Added in 1.24:** View "Motion Vectors" (measured motion drawn as lines), Vector View Scale %.
+
+**Scene cuts:** between two shots the nearer frame is shown whole instead of a morph of both.
 
 ### M_TimeTools
 
@@ -1430,6 +1434,8 @@ Matte**) limits where brightness is measured: the flickering wall, not the actor
 **Added in 1.22:** Mode "Hold Level" (with Hold Color when Per Channel); Area Top Left / Bottom
 Right = where brightness is measured.
 
+**Scene cuts:** *Remove* only compares with frames of the same shot.
+
 ### M_Feedback
 
 **Native helper only.** Video feedback: earlier frames come back again and again, each
@@ -1455,6 +1461,8 @@ Motion; motion detect delay, brighter/darker only, colour, offset darks, more co
 Frame, Slow In and Out, Gamma; Field "Both" (rebuild only moving areas).
 
 **Added in 1.23:** Field Speed "Half Speed (a frame per field)" with Field Order.
+
+**Scene cuts:** a motion-made repair frame is never morphed from two different shots.
 
 ### M_LayerMix
 
@@ -1501,6 +1509,8 @@ tile or mirror.
 and the **Frames** before it (every **Frame Step**), the colour closest to **Match Color**
 (**Chroma Weight**: how much the hue counts against brightness). Moving things over a blue
 screen, a sky or a wall disappear once they've moved off every pixel at least once.
+
+**Scene cuts:** reading back stops at a cut, so an earlier shot never fills the background.
 
 ### M_DepthFX
 
@@ -1564,6 +1574,8 @@ the layer whips off that way, further for faster moves with **Match Speed** (**D
 **Added in 1.23:** Red/Green/Blue Blur, Offset Darks.
 
 **Added in 1.24:** Blur Bias %.
+
+**Scene cuts:** just after a cut the motion ahead is followed instead of the one before.
 
 ### M_LutStack
 

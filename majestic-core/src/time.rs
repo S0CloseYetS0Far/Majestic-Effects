@@ -91,6 +91,17 @@ pub trait TimeHost {
     /// The effect's input at layer time `t`, resampled onto the current frame's grid; `None`
     /// when the layer has nothing there.
     fn frame_at(&mut self, t: f64) -> Option<Vec<Px>>;
+    /// `use_frame(i, frame)` for the input at each of `times` ([`TimeHost::frame_at`]), in
+    /// order, until it returns `false`. The helper runs it on another thread, so one frame is
+    /// worked on while EffectCraft makes the next (one more than needed when it stops early).
+    fn frames(&mut self, times: &[f64], use_frame: &mut (dyn FnMut(usize, Option<Vec<Px>>) -> bool + Send)) {
+        for (i, t) in times.iter().enumerate() {
+            let frame = self.frame_at(*t);
+            if !use_frame(i, frame) {
+                break;
+            }
+        }
+    }
     /// The layer chosen in layer parameter `param` at layer time `t` (this layer's time,
     /// mapped through the composition), with its masks and effects, resampled onto the current
     /// frame's grid; `None` when no layer is chosen or it has nothing there.

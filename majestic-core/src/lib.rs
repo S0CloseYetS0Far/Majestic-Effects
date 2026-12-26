@@ -49,6 +49,7 @@ pub mod abi;
 pub mod blur;
 pub mod bokeh;
 pub mod color;
+pub mod cut;
 pub mod fast;
 pub mod fill;
 /// Controls shared by families of effects.

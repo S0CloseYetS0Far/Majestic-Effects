@@ -26,6 +26,7 @@
 
 use std::borrow::Cow;
 
+use majestic_core::cut;
 use majestic_core::flow::{Pair, Settings};
 use majestic_core::params::{AUTHOR, CATEGORY, EffectDef, ParamDef, Params, VERSION, angle, checkbox, layer, point, popup, slider, with};
 use majestic_core::sample::WRAPS;
@@ -121,7 +122,13 @@ pub fn render(frame: &mut Frame, p: &Params, time: f64, host: &mut dyn TimeHost)
     if a.len() != w * h || b.len() != w * h {
         return Ok(());
     }
-    let v = dominant_motion(&a, &b, w, h);
+    let mut v = [0.0; 2];
+    if !cut::between(&a, &b, w, h) {
+        v = dominant_motion(&a, &b, w, h);
+    } else if let Some(c) = fetch(time + k / fps).filter(|c| c.len() == w * h && !cut::between(&b, c, w, h)) {
+        // Just after a cut: this shot's motion is still ahead.
+        v = dominant_motion(&b, &c, w, h);
+    }
     drop((a, b));
     let speed = (v[0] * v[0] + v[1] * v[1]).sqrt() / k as f32;
     // Screen angle, clockwise from up (Majestic VFX directions); no motion: a right whip.

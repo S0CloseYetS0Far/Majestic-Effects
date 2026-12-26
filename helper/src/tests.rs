@@ -299,14 +299,14 @@ fn motion_blur_with_a_motion_source_reads_that_layer() {
     for r in &replies[1..4] {
         assert_eq!(r["param"], "source");
     }
-    // The previous frame, the next one, then the current one of the chosen layer.
+    // The current frame, the previous one, then the next one of the chosen layer.
     let times: Vec<f64> = replies[1..4]
         .iter()
         .map(|r| r["time"].as_f64().unwrap())
         .collect();
-    assert!((times[0] - (1.0 - 1.0 / 30.0)).abs() < 1e-12);
-    assert!((times[1] - (1.0 + 1.0 / 30.0)).abs() < 1e-12);
-    assert!((times[2] - 1.0).abs() < 1e-12);
+    assert!((times[0] - 1.0).abs() < 1e-12);
+    assert!((times[1] - (1.0 - 1.0 / 30.0)).abs() < 1e-12);
+    assert!((times[2] - (1.0 + 1.0 / 30.0)).abs() < 1e-12);
     // A still source: nothing moves, so the picture is unchanged.
     assert_eq!(read_back(&path, off[0], 8), cur);
     std::fs::remove_file(&path).ok();
@@ -346,4 +346,33 @@ fn m_looks_gets_its_lut_path_from_the_texts() {
     assert_eq!(read_back(&path, off[1], 8), px);
     std::fs::remove_file(&path).ok();
     std::fs::remove_file(&cube).ok();
+}
+
+#[test]
+fn frames_read_while_the_next_is_made_arrive_in_order_and_stop_with_the_effect() {
+    // Three echoes: one missing, one with a nested request before its answer.
+    let grey = |v: f32| vec![[v, v, v, 1.0]; 8];
+    let (cur, a, b) = (grey(0.1), grey(0.2), grey(0.4));
+    let (path, off) = exchange("frames", &[&cur, &a, &b]);
+    let def = &majestic_time_tools::DEF;
+    let set: &[(&str, &[f64])] = &[("echoes", &[3.0]), ("step", &[1.0]), ("echoBlend", &[0.0]), ("decay", &[50.0])];
+    let replies = converse(&[
+        json!({"op": "hello", "version": 1, "frames": path.to_str().unwrap()}),
+        json!({"op": "render", "effect": def.id, "instance": 1, "time": 1.0, "frame": img_ref(off[0]),
+               "layer_size": [4, 2], "flat": flat_for(def, set), "texts": [], "frame_rate": 10, "frame_range": [0, 10]}),
+        json!({"op": "image", "image": img_ref(off[1])}),
+        json!({"op": "image", "image": null}),
+        json!({"op": "ping"}),
+        json!({"op": "image", "image": img_ref(off[2])}),
+        json!({"op": "shutdown"}),
+    ]);
+    let ops: Vec<&str> = replies.iter().map(|r| r["op"].as_str().unwrap()).collect();
+    assert_eq!(ops, ["hello", "input_at", "input_at", "input_at", "pong", "done"], "{replies:?}");
+    for (r, t) in replies[1..4].iter().zip([0.9, 0.8, 0.7]) {
+        assert!((r["time"].as_f64().unwrap() - t).abs() < 1e-9);
+    }
+    // Added at a half, a quarter (missing) and an eighth.
+    let want = 0.1 + 0.2 * 0.5 + 0.4 * 0.125;
+    assert!(read_back(&path, off[0], 8).iter().all(|p| (p[0] - want).abs() < 1e-5));
+    std::fs::remove_file(&path).ok();
 }

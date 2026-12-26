@@ -445,3 +445,20 @@ fn tile_and_reflect_edges_and_black_and_white() {
 fn max_diff_at(a: &Image, b: &Image, i: usize) -> f32 {
     (0..4).map(|c| (a.data[i][c] - b.data[i][c]).abs()).fold(0.0, f32::max)
 }
+
+/// Another shot: nothing in common with [`square`]'s picture.
+fn stripes(w: usize, h: usize) -> Image {
+    let data = (0..w * h).map(|i| if (i / w) / 6 % 2 == 0 { [0.9, 0.2, 0.1, 1.0] } else { [0.1, 0.3, 0.8, 1.0] }).collect();
+    Image { width: w, height: h, data }
+}
+
+#[test]
+fn a_scene_cut_does_not_smear_the_next_shot_in() {
+    let shot = |x: f32| square(96, 54, x, 30.0);
+    let (before, last, other) = (shot(34.0), shot(38.0), stripes(96, 54));
+    let set: &[(&str, &[f64])] = &[("shutter", &[360.0])];
+    // The last frame before a cut blurs like the last frame of a clip.
+    assert_eq!(run(&last, Some(&before), Some(&other), set).data, run(&last, Some(&before), None, set).data);
+    // A single frame between two cuts stays sharp.
+    assert_eq!(run(&last, Some(&other), Some(&other), set).data, last.data);
+}

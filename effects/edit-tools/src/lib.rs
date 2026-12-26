@@ -99,6 +99,9 @@ pub fn diff(a: &[Px], b: &[Px], w: usize) -> f32 {
 
 /// The frame `t` of the way from `a` to `b`, following the motion between them.
 fn moved(a: &[Px], b: &[Px], t: f32, w: usize, h: usize) -> Vec<Px> {
+    if majestic_core::cut::between(a, b, w, h) {
+        return par::to_vec(if t < 0.5 { a } else { b }); // nothing moves across a scene cut
+    }
     let settings = majestic_core::flow::Settings::default();
     // Motion from b back to a: b(p) came from a(p + d).
     let flow = majestic_core::flow::Pair::new(a, b, w, h).flow(&settings, true);

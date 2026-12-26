@@ -464,3 +464,50 @@ fn motion_vector_view_draws_lines_along_the_motion() {
     let green = |p: &Px| p[1] == 1.0 && p[0] == 0.2;
     assert!(out.data.iter().filter(|p| green(p)).count() > 10);
 }
+
+/// One shot until frame 10, another from there on.
+struct CutHost;
+
+impl CutHost {
+    fn frame(k: f64) -> Vec<Px> {
+        if k < 10.0 {
+            return picture(k as f32 * VX).data;
+        }
+        (0..W * H).map(|i| if (i / W) / 5 % 2 == 0 { [0.9, 0.2, 0.1, 1.0] } else { [0.1, 0.3, 0.8, 1.0] }).collect()
+    }
+}
+
+impl TimeHost for CutHost {
+    fn frame_at(&mut self, t: f64) -> Option<Vec<Px>> {
+        Some(Self::frame((t * 30.0).round()))
+    }
+    fn params_at(&mut self, _: f64) -> Option<Vec<f64>> {
+        Some(with(PARAMS, [W as f64, H as f64], &[("speed", &[25.0])]))
+    }
+    fn frame_rate(&self) -> f64 {
+        30.0
+    }
+    fn frame_range(&self) -> Option<(f64, f64)> {
+        Some((0.0, 1.0))
+    }
+}
+
+#[test]
+fn at_a_scene_cut_the_nearer_frame_is_shown_whole() {
+    // At 25 % speed output frames 37 and 39 are 9.25 and 9.75 frames into the source.
+    for (out, source) in [(37.0, 9.0), (39.0, 10.0)] {
+        for shutter in [0.0, 360.0] {
+            let flat = with(PARAMS, [W as f64, H as f64], &[("speed", &[25.0]), ("shutter", &[shutter])]);
+            let mut px = picture(0.0).data;
+            let mut frame = Frame { width: W, height: H, pixels: &mut px, scale: 1.0 };
+            render(&mut frame, &Params::new(PARAMS, &flat), out / 30.0, &mut CutHost).unwrap();
+            let want = CutHost::frame(source);
+            if shutter == 0.0 || source == 10.0 {
+                assert!(px.iter().zip(&want).all(|(a, b)| (0..4).all(|c| (a[c] - b[c]).abs() < 1e-3)), "output frame {out}");
+            } else {
+                // Its own motion blur, and no colour of the next shot.
+                assert!(px.iter().zip(&want).all(|(a, b)| (a[0] - b[0]).abs() < 0.25));
+            }
+        }
+    }
+}

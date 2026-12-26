@@ -78,7 +78,7 @@ pub const PARAMS: &[ParamDef] = &[
         &["Red / Blue", "Green / Magenta"],
         0,
     ),
-    popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels", "Tile", "Reflect"], 0),
+    popup("edges", "Edges", &["Transparent", "Repeat Edge Pixels", "Tile", "Reflect"], 3),
     slider("mix", "Mix", 100.0, 0.0, 100.0, 0.0, 100.0, 1),
     slider("redExtra", "Red Shift Extra %", 0.0, -1000.0, 1000.0, -200.0, 200.0, 0),
     slider("greenExtra", "Green Shift Extra %", 0.0, -1000.0, 1000.0, -200.0, 200.0, 0),

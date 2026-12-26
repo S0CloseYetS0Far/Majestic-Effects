@@ -60,8 +60,8 @@ const OWN: &[ParamDef] = &[
     slider("radius", "Radius", 40.0, 0.0, 1000.0, 0.0, 100.0, 1),
     slider("blades", "Blades (0 = round)", 0.0, 0.0, 12.0, 0.0, 9.0, 0),
     angle("rotation", "Rotation", 0.0),
-    slider("boost", "Highlight Boost %", 150.0, 0.0, 2000.0, 0.0, 500.0, 0),
-    slider("threshold", "Threshold %", 75.0, 0.0, 100.0, 0.0, 100.0, 1),
+    slider("boost", "Highlight Boost %", 0.0, 0.0, 2000.0, 0.0, 500.0, 0),
+    slider("threshold", "Threshold %", 90.0, 0.0, 100.0, 0.0, 100.0, 1),
     slider("prism", "Prism %", 0.0, 0.0, 100.0, 0.0, 50.0, 1),
     popup("focus", "Focus", &["Everywhere", "Tilt-Shift", "Free Lens"], 0),
     slider("focusY", "Focus Height %", 55.0, 0.0, 100.0, 0.0, 100.0, 1),
@@ -154,8 +154,8 @@ fn draw(frame: &mut Frame, p: &Params, _time: f64) -> Result<(), Error> {
     if w == 0 || h == 0 || mix <= 0.0 || (radius < 0.5 && tint == [1.0; 4]) {
         return Ok(());
     }
-    let boost = (fin(p.f("boost"), 150.0).clamp(0.0, 2000.0) / 100.0) as f32;
-    let thr = (fin(p.f("threshold"), 75.0).clamp(0.0, 100.0) / 100.0) as f32;
+    let boost = (fin(p.f("boost"), 0.0).clamp(0.0, 2000.0) / 100.0) as f32;
+    let thr = (fin(p.f("threshold"), 90.0).clamp(0.0, 100.0) / 100.0) as f32;
     let prism = (fin(p.f("prism"), 0.0).clamp(0.0, 100.0) / 100.0) as f32;
     let blades = fin(p.f("blades"), 0.0).clamp(0.0, 12.0).round() as u32;
     let turn = (fin(p.f("rotation"), 0.0) as f32).to_radians();

@@ -53,11 +53,12 @@ fn widest(p: &Params) -> f64 {
 pub fn bloom(p: &Params, l: Layer) -> f64 {
     // The widest glow layer has σ = Radius / 3, so it fades out by about Radius. Reflected
     // edges mirror the picture where the buffer ends, so there it must end with the picture.
-    if p.e("edgeMode") == 1 { 0.0 } else { p.f("radius") * widest(p) * l.scale }
+    if p.e("edgeMode") == 1 { 0.0 } else { l.near(p.f("radius") * widest(p)) }
 }
 
 pub fn neon(p: &Params, l: Layer) -> f64 {
-    (p.f("radius") * widest(p) + p.f("width")) * l.scale
+    // (A full frame with room round it would have an edge to light up on every side.)
+    l.near(p.f("radius") * widest(p) + p.f("width"))
 }
 
 /// Whether the effect leaves nothing past the layer's edges, both ways. (A repeated edge would
@@ -73,7 +74,7 @@ pub fn speed(p: &Params, l: Layer) -> f64 {
     match p.e("type") {
         0 => {
             let shift = ["redShift", "greenShift", "blueShift"].map(|id| (p.f("shift") + p.f(id)).abs()).into_iter().fold(0.0, f64::max);
-            (p.f("length") * most(p, &["redLength", "greenLength", "blueLength"]) / 100.0 + shift) * l.scale
+            l.near(p.f("length") * most(p, &["redLength", "greenLength", "blueLength"]) / 100.0 + shift)
         }
         1 => {
             // Outwards by half the path, or not at all when it only trails inwards.
@@ -208,14 +209,29 @@ mod tests {
     }
 
     #[test]
+    fn full_size_footage_gets_no_room_from_any_effect() {
+        for e in crate::effects() {
+            let Some(f) = e.padding else { continue };
+            for size in [[1920.0, 1080.0], [3840.0, 2160.0]] {
+                assert_eq!(ask(f, e.def, size, &[]), 0.0, "{}", e.def.name);
+                if e.def.params.iter().any(|p| p.id == "edges") {
+                    assert_eq!(ask(f, e.def, size, &[("edges", &[0.0])]), 0.0, "{}", e.def.name);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_streak_has_room_for_every_colour() {
         let d = &majestic_speed_blur::DEF;
-        let p = ask(speed, d, [320.0, 200.0], &[("length", &[100.0]), ("greenLength", &[150.0]), ("redShift", &[-80.0])]);
+        let open = ("edges", &[0.0][..]);
+        let p = ask(speed, d, [320.0, 200.0], &[open, ("length", &[100.0]), ("greenLength", &[150.0]), ("redShift", &[-80.0])]);
         assert_eq!(p, 230.0);
         // Vertical Edges of their own that repeat the picture.
-        assert_eq!(ask(speed, d, [320.0, 200.0], &[("edgesY", &[3.0])]), 0.0);
+        assert_eq!(ask(speed, d, [320.0, 200.0], &[open, ("edgesY", &[3.0])]), 0.0);
+        assert_eq!(ask(speed, d, [320.0, 200.0], &[]), 0.0);
         // A full frame gets none for a zoom: it would render far slower for nothing.
-        let zoom: &[(&str, &[f64])] = &[("type", &[1.0]), ("zoom", &[50.0])];
+        let zoom: &[(&str, &[f64])] = &[open, ("type", &[1.0]), ("zoom", &[50.0])];
         assert!(ask(speed, d, [320.0, 200.0], zoom) > 100.0);
         assert_eq!(ask(speed, d, [1920.0, 1080.0], zoom), 0.0);
     }

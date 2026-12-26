@@ -448,9 +448,8 @@ fn as_bytes_mut(pixels: &mut [Px]) -> &mut [u8] {
 /// and then a conversion pass took a large share of each frame). Plain file reads if the part
 /// can't be mapped.
 fn read_image(mut file: &File, r: &ImageRef) -> Result<Vec<Px>, String> {
-    let mut pixels = vec![[0.0f32; 4]; r.len()];
-    if pixels.is_empty() {
-        return Ok(pixels);
+    if r.len() == 0 {
+        return Ok(vec![]);
     }
     // SAFETY: EffectCraft doesn't touch an image while it waits for the helper's answer (the
     // protocol is one request at a time), so the mapped bytes don't change under the copy; the
@@ -463,23 +462,21 @@ fn read_image(mut file: &File, r: &ImageRef) -> Result<Vec<Px>, String> {
     };
     match map {
         Ok(map) => {
-            let src: &[u8] = &map;
-            let w = r.width.max(1);
-            majestic_core::par::rows(&mut pixels, w, |y0, band| {
-                let start = y0 * w * 16;
-                let dst = as_bytes_mut(band);
-                if let Some(from) = src.get(start..start + dst.len()) {
-                    dst.copy_from_slice(from);
-                }
-            });
+            // SAFETY: any bit pattern is a valid `[f32; 4]`; `align_to` only yields aligned ones.
+            let (before, src, _) = unsafe { map.align_to::<Px>() };
+            if before.is_empty() && src.len() == r.len() {
+                return Ok(majestic_core::par::to_vec(src));
+            }
+            Err("a misplaced image".into())
         }
         Err(_) => {
+            let mut pixels = vec![[0.0f32; 4]; r.len()];
             file.seek(SeekFrom::Start(r.offset))
                 .and_then(|_| file.read_exact(as_bytes_mut(&mut pixels)))
                 .map_err(|e| format!("reading an image: {e}"))?;
+            Ok(pixels)
         }
     }
-    Ok(pixels)
 }
 
 /// Runs `f` on the image's own memory in the exchange file, so the frame is neither copied in nor
@@ -855,6 +852,47 @@ impl<R: BufRead, W: Write> TimeHost for Host<'_, '_, R, W> {
                 None
             }
         }
+    }
+
+    /// Reads and uses each frame on a second thread while EffectCraft makes the next one. It
+    /// leaves the images of this render alone until the render ends, and stacks new ones after.
+    fn frames(&mut self, times: &[f64], use_frame: &mut (dyn FnMut(usize, Option<Vec<Px>>) -> bool + Send)) {
+        let Some(file) = self.session.frames.as_ref().and_then(|f| f.try_clone().ok()) else { return };
+        let grid = self.grid;
+        std::thread::scope(|s| {
+            // No room in between: at most one frame waits, still in the exchange file.
+            let (to, from) = std::sync::mpsc::sync_channel::<(usize, Option<ImageRef>)>(0);
+            let worker = s.spawn(move || {
+                for (i, image) in from {
+                    let px = image.and_then(|r| Some(on_grid(read_image(&file, &r).ok()?, &r, &grid)));
+                    if !use_frame(i, px) {
+                        break;
+                    }
+                }
+            });
+            for (i, t) in times.iter().enumerate() {
+                let image = if t.is_finite() && self.broken.is_none() {
+                    match self.session.call(&json!({"op": "input_at", "time": t}), self.depth) {
+                        Ok(answer) if answer["op"] == "image" => ImageRef::parse(&answer["image"]),
+                        Ok(_) => None,
+                        Err(e) => {
+                            self.broken = Some(e);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                // The worker has seen enough.
+                if to.send((i, image)).is_err() {
+                    break;
+                }
+            }
+            drop(to);
+            if let Err(panic) = worker.join() {
+                std::panic::resume_unwind(panic);
+            }
+        });
     }
 
     fn layer_at(&mut self, param: &str, t: f64) -> Option<Vec<Px>> {

@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.26.0 — 2026-12-26
+
+All 78 effects were tried on real footage with cuts, which showed what test pictures didn't.
+
+**Scene cuts.** Effects that read other frames used to mix the two shots at a cut. Now they
+notice it:
+
+* M_FlowMotionBlur no longer smears the next shot in, and M_FlowRetime shows the nearer frame
+  whole instead of a morph.
+* M_Deflicker, M_CleanPlate, M_TrackedWhip and M_EditTools' frame repair stay inside the shot.
+* Two very similar views of the same place can still pass for one shot.
+
+**Fixed in Fast mode:** full-size footage got a thin white line round the frame in M_NeonEdges and
+darker borders in M_BloomGlow. Both now look the same as in Standard mode, and are faster.
+
+**M_TimeTools** *Time Average* came out 10 % too bright at its default 10 frames (and at any other
+even number). It keeps the brightness of the footage again.
+
+**Better starting values** (only when you add the effect; saved projects keep theirs):
+
+* M_Defocus: Threshold 90 and Highlight Boost 0. Bright pictures no longer blow out.
+* M_Glint: Threshold 70.
+* M_SpeedBlur and M_ChromaSplit: Edges on *Reflect*, so footage keeps clean borders. For logos and
+  other small layers choose *Transparent*.
+
+**Projects saved with 1.20 or older:** 594 looks were opened again in this version. Besides the
+effects named under 1.22 and 1.23, these also take new starting values and can look different:
+M_Kaleido (Spin), M_NoiseReveal (Stretch), M_TileScatter, M_Caustics, M_LensWarp, M_TrackedWhip and
+M_EditTools *Motion Detect*.
+
+**Faster** in Fast mode: effects that read other frames now work on one while EffectCraft makes the
+next. Time added to a 1080p video frame, old and new; most of what is left is EffectCraft making
+those frames:
+
+| Effect at its defaults | 1.25 | 1.26 |
+|---|---|---|
+| M_CleanPlate | 560 ms | 440 ms |
+| M_Feedback | 300 ms | 250 ms |
+| M_TimeTools | 265 ms | 235 ms |
+| M_Deflicker | 260 ms | 225 ms |
+| M_FlowMotionBlur | 220 ms | 200 ms |
+
 ## 1.25.0 — 2026-12-26
 
 **Previews look like the final picture.** At Half or Quarter resolution some effects looked clearly
